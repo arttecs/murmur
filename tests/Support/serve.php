@@ -1,8 +1,10 @@
 <?php
 
+use Arttecs\Murmur\Server\Event;
 use Arttecs\Murmur\Server\Log\MemoryEventLog;
 use Arttecs\Murmur\Server\Server;
 use Arttecs\Murmur\Server\ServerConfig;
+use Arttecs\Murmur\Tests\Support\SlowReplayLog;
 use React\EventLoop\Loop;
 
 use function React\Async\await;
@@ -10,8 +12,9 @@ use function React\Async\await;
 require dirname(__DIR__, 2).'/vendor/autoload.php';
 
 $loop = Loop::get();
-$config = new ServerConfig(secret: $argv[2], host: '127.0.0.1', port: (int) $argv[1], publicOrigin: $argv[3] ?? null);
-$server = new Server($config, new MemoryEventLog, $loop);
+$config = new ServerConfig(secret: $argv[2], host: '127.0.0.1', port: (int) $argv[1], heartbeatSeconds: (float) ($argv[4] ?? 20), publicOrigin: $argv[3] ?? null);
+$log = isset($argv[5]) ? new SlowReplayLog((float) $argv[5]) : new MemoryEventLog;
+$server = new Server($config, $log, $loop);
 
 if (extension_loaded('pcntl')) {
     $loop->addSignal(SIGTERM, static fn () => $server->shutdown()->then($loop->stop(...)));
@@ -19,6 +22,11 @@ if (extension_loaded('pcntl')) {
 
 try {
     await($server->listen());
+
+    if ($log instanceof SlowReplayLog) {
+        $log->append(new Event('other', 'published-before-attach'));
+    }
+
     fwrite(STDOUT, $server->address().PHP_EOL);
     $loop->run();
 } finally {

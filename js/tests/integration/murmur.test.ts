@@ -710,3 +710,87 @@ it('reconnects a silent real-server stream and replays from its cursor', async (
   expect(new Headers(streamFetch.mock.calls[1]![1]?.headers).get('Last-Event-ID')).toBe(id)
   expect(received).toHaveBeenCalledOnce()
 })
+
+it('keeps both transports open on an unpublished server with a derived timeout', async () => {
+  const quiet = await startMurmur(0.1)
+  const subscriptions = (['eventsource', 'fetch'] as const).map(transport => {
+    const client = new Murmur({
+      url: quiet.address + '/sse', transport, EventSource, retryMs: 10, retryJitter: 0,
+    })
+    client.channel('quiet')
+    return client
+  })
+  try {
+    await vi.waitFor(() => {
+      for (const client of subscriptions) expect(client.stats().connected).toBe(true)
+    }, waitOptions)
+    await new Promise(resolve => setTimeout(resolve, 5400))
+    for (const client of subscriptions) {
+      expect(client.stats()).toMatchObject({ connected: true, connections: 1, staleReconnects: 0 })
+    }
+  } finally {
+    for (const client of subscriptions) client.close()
+    await quiet.stop()
+  }
+}, 9000)
+
+it.each(['eventsource', 'fetch'] as const)('resumes %s from the inherited heartbeat ID', async transport => {
+  const chunks = [
+    'event: murmur.connected\ndata: {"heartbeat":1}\n\nevent: murmur.attached\ndata: {}\n\nevent: murmur.heartbeat\ndata: {}\n\n',
+    'id: 10-2\nevent: unobserved\ndata: {"topic":"news","data":{}}\n\nevent: murmur.heartbeat\ndata: {}\n\n',
+  ]
+  const streams: ReadableStreamDefaultController<Uint8Array>[] = []
+  const streamFetch = vi.fn<typeof fetch>(async () => new Response(new ReadableStream({
+    start(controller) {
+      streams.push(controller)
+      controller.enqueue(new TextEncoder().encode(chunks[0]))
+    },
+  }), { headers: { 'Content-Type': 'text/event-stream' } }))
+  class InjectedEventSource extends EventSource {
+    /** Routes the EventSource wire reader through the controlled response. */
+    public constructor(url: string | URL, init?: EventSourceInit) {
+      super(url, { ...init, fetch: streamFetch })
+    }
+  }
+  const client = new Murmur({
+    url: murmur.address + '/sse', transport, EventSource: InjectedEventSource, streamFetch, retryMs: 10, retryJitter: 0,
+  })
+  clients.push(client)
+  const attached = vi.fn()
+  client.on('attached', attached)
+  client.channel('news')
+  await vi.waitFor(() => expect(attached).toHaveBeenCalledOnce(), waitOptions)
+  expect(client.stats().lastEventId).toBeUndefined()
+  streams[0]!.enqueue(new TextEncoder().encode(chunks[1]))
+  await vi.waitFor(() => expect(client.stats().lastEventId).toBe('10-2'), waitOptions)
+  streams[0]!.error(new Error('stream dropped'))
+  await vi.waitFor(() => expect(attached).toHaveBeenCalledTimes(2), waitOptions)
+  const [url, init] = streamFetch.mock.calls[1]!
+  const cursor = transport === 'fetch'
+    ? new Headers(init?.headers).get('Last-Event-ID')
+    : new URL(String(url)).searchParams.get('lastEventId')
+  expect(cursor).toBe('10-2')
+  expect(client.stats().lastEventId).toBe('10-2')
+})
+
+it('flushes an unnumbered heartbeat queued during replay after the attach marker', async () => {
+  const held = await startMurmur(0.05, 0.25)
+  try {
+    const response = await fetch(held.address + '/sse?topics=news', { signal: AbortSignal.timeout(2000) })
+    const reader = response.body!.getReader()
+    try {
+      const decoder = new TextDecoder()
+      let wire = ''
+      while (!wire.includes('event: murmur.heartbeat\ndata: {}\n\n')) {
+        const chunk = await reader.read()
+        if (chunk.done) throw new Error('Stream ended before a heartbeat')
+        wire += decoder.decode(chunk.value, { stream: true })
+      }
+      expect(wire).toMatch(/id: \d+-\d+\nevent: murmur\.attached\ndata: \{\}\n\nevent: murmur\.heartbeat\ndata: \{\}\n\n/)
+    } finally {
+      await reader.cancel()
+    }
+  } finally {
+    await held.stop()
+  }
+})
