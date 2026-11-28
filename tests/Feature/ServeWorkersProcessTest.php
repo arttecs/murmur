@@ -6,6 +6,7 @@ use Arttecs\Murmur\Server\EventId;
 use Arttecs\Murmur\Tests\Support\SseReader;
 use React\Http\Browser;
 use React\Promise\PromiseInterface;
+use Symfony\Component\Process\InputStream;
 use Symfony\Component\Process\Process;
 
 use function React\Async\await;
@@ -383,11 +384,20 @@ it('supervises a custom driver returning a memory event log', function () {
 /** Start two real HTTP workers with explicitly addressable test ports. */
 function startMemoryServeWorkers(string $directory, int $port, array $env = [], bool $testSupervisor = false): array
 {
-    $listener = stream_socket_server('tcp://127.0.0.1:0', flags: STREAM_SERVER_BIND | STREAM_SERVER_LISTEN,
-        context: stream_context_create(['socket' => ['so_reuseport' => true]]));
-    $second = (int) substr(strrchr(stream_socket_get_name($listener, false), ':'), 1);
+    $input = new InputStream;
+    $reservation = new Process([PHP_BINARY, '-r', <<<'PHP'
+        $listener = stream_socket_server('tcp://127.0.0.1:0', flags: STREAM_SERVER_BIND | STREAM_SERVER_LISTEN,
+            context: stream_context_create(['socket' => ['so_reuseport' => true]]));
+        echo substr(strrchr(stream_socket_get_name($listener, false), ':'), 1), PHP_EOL;
+        fgets(STDIN);
+        PHP
+    ]);
+    $reservation->setInput($input);
+    $reservation->start();
     $process = null;
     try {
+        waitForServeWorkers(fn () => str_ends_with($reservation->getOutput(), PHP_EOL), $reservation);
+        $second = (int) trim($reservation->getOutput());
         $process = startServeWorkers($directory, $port, env: $env + [
             'MURMUR_DRIVER' => 'http',
             'MURMUR_LIVE_SUBSCRIPTIONS' => 'true',
@@ -401,7 +411,9 @@ function startMemoryServeWorkers(string $directory, int $port, array $env = [], 
 
         throw $error;
     } finally {
-        fclose($listener);
+        $input->write("\n");
+        $input->close();
+        $reservation->wait();
     }
 
     return [$process, $second];
