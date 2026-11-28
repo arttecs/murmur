@@ -24,6 +24,7 @@ use React\EventLoop\LoopInterface;
 use React\Http\Message\Response;
 use React\Promise\Deferred;
 use React\Promise\PromiseInterface;
+use React\Promise\Timer\TimeoutException;
 use React\Socket\ConnectionInterface;
 use stdClass;
 use Throwable;
@@ -266,13 +267,13 @@ class SubscriptionChangeHandler
         $start = hrtime(true) / 1e9;
 
         return timeout(resolve(null)->then(fn () => $this->relay->send($node, $request, $timeout)), $timeout + 0.01, $this->loop)
-            ->catch(fn () => null)
+            ->catch(fn (Throwable $error) => $error instanceof TimeoutException ? false : null)
             ->then(function (mixed $reply) use ($node, $handle, $start, $timeout, $headers, $request, $client): ResponseInterface {
                 $verified = is_array($reply) ? $this->envelope->verifyReply($request, $reply) : null;
                 $result = $verified === null ? null : ChangeResult::fromArray($verified);
                 if ($result === null) {
                     $elapsed = hrtime(true) / 1e9 - $start;
-                    if ($elapsed >= $timeout) {
+                    if ($reply === false || $elapsed >= $timeout) {
                         $this->metrics?->increment('murmur_relay_timeouts_total');
                     } elseif ($reply === null && $client->isWritable() && $elapsed < $timeout * 0.9) {
                         $this->deadNodes->remember($node, hrtime(true) / 1e9 + 5);
