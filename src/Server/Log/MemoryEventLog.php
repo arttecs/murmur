@@ -134,6 +134,14 @@ class MemoryEventLog implements EventLog
     }
 
     /**
+     * Get the last appended event ID, if the log contains an event.
+     */
+    public function position(): ?EventId
+    {
+        return $this->events[($this->next + $this->capacity - 1) % $this->capacity]->id ?? null;
+    }
+
+    /**
      * Replay retained events after the given identifier for the requested topics.
      *
      * @param  list<string>  $topics
