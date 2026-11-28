@@ -630,3 +630,23 @@ it('isolates channels, listeners, connections, and bearer headers across Echo in
   expect(fetch.mock.calls.map(([, init]) => new Headers(init?.headers).get('Authorization')))
     .toEqual(expect.arrayContaining(['Bearer first', null]))
 })
+
+it('keeps Echo connected while a live join is confirmed', async () => {
+  const change = vi.fn(async () => Response.json({
+    topics: ['news', 'other'], denied: [], expires_at: null, position: null,
+  }))
+  const instance = echo({ streamFetch: change })
+  const status = vi.fn()
+  connectorOf(instance).onConnectionChange(status)
+  instance.channel('news')
+  const source = await connection()
+  source.dispatchEvent(new Event('open'))
+  source.emit('murmur.connected', { connection_id: 'a'.repeat(32), protocol: 1, control: 'key' }, '')
+  source.emit('murmur.attached', {}, '1-0')
+  const subscribed = vi.fn()
+  instance.channel('other').subscribed(subscribed)
+  await vi.advanceTimersByTimeAsync(0)
+  expect(subscribed).toHaveBeenCalledOnce()
+  expect(instance.connectionStatus()).toBe('connected')
+  expect(status.mock.calls).toEqual([['connecting'], ['connected']])
+})

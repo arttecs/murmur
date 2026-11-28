@@ -311,13 +311,25 @@ export class Murmur {
   /** Whether a subscription update is running for this stream. */
   private syncing = false
 
+  /** Cancels authorization for the current iteration. */
+  private liveAuthorization?: AbortController
+
+  /** Consecutive network errors or deadlines since the last applied change. */
+  private changeTransportFailures = 0
+
+  /** The wire topics accepted on this stream and their attach positions. */
+  private activeTopics = new Map<string, string | null>()
+
+  /** The channels already notified of attachment on this stream. */
+  private readonly attachedSubscriptions = new Set<Subscription>()
+
   /** Whether the desired set changed since the last sync started. */
   private syncDirty = false
 
-  /** Whether the current grants need renewal. */
-  private renewalDue = false
+  /** The latest grant expiry due for refresh when the renewal timer fires. */
+  private renewalDueBy?: number
 
-  /** Disables live requests for an origin rejected by the endpoint. */
+  /** Disables live requests after an origin rejection or repeated transport failures. */
   private liveDisabled = false
 
   /** Schedules renewal of the active grants. */
@@ -447,6 +459,7 @@ export class Murmur {
     }
 
     this.liveConfirmations.delete(subscription)
+    this.attachedSubscriptions.delete(subscription)
     subscription.channel.detach()
     this.channels.delete(key)
     const topic = subscription.channel.name
@@ -567,6 +580,7 @@ export class Murmur {
   protected scheduleConnection(): void {
     if (this.channels.size > 0 && this.liveSession && !this.liveDisabled) {
       this.syncDirty = true
+      this.liveAuthorization?.abort()
       this.queueSubscriptionSync()
       return
     }
@@ -596,10 +610,13 @@ export class Murmur {
   private resetLiveSession(): void {
     this.liveSession?.abort()
     this.liveSession = undefined
+    this.liveAuthorization = undefined
+    this.activeTopics.clear()
+    this.attachedSubscriptions.clear()
     this.subscriptionSync.reset(undefined)
     this.syncing = false
     this.syncDirty = false
-    this.renewalDue = false
+    this.renewalDueBy = undefined
     clearTimeout(this.renewalTimer)
     this.renewalExpiry = null
     this.liveConfirmations.clear()
@@ -618,60 +635,128 @@ export class Murmur {
   /** Sends the desired set and processes follow-up changes on the same stream. */
   private async syncSubscriptions(signal: AbortSignal): Promise<void> {
     let refreshed = false
+    let staleRetried = false
+    let resendGrants = false
     let changed = false
     let retry = false
-    let renewing = false
+    let deferred: string[] = []
+    let renewTopics: string[] = []
+    let deferRenewal = false
+    let renewalAuthorized = false
     try {
-      while ((this.syncDirty || this.renewalDue || retry) && !signal.aborted) {
+      while ((this.syncDirty || this.renewalDueBy !== undefined || retry) && !signal.aborted) {
         changed ||= this.syncDirty
         this.syncDirty = false
-        const forceRefresh = this.renewalDue
-        renewing ||= forceRefresh
-        this.renewalDue = false
+        const wasRetry = retry
         retry = false
         const subscriptions = [...this.channels.values()]
         const requested = [...new Set(subscriptions.map(({ channel }) => channel.name))]
         const privateTopics = requested.filter(topic => topic.startsWith(privatePrefix) && !this.deniedTopics.has(topic))
-        await this.authorize(privateTopics, signal, forceRefresh)
+        if (this.renewalDueBy !== undefined) {
+          renewTopics = this.grantsDueForRenewal(privateTopics, this.renewalDueBy)
+          this.renewalDueBy = undefined
+          renewalAuthorized = false
+        }
+        const newTopics = privateTopics.filter(topic => refreshed || !this.activeTopics.has(topic))
+        const now = Date.now() / 1000
+        const authorizing = newTopics.filter(topic => !deferred.includes(topic) &&
+          !(resendGrants && this.cachedTokens.get(topic)?.some(({ expires_at }) => expires_at > now)))
+        const renewing = deferRenewal ? [] : renewTopics.filter(topic => privateTopics.includes(topic))
+        const authorizingRenewal: string[] = renewalAuthorized ? [] : renewing.filter(topic => !authorizing.includes(topic))
+        if (!await this.authorizeLiveChange(authorizing, authorizingRenewal, signal)) {
+          const minimumExpiry = Date.now() / 1000 + this.tokenRefreshMarginSeconds
+          deferred = [...new Set([...deferred, ...authorizing.filter(topic =>
+            !this.cachedTokens.get(topic)?.every(({ expires_at }) => expires_at > minimumExpiry),
+          )])]
+          deferRenewal ||= authorizingRenewal.length > 0
+          continue
+        }
         signal.throwIfAborted()
-        const topics = requested.filter(topic => !this.deniedTopics.has(topic) && this.topics.has(topic))
+        renewalAuthorized ||= authorizingRenewal.length > 0
+        const topics = requested.filter(topic =>
+          !this.deniedTopics.has(topic) && this.topics.has(topic) && !deferred.includes(topic),
+        )
+        const hasDeferred = requested.some(topic => deferred.includes(topic))
+        deferred = []
         if (topics.length === 0) {
+          if (hasDeferred) {
+            retry = true
+            continue
+          }
           this.resetLiveSession()
           this.scheduleConnection()
           return
         }
-        const tokens = new Set(topics.flatMap(topic => (this.cachedTokens.get(topic) ?? []).map(({ token }) => token)))
+        if (!wasRetry && renewing.length === 0 &&
+          topics.length === this.activeTopics.size && topics.every(topic => this.activeTopics.has(topic))) {
+          this.queueLiveConfirmations(subscriptions)
+          this.confirmLiveJoins()
+          retry = hasDeferred || deferRenewal
+          deferRenewal = false
+          continue
+        }
+        const tokens = new Set(topics
+          .filter(topic => resendGrants || refreshed || !this.activeTopics.has(topic) || renewing.includes(topic))
+          .flatMap(topic => (this.cachedTokens.get(topic) ?? []).filter(({ expires_at }) => expires_at > Date.now() / 1000)
+            .map(({ token }) => token)))
         this.counts.subscriptionChanges++
         const result = await this.subscriptionSync.send(topics, [...tokens], signal)
         signal.throwIfAborted()
         if (result.kind === 'applied') {
+          this.changeTransportFailures = 0
+          const previous = this.activeTopics
+          this.activeTopics = new Map(result.topics
+            .filter(topic => !result.denied.includes(topic))
+            .map(topic => {
+              const position = previous.get(topic)
+              return [topic, position === undefined ? result.position : position]
+            }))
+          for (const [subscription] of this.liveConfirmations) {
+            if (!this.activeTopics.has(subscription.channel.name)) this.liveConfirmations.delete(subscription)
+          }
+          if (!resendGrants && result.denied.some(topic => previous.has(topic))) {
+            resendGrants = true
+            retry = true
+            continue
+          }
+          for (const topic of result.denied) {
+            const joined = this.topics.get(topic)
+            if (joined) joined.pending = true
+          }
+          for (const subscription of this.attachedSubscriptions) {
+            if (result.denied.includes(subscription.channel.name)) this.attachedSubscriptions.delete(subscription)
+          }
           this.deny(result.denied.filter(topic => this.topics.has(topic)), 403)
           signal.throwIfAborted()
-          const active = new Set(result.topics)
-          for (const subscription of subscriptions) {
-            const topic = subscription.channel.name
-            if (active.has(topic) && this.topics.get(topic) === subscription.topic &&
-              subscription.topic.pending && !this.liveConfirmations.has(subscription)) {
-              this.liveConfirmations.set(subscription, result.position)
-            }
-          }
-          if (!renewing || this.renewalExpiry !== result.expiresAt) this.scheduleRenewal(result.expiresAt)
+          this.queueLiveConfirmations(subscriptions)
+          if (renewing.length === 0 || this.renewalExpiry !== result.expiresAt) this.scheduleRenewal(result.expiresAt)
           this.confirmLiveJoins()
           changed = false
           refreshed = false
-          renewing = false
+          staleRetried = false
+          resendGrants = false
+          if (!deferRenewal) renewTopics = []
+          retry = hasDeferred || deferRenewal
+          deferRenewal = false
+          renewalAuthorized = false
         } else if (result.kind === 'retry') {
           retry = true
           await waitForSubscriptionRetry(result.delayMs, signal)
-        } else if (result.kind === 'stale' || (result.kind === 'invalid_token' && !refreshed)) {
+        } else if ((result.kind === 'stale' && !staleRetried) || (result.kind === 'invalid_token' && !refreshed)) {
           if (result.kind === 'invalid_token') {
             refreshed = true
+            renewalAuthorized = false
             for (const topic of privateTopics) this.cachedTokens.delete(topic)
+          } else {
+            staleRetried = true
           }
           retry = true
         } else {
-          this.liveDisabled ||= result.kind === 'reconnect' && result.originRejected === true
-          if (changed || this.syncDirty) this.fallbackSubscriptionSync()
+          if (result.kind === 'reconnect') {
+            if (result.transportFailed) this.changeTransportFailures++
+            this.liveDisabled ||= result.originRejected === true || this.changeTransportFailures >= 2
+          }
+          if (changed || this.syncDirty || result.kind === 'stale' || this.liveDisabled) this.fallbackSubscriptionSync()
           return
         }
       }
@@ -679,6 +764,51 @@ export class Murmur {
       if (!signal.aborted && (changed || this.syncDirty)) this.fallbackSubscriptionSync()
     } finally {
       if (!signal.aborted) this.syncing = false
+    }
+  }
+
+  /** Runs authorization until the session closes or the desired set changes. */
+  private async authorizeLiveChange(topics: string[], renewal: string[], signal: AbortSignal): Promise<boolean> {
+    const controller = new AbortController()
+    this.liveAuthorization = controller
+    const abort = () => controller.abort()
+    signal.addEventListener('abort', abort, { once: true })
+    try {
+      const cancelled = new Promise<false>(resolve => {
+        controller.signal.addEventListener('abort', () => resolve(false), { once: true })
+      })
+      const authorize = async () => {
+        await this.authorize(topics, controller.signal)
+        controller.signal.throwIfAborted()
+        await this.authorize(renewal, controller.signal, true)
+        return true
+      }
+      return await Promise.race([cancelled, authorize()])
+    } finally {
+      signal.removeEventListener('abort', abort)
+      if (this.liveAuthorization === controller) this.liveAuthorization = undefined
+    }
+  }
+
+  /** Selects active grants that have reached their refresh window. */
+  private grantsDueForRenewal(topics: string[], dueBy: number): string[] {
+    const expiries = new Map(topics.filter(topic => this.activeTopics.has(topic)).map(topic =>
+      [topic, Math.max(...(this.cachedTokens.get(topic) ?? []).map(({ expires_at }) => expires_at))],
+    ))
+    const earliest = Math.min(...expiries.values())
+    return [...expiries]
+      .filter(([, expiry]) => expiry <= Math.max(dueBy, earliest))
+      .map(([topic]) => topic)
+  }
+
+  /** Queues one confirmation for each channel that has yet to attach. */
+  private queueLiveConfirmations(subscriptions: Subscription[]): void {
+    for (const subscription of subscriptions) {
+      const topic = subscription.channel.name
+      const position = this.activeTopics.get(topic)
+      if (position === undefined || this.topics.get(topic) !== subscription.topic ||
+        this.attachedSubscriptions.has(subscription) || this.liveConfirmations.has(subscription)) continue
+      this.liveConfirmations.set(subscription, position)
     }
   }
 
@@ -696,7 +826,8 @@ export class Murmur {
     if (expiresAt === null || this.liveDisabled) return
     const remaining = expiresAt * 1000 - Date.now()
     if (remaining <= 0) return
-    const delay = remaining <= this.tokenRefreshMarginSeconds * 1000
+    const shortLease = remaining <= this.tokenRefreshMarginSeconds * 1000
+    const delay = shortLease
       ? remaining / 2
       : remaining - this.tokenRefreshMarginSeconds * 1000
     this.renewalTimer = setTimeout(() => {
@@ -704,7 +835,7 @@ export class Murmur {
         this.scheduleRenewal(expiresAt)
         return
       }
-      this.renewalDue = true
+      this.renewalDueBy = shortLease ? expiresAt : Date.now() / 1000 + this.tokenRefreshMarginSeconds
       this.queueSubscriptionSync()
     }, Math.min(delay, 2 ** 31 - 1))
   }
@@ -716,6 +847,7 @@ export class Murmur {
       if (position !== null && (cursor === undefined || isLaterEventId(position, cursor))) continue
       this.liveConfirmations.delete(subscription)
       subscription.topic.pending = false
+      this.attachedSubscriptions.add(subscription)
       subscription.channel.attachmentConfirmed()
     }
   }
@@ -750,8 +882,10 @@ export class Murmur {
       const networkFailure = status === undefined && (!this.fetchOpened || this.promotedToFetch)
       if (kind === 'fetch' && (legacyResponse || networkFailure || openingThrew) && typeof globalThis.EventSource === 'function') {
         this.eventSourcePinned = legacyResponse || this.promotedToFetch
-        if (this.eventSourceFits || this.eventSourcePinned) this.nextTransport = 'eventsource'
-        if (this.nextTransport === 'eventsource') return 'switch'
+        if (this.eventSourceFits || this.eventSourcePinned) {
+          this.nextTransport = 'eventsource'
+          return 'switch'
+        }
       }
       if (kind === 'eventsource' && networkFailure) {
         this.nextTransport = 'fetch'
@@ -1059,6 +1193,8 @@ export class Murmur {
     }
     if (this.subscriptionSync.available && !this.liveDisabled) {
       this.liveSession ??= new AbortController()
+      this.activeTopics = new Map(attached.map(({ channel }) => [channel.name, null]))
+      for (const subscription of attached) this.attachedSubscriptions.add(subscription)
       const expiries = attached
         .map(({ channel }) => this.cachedTokens.get(channel.name))
         .filter(tokens => tokens !== undefined)

@@ -657,3 +657,35 @@ it('reconnects a live join as fresh when the attach-position heartbeat is lost',
   await publish(murmur.address, 'interrupted-join', 'updated', 'after reconnect')
   await vi.waitFor(() => expect(added).toHaveBeenCalledExactlyOnceWith('after reconnect'), waitOptions)
 })
+
+it('keeps server coverage for an existing private topic during tokenless changes', async () => {
+  const changes: unknown[] = []
+  const status: number[] = []
+  const m = client('fetch', {
+    authorizer: async topics => tokenFor(topics, 60),
+    streamFetch: async (input, init) => {
+      const isChange = new URL(String(input)).pathname.endsWith('/subscriptions')
+      if (isChange) changes.push(JSON.parse(String(init?.body)))
+      const response = await fetch(input, init)
+      if (isChange) status.push(response.status)
+      return response
+    },
+  })
+  const attached = vi.fn()
+  const delivered = vi.fn()
+  m.on('attached', attached)
+  m.private('retained-grant').listen('.updated', delivered)
+  await vi.waitFor(() => expect(attached).toHaveBeenCalledOnce(), waitOptions)
+  const joined = vi.fn()
+  m.channel('public-change').onAttached(joined)
+  await vi.waitFor(() => expect(joined).toHaveBeenCalledOnce(), waitOptions)
+  m.leave('public-change')
+  await vi.waitFor(() => expect(status).toEqual([200, 200]), waitOptions)
+  expect(changes).toEqual([
+    { rev: 1, topics: ['private-retained-grant', 'public-change'], tokens: [] },
+    { rev: 2, topics: ['private-retained-grant'], tokens: [] },
+  ])
+  await publish(murmur.address, 'private-retained-grant', 'updated', 'covered')
+  await vi.waitFor(() => expect(delivered).toHaveBeenCalledExactlyOnceWith('covered'), waitOptions)
+  expect(m.stats().connections).toBe(1)
+})

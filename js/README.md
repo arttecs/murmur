@@ -32,6 +32,8 @@ The `transport` option defaults to `'auto'`, which uses fetch streaming when sup
 
 Use `streamFetch` to customize fetch streaming and subscription change requests. The `fetch` option configures authorization requests. Tools that wrap global `fetch` see a long-lived streaming response when the client uses the default implementation.
 
+For a page on another origin, add the page’s origin to the server’s `MURMUR_ALLOWED_ORIGINS` to allow preflight requests for `POST /sse` and `POST /sse/subscriptions`.
+
 When the server advertises live subscriptions, joins, leaves, and private token renewals share the open stream. `subscriptionTimeoutMs` defaults to 5000. If a join or leave cannot be applied live, the client reconnects with the desired channels. `stats().subscriptionChanges` counts requests sent, including retries, and `stats().subscriptionFallbacks` counts changes that triggered a reconnect.
 
 ## Laravel Echo
