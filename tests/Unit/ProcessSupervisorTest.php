@@ -54,3 +54,83 @@ it('does not schedule a restart once shutdown begins', function () {
     $supervisor->stop();
     expect($supervisor->retry())->toBeNull();
 });
+
+it('refuses a lock directory that other users can reach', function () {
+    $root = sys_get_temp_dir().'/murmur-lock-'.bin2hex(random_bytes(8));
+    mkdir($root);
+    $directory = $root.'/murmur-'.posix_geteuid();
+    mkdir($directory, 0755);
+    chmod($directory, 0755);
+    $messages = [];
+    $silent = static fn () => null;
+    $failure = function (string $message) use (&$messages): void {
+        $messages[] = $message;
+    };
+
+    $supervisor = new class(new StreamSelectLoop, 2, 1, '', $silent, $silent, $failure, '127.0.0.1:1', root: $root) extends Supervisor
+    {
+        public function __construct(mixed ...$arguments)
+        {
+            $this->root = $arguments['root'];
+            unset($arguments['root']);
+            parent::__construct(...$arguments);
+        }
+
+        public string $root;
+
+        protected function lockRoot(): string
+        {
+            return $this->root;
+        }
+    };
+
+    try {
+        expect($supervisor->run())->toBe(1);
+        expect($messages)->toHaveCount(1);
+        expect($messages[0])->toContain('owned by the current user with mode 0700');
+        expect(glob($directory.'/*'))->toBe([]);
+    } finally {
+        rmdir($directory);
+        rmdir($root);
+    }
+})->skip(! extension_loaded('posix'));
+
+it('refuses a lock directory that is a symbolic link', function () {
+    $root = sys_get_temp_dir().'/murmur-lock-'.bin2hex(random_bytes(8));
+    mkdir($root);
+    mkdir($root.'/target', 0700);
+    $directory = $root.'/murmur-'.posix_geteuid();
+    symlink($root.'/target', $directory);
+    $messages = [];
+    $silent = static fn () => null;
+    $failure = function (string $message) use (&$messages): void {
+        $messages[] = $message;
+    };
+
+    $supervisor = new class(new StreamSelectLoop, 2, 1, '', $silent, $silent, $failure, '127.0.0.1:1', root: $root) extends Supervisor
+    {
+        public function __construct(mixed ...$arguments)
+        {
+            $this->root = $arguments['root'];
+            unset($arguments['root']);
+            parent::__construct(...$arguments);
+        }
+
+        public string $root;
+
+        protected function lockRoot(): string
+        {
+            return $this->root;
+        }
+    };
+
+    try {
+        expect($supervisor->run())->toBe(1);
+        expect($messages[0])->toContain('owned by the current user with mode 0700');
+        expect(glob($root.'/target/*'))->toBe([]);
+    } finally {
+        unlink($directory);
+        rmdir($root.'/target');
+        rmdir($root);
+    }
+})->skip(! extension_loaded('posix'));
