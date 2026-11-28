@@ -29,6 +29,7 @@ it('rejects an invalid server setting and names it in the error', function (stri
     ['presenceMaxMemberBytes', 1000000],
     ['presenceLeaveGraceSeconds', -1],
     ['presenceLeaveGraceSeconds', INF],
+    ['presenceLeaveGraceSeconds', 3601],
     ['maxReplayEvents', 0],
     ['requestTimeoutSeconds', 0.0],
     ['requestTimeoutSeconds', NAN],
@@ -101,4 +102,5 @@ it('rejects invalid live subscription limits', function (array $settings) {
 
 it('starts with default presence limits and a 64 KiB buffer', function () {
     expect(new ServerConfig(str_repeat('k', 32), maxBufferBytes: 65536))->presence->toBeTrue();
+    expect(new ServerConfig(str_repeat('k', 32), maxBufferBytes: 65536, presenceMaxMembers: 1000))->presenceMaxMembers->toBe(1000);
 });

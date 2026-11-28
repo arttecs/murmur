@@ -124,7 +124,7 @@ class SseHandler
                 return new Response(401, $headers);
             }
 
-            [, $denied, $expiresAt, $members] = SubscriptionRegistry::coverage($topics, $grants, $this->config->presence, $this->config->presenceMaxMemberBytes);
+            [, $denied, $expiresAt, $members] = SubscriptionRegistry::coverage($topics, $grants, $this->hub->supportsPresence(), $this->config->presenceMaxMemberBytes);
 
             if ($denied !== []) {
                 return new Response(403, $headers);
@@ -204,7 +204,7 @@ class SseHandler
                 return;
             }
 
-            $connection->sendImmediately(Frame::connected($connection->id, $this->config->heartbeatSeconds, $control, $this->config->presence));
+            $connection->sendImmediately(Frame::connected($connection->id, $this->config->heartbeatSeconds, $control, $this->hub->supportsPresence()));
 
             if ($connection->isClosed()) {
                 return;

@@ -61,7 +61,7 @@ class SubscriptionRegistry
         $rev = 0;
         $topics = array_values(array_unique($topics));
         $coverage = static::mergeCoverage([], $grants, 0, $this->config->presenceMaxMemberBytes);
-        $expiresAt = static::partition($topics, $coverage, $this->config->presence)[2];
+        $expiresAt = static::partition($topics, $coverage, $this->hub->supportsPresence())[2];
         $coverage = $this->trimCoverage($coverage, $topics);
 
         $this->streams[$handle] = compact('connection', 'topics', 'coverage', 'rev', 'expiry');
@@ -138,8 +138,10 @@ class SubscriptionRegistry
 
         $stream = $this->streams[$handle];
         $connection = $stream['connection'];
-        $coverage = static::mergeCoverage($stream['coverage'], $grants, $now, $this->config->presenceMaxMemberBytes, $stream['topics']);
-        [$topics, $denied, $expiresAt] = static::partition(array_values(array_unique($topics)), $coverage, $this->config->presence);
+        $mismatched = [];
+        $coverage = static::mergeCoverage($stream['coverage'], $grants, $now, $this->config->presenceMaxMemberBytes, $stream['topics'], $mismatched);
+        $requested = array_values(array_unique($topics));
+        [$topics, $denied, $expiresAt] = static::partition($requested, $coverage, $this->hub->supportsPresence());
 
         if ($topics === []) {
             return new ChangeResult(422, ['error' => 'invalid_token']);
@@ -163,7 +165,7 @@ class SubscriptionRegistry
         return new ChangeResult(200, [
             'rev' => $rev,
             'topics' => $topics,
-            'denied' => $denied,
+            'denied' => array_values(array_intersect($requested, array_unique([...$denied, ...$mismatched]))),
             'expires_at' => $expiresAt,
             'position' => $position === null ? null : (string) $position,
         ]);
@@ -190,10 +192,11 @@ class SubscriptionRegistry
      * @param  list<Grant>  $grants
      * @return array<string, array{topic: string, expiry: int, member: ?Member}>
      */
-    protected static function mergeCoverage(array $coverage, array $grants, float $now, int $maxMemberBytes, array $active = []): array
+    protected static function mergeCoverage(array $coverage, array $grants, float $now, int $maxMemberBytes, array $active = [], array &$mismatched = []): array
     {
         $incoming = [];
         $active = array_fill_keys($active, true);
+        $previous = $coverage;
         $coverage = array_filter($coverage, fn (array $grant): bool => $grant['expiry'] > $now);
 
         foreach ($grants as $grant) {
@@ -212,8 +215,21 @@ class SubscriptionRegistry
                     } catch (\InvalidArgumentException) {
                         continue;
                     }
+                    if (isset($incoming[$topic]) && $incoming[$topic] !== $grant->member->id) {
+                        continue;
+                    }
+                    $first = ! isset($incoming[$topic]);
+                    $incoming[$topic] = $grant->member->id;
                     $prior = $coverage[$topic]['member'] ?? null;
-                    if (! isset($active[$topic]) && ! isset($incoming[$topic]) && $prior?->id !== $grant->member->id) {
+                    if (isset($active[$topic])) {
+                        $prior ??= $previous[$topic]['member'] ?? null;
+                    }
+                    if (isset($active[$topic]) && $prior !== null && $prior->id !== $grant->member->id) {
+                        $mismatched[] = $topic;
+
+                        continue;
+                    }
+                    if (! isset($active[$topic]) && $first && $prior?->id !== $grant->member->id) {
                         unset($coverage[$topic]);
                         $prior = null;
                     }
@@ -223,7 +239,6 @@ class SubscriptionRegistry
                         continue;
                     }
 
-                    $incoming[$topic] = true;
                 }
 
                 $coverage[$topic] = ['topic' => $topic, 'expiry' => max($coverage[$topic]['expiry'] ?? 0, $grant->expiresAt), 'member' => $member];

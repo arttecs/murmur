@@ -238,6 +238,12 @@ class Hub
         }
     }
 
+    /** Whether this hub can create and refresh presence snapshots. */
+    public function supportsPresence(): bool
+    {
+        return $this->presence !== null;
+    }
+
     /**
      * Signal lost history to every attached connection.
      */
@@ -245,6 +251,7 @@ class Hub
     {
         $frame = Frame::gap();
         $this->sendTo($this->connections, fn (Connection $connection) => $connection->send($frame));
+        $this->presence?->refresh();
     }
 
     /**

@@ -28,6 +28,6 @@ class RedisPresenceKeys
             return '{'.$stream.'}:presence:';
         }
 
-        throw new InvalidArgumentException('The murmur.redis.stream key, including its prefix, must contain a non-empty hash tag or no braces.');
+        throw new InvalidArgumentException("The murmur.redis.stream key [{$stream}] must contain a non-empty hash tag or no braces. Set MURMUR_PRESENCE=false to disable presence.");
     }
 }

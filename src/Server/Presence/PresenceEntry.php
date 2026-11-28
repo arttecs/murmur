@@ -13,6 +13,8 @@ class PresenceEntry
 
     public ?Member $replacement = null;
 
+    public ?string $failure = null;
+
     public int $series = 0;
 
     public bool $busy = false;
