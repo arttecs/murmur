@@ -53,6 +53,7 @@ it('maps laravel config and options onto the server config', function () {
     $config = $command->makeConfig();
     expect($config->port)->toBe(9999);
     expect($config->backlog)->toBe(2048);
+    expect($config->reusePort)->toBeFalse();
     expect($config->host)->toBe('127.0.0.1');
     expect($config->heartbeatSeconds)->toBe(5.0);
     expect($config->maxConnections)->toBe(900);
@@ -446,4 +447,40 @@ it('passes the configured subscription relay to the listening server', function 
     } finally {
         Loop::set($previousLoop);
     }
+});
+
+it('rejects an invalid serve worker count', function (mixed $workers) {
+    config(['murmur.server.workers' => $workers]);
+
+    $this->artisan('murmur:serve')
+        ->expectsOutput('The workers setting must be an integer from 1 to 64.')
+        ->assertFailed();
+})->with([0, 65, true, 1.0, '1.5', 'two', '']);
+
+it('rejects several workers with the built-in memory log', function () {
+    $this->artisan('murmur:serve', ['--workers' => '2'])
+        ->expectsOutput('Several Murmur workers require a shared event log. The http driver uses an in-memory event log.')
+        ->assertFailed();
+})->skip(! extension_loaded('pcntl'));
+
+it('rejects several workers with an ephemeral port', function () {
+    $this->artisan('murmur:serve', ['--workers' => '2', '--port' => '0'])
+        ->expectsOutput('Several Murmur workers require a non-zero port.')
+        ->assertFailed();
+})->skip(! extension_loaded('pcntl'));
+
+it('rejects several workers with live subscriptions and no relay', function () {
+    Murmur::extend('shared-test', fn () => throw new LogicException, fn () => new MemoryEventLog);
+    config(['murmur.driver' => 'shared-test', 'murmur.server.live_subscriptions' => true]);
+
+    $this->artisan('murmur:serve', ['--workers' => '2'])
+        ->expectsOutput('Several Murmur workers require a subscription relay when live subscriptions are enabled.')
+        ->assertFailed();
+})->skip(! extension_loaded('pcntl'));
+
+it('keeps the internal worker option out of serve help', function () {
+    $this->artisan('help', ['command_name' => 'murmur:serve'])
+        ->expectsOutputToContain('--workers')
+        ->doesntExpectOutputToContain('--internal-worker')
+        ->assertSuccessful();
 });
