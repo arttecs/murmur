@@ -247,7 +247,7 @@ it.each([
   { header: '2', delay: 2000, now: 0 },
   { header: 'Thu, 01 Jan 1970 00:00:03 GMT', delay: 3000, now: 0 },
   { header: 'Sat, 31 Dec 2016 23:59:60 GMT', delay: 2000, now: Date.UTC(2016, 11, 31, 23, 59, 58) },
-  { header: '30', delay: 30_000, now: 0 },
+  { header: '30', delay: 5000, now: 0 },
   { header: 'invalid', delay: 10, now: 0 },
   { header: '1.5', delay: 10, now: 0 },
   { header: 'Thu, 01 Jan 1970 00:00:00 GMT', delay: 10, now: 0 },

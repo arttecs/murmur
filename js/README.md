@@ -40,7 +40,7 @@ When the server advertises live subscriptions, joins, leaves, and private token 
 
 Murmur resumes from the last replay cursor when an open stream goes quiet. Automatic watchdog timing requires a server that advertises `heartbeat`. The timeout is twice that interval plus five seconds. A numeric `heartbeatTimeoutMs` also enables the watchdog against older servers. Their idle heartbeats are SSE comments, so the client will reconnect idle streams when the timeout elapses. Heartbeats and other delivered stream events refresh the deadline, including on independent streams opened with `client.stream(url)`. The shared connection reports inactivity retries in `stats().staleReconnects`.
 
-When browser lifecycle events are available, the shared connection can skip the client's retry delay on network recovery or when the page becomes active. Server `Retry-After` delays still apply. It suspends when the page enters the back/forward cache and resumes on restore, retaining subscriptions and the replay cursor.
+When browser lifecycle events are available, the shared connection can skip the client's retry delay on network recovery or when the page becomes active. A server `Retry-After` delay still applies, up to `maxRetryMs`. It suspends when the page enters the back/forward cache and resumes on restore, retaining subscriptions and the replay cursor.
 
 | Option | Default | Behavior |
 | --- | --- | --- |
