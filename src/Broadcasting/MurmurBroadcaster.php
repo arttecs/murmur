@@ -92,6 +92,9 @@ class MurmurBroadcaster extends Broadcaster
             $id = method_exists($user, 'getAuthIdentifierForBroadcasting')
                 ? $user->getAuthIdentifierForBroadcasting()
                 : $user->getAuthIdentifier();
+            if (! is_string($id) && ! is_int($id)) {
+                throw new AccessDeniedHttpException('Invalid presence member identifier.');
+            }
             $member = ['id' => (string) $id];
 
             if (is_array($result)) {
@@ -99,7 +102,15 @@ class MurmurBroadcaster extends Broadcaster
             }
         }
 
-        $token = $this->manager->token([$topic], member: $member);
+        try {
+            $token = $this->manager->token([$topic], member: $member);
+        } catch (InvalidArgumentException $error) {
+            if ($member === null) {
+                throw $error;
+            }
+
+            throw new AccessDeniedHttpException($error->getMessage(), $error);
+        }
         [, $encodedClaims] = explode('.', $token);
         $claims = JWT::jsonDecode(JWT::urlsafeB64Decode($encodedClaims));
 

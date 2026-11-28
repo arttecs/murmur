@@ -18,7 +18,7 @@ use Illuminate\Support\Facades\Facade;
  * @method static void publishToTopics(array $topics, string $event, mixed $data = null, ?string $except = null)
  * @method static void publish(string $topic, string $event, mixed $data = null, ?string $except = null)
  * @method static \Arttecs\Murmur\Stream stream(string $topic)
- * @method static string token(array<string> $topics, ?int $ttl = null)
+ * @method static string token(array<string> $topics, ?int $ttl = null, ?array $member = null)
  * @method static void relayUsing(\Closure $factory)
  * @method static \Arttecs\Murmur\Contracts\SubscriptionRelay|null subscriptionRelay()
  * @method static void authorizeSubscriptionsUsing(\Closure $factory)

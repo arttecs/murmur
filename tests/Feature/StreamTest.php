@@ -81,3 +81,11 @@ it('validates wire topic names before publishing, creating streams, or signing t
         ->and($query['topics'])->toBe($topic)
         ->and($grant->topics)->toBe([$topic]);
 })->with('wire topic boundaries');
+
+it('requires a member when generating a presence stream URL', function () {
+    $stream = Murmur::stream('presence-room');
+    expect(fn () => $stream->url())->toThrow(InvalidArgumentException::class, 'requires a member');
+    parse_str(parse_url($stream->url(member: ['id' => 'member']), PHP_URL_QUERY), $query);
+    $grant = (new TokenVerifier(config('murmur.secret')))->verify($query['token']);
+    expect($grant->member->id)->toBe('member');
+});

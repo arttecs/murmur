@@ -62,6 +62,10 @@ class Stream
      */
     public function url(?int $ttl = null, ?array $member = null): string
     {
+        if (Topic::isPresence($this->topic) && $member === null) {
+            throw new InvalidArgumentException('A presence stream URL requires a member.');
+        }
+
         $cursor = ($this->createdAtMs - $this->cursorMarginMs).'-0';
         $url = $this->manager->publicUrl().'/sse?topics='.rawurlencode($this->topic).'&lastEventId='.rawurlencode($cursor);
 

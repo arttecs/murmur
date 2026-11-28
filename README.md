@@ -90,6 +90,8 @@ Clients retain the last 1,024 numbered `murmur.presence.joined` and `murmur.pres
 
 An unnumbered `murmur.presence.failed` frame contains `topic` and `reason` (`full` or `unavailable`). The event subscription stays open. The server retries an unavailable store while the subscription remains active.
 
+Laravel uses the channel callback registered for the unprefixed name. Array results provide member info. Other truthy results provide the member identity alone. All Redis workers must share the presence limits.
+
 ## Changelog
 
 See the [changelog](CHANGELOG.md).

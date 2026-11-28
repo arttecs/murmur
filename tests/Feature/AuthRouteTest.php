@@ -126,3 +126,29 @@ it('authorizes only well-formed UTF-8 private names within the byte limit', func
             ->toBe(['private-'.$topic]);
     }
 })->with('wire topic boundaries');
+
+it('handles presence callback information and validates broadcasting IDs', function (mixed $result, int|string $id, int $status, mixed $info) {
+    Broadcast::channel('rooms.{id}', fn () => $result);
+    $user = new class($id) extends User
+    {
+        public function __construct(private int|string $broadcastingId = 0)
+        {
+            parent::__construct(['id' => 9]);
+        }
+
+        public function getAuthIdentifierForBroadcasting(): int|string
+        {
+            return $this->broadcastingId;
+        }
+    };
+    $response = $this->actingAs($user)->postJson('/broadcasting/auth', ['channel_name' => 'presence-rooms.1'])->assertStatus($status);
+    if ($status === 200) {
+        $member = (new TokenVerifier(config('murmur.secret')))->verify($response->json('token'))->member;
+        expect($member->id)->toBe((string) $id)->and($member->info)->toBe($info);
+    }
+})->with([
+    'boolean and numeric id' => [true, 42, 200, null],
+    'object and string zero' => [(object) ['private' => true], '0', 200, null],
+    'empty id' => [true, '', 403, null],
+    'oversized info' => [['description' => str_repeat('x', 3000)], 'member', 403, null],
+]);
