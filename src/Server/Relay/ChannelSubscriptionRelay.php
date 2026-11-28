@@ -20,6 +20,9 @@ use function React\Promise\resolve;
  */
 class ChannelSubscriptionRelay implements SubscriptionRelay
 {
+    /** Maximum outstanding relay requests per incarnation. */
+    protected const MAX_PENDING = 32;
+
     /** Track outgoing subscription changes. */
     protected PendingRequests $requests;
 
@@ -52,14 +55,16 @@ class ChannelSubscriptionRelay implements SubscriptionRelay
     /** Deliver a change to the specified node by the given deadline. */
     public function send(string $node, array $request, float $timeoutSeconds): PromiseInterface
     {
-        if ($this->closed || ! WorkerProtocol::node($node)) {
+        if ($this->closed || ! WorkerProtocol::node($node) || ! is_finite($timeoutSeconds) || $timeoutSeconds <= 0) {
             return resolve(null);
         }
 
         return $this->requests->send(
-            ['type' => 'relay_send', 'node' => $node, 'body' => $request],
+            ['type' => 'relay_send', 'node' => $node, 'body' => $request,
+                'deadline' => hrtime(true) + (int) min(PHP_INT_MAX / 2, $timeoutSeconds * 1e9)],
             $timeoutSeconds,
             static fn (array $message): bool => ($message['node'] ?? null) === $node,
+            maxPending: self::MAX_PENDING,
         );
     }
 
@@ -82,19 +87,26 @@ class ChannelSubscriptionRelay implements SubscriptionRelay
             return;
         }
 
+        $response = [
+            'type' => 'relay_reply',
+            'request' => $message['request'],
+            'origin' => $message['origin'],
+            'node' => $this->node,
+        ];
         try {
             $reply = ($this->handler)($message['body']);
-            if (is_array($reply)) {
-                $this->channel->send([
-                    'type' => 'relay_reply',
-                    'request' => $message['request'],
-                    'origin' => $message['origin'],
-                    'node' => $this->node,
-                    'body' => $reply,
-                ]);
+        } catch (Throwable) {
+            return;
+        }
+
+        try {
+            if (! is_array($reply) || $this->channel->send($response + ['body' => $reply])) {
+                return;
             }
         } catch (Throwable) {
         }
+
+        $this->channel->send($response + ['body' => null]);
     }
 
     /** Report whether this node can handle incoming changes. */

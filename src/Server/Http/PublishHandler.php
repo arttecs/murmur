@@ -94,9 +94,9 @@ class PublishHandler
         if ($this->forward !== null) {
             $awaitingAcknowledgement?->__invoke();
 
-            return ($this->forward)($events)->then(fn (?array $ids): ResponseInterface => $ids === null
-                ? new Response(503)
-                : $this->accepted($batch, $ids));
+            return ($this->forward)($events)->then(fn (array|int|null $result): ResponseInterface => is_array($result)
+                ? $this->accepted($batch, $result)
+                : new Response($result ?? 503));
         }
 
         $ids = [];

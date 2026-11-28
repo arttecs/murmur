@@ -15,6 +15,7 @@ use Arttecs\Murmur\Server\LoopBackend;
 use Arttecs\Murmur\Server\PeriodicTimer;
 use Arttecs\Murmur\Server\Presence\PresenceFrames;
 use Arttecs\Murmur\Server\Presence\RedisPresenceKeys;
+use Arttecs\Murmur\Server\Process\BatchLog;
 use Arttecs\Murmur\Server\Process\Channel;
 use Arttecs\Murmur\Server\Process\Sequencer;
 use Arttecs\Murmur\Server\Process\Supervisor;
@@ -166,7 +167,7 @@ class ServeCommand extends Command
                     $control = $index === null ? null : Channel::inherited($loop);
                     $log = $this->makeLog();
                 } else {
-                    $control = Channel::inherited($loop, WorkerProtocol::frameLimit($config->maxPayloadBytes, $config->maxSubscriptionBytes));
+                    $control = Channel::inherited($loop, WorkerProtocol::frameLimit($config->maxPayloadBytes, $config->maxSubscriptionBytes, $config->maxTopicsPerPublish, $config->maxTopicsPerConnection));
                     $size = filter_var($capacity, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
                     if ($size === false) {
                         throw new InvalidArgumentException('Invalid Murmur worker log capacity.');
@@ -337,7 +338,7 @@ class ServeCommand extends Command
                     throw new InvalidArgumentException('MURMUR_CLIENT_EVENTS requires Redis fan-out when several Murmur workers run.');
                 }
 
-                $sequencer = new Sequencer($log, $config->maxTopicsPerPublish, WorkerProtocol::frameLimit($config->maxPayloadBytes, $config->maxSubscriptionBytes));
+                $sequencer = new Sequencer(new BatchLog($log->capacity()), $config->maxTopicsPerPublish, WorkerProtocol::frameLimit($config->maxPayloadBytes, $config->maxSubscriptionBytes, $config->maxTopicsPerPublish, $config->maxTopicsPerConnection));
             } else {
                 if ($config->liveSubscriptions && ! $hasRelay) {
                     throw new InvalidArgumentException('Several Murmur workers require a subscription relay when live subscriptions are enabled.');

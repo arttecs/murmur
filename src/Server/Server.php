@@ -175,6 +175,7 @@ class Server
      *
      * @param  ?Closure  $makePresenceStore  Internal integration hook for an alternate presence store.
      * @param  ?SubscriptionRelay  $relay  Cross-node subscription transport.
+     * @param  ?Closure  $forwardPublish  Internal transport for supervised in-memory publishes.
      */
     public function __construct(
         protected ServerConfig $config,

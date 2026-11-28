@@ -3,7 +3,7 @@
 namespace Arttecs\Murmur\Tests\Feature\Conformance;
 
 use Arttecs\Murmur\Contracts\SubscriptionRelay;
-use Arttecs\Murmur\Server\Log\MemoryEventLog;
+use Arttecs\Murmur\Server\Process\BatchLog;
 use Arttecs\Murmur\Server\Process\Channel;
 use Arttecs\Murmur\Server\Process\Sequencer;
 use Arttecs\Murmur\Server\Relay\ChannelSubscriptionRelay;
@@ -19,7 +19,7 @@ class ChannelSubscriptionRelayTest extends SubscriptionRelayConformanceTestCase
     /** Connect an endpoint to the supervisor with two in-process streams. */
     protected function makeRelay(): SubscriptionRelay
     {
-        $this->sequencer ??= new Sequencer(new MemoryEventLog, 100, 65_536);
+        $this->sequencer ??= new Sequencer(new BatchLog(100), 100, 65_536);
         $input = new ThroughStream;
         $output = new ThroughStream;
         $worker = new Channel($input, $output);
