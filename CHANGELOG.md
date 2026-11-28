@@ -5,10 +5,11 @@ All notable changes to this project are documented in this file. The format is b
 ## Unreleased
 
 ### Added
-- Send presence snapshots in ordered parts capped at 65,536 bytes or one eighth of the connection buffer, whichever is smaller. Clients retain 1,024 presence events per topic and reapply events newer than the snapshot position after the final part. The server restarts snapshots that would exceed 512 intervening transitions, leaving half the client tail as margin.
-- Support signed presence subscriptions with the HTTP and Redis drivers. A member's info is fixed when the member joins a channel and updates only after the member has fully left. Renewal tokens keep the identity of an already subscribed member.
-- Configure presence with `MURMUR_PRESENCE`, `MURMUR_PRESENCE_MAX_MEMBERS`, `MURMUR_PRESENCE_MAX_MEMBER_BYTES`, and `MURMUR_PRESENCE_LEAVE_GRACE`. With Redis presence enabled, the full stream key must contain a non-empty hash tag or no braces. The server's Redis credentials need `EVALSHA`, `EVAL`, `TIME`, `XADD`, `XREVRANGE`, `HGET`, `HSET`, `HDEL`, `HKEYS`, `HGETALL`, `HVALS`, `HLEN`, `HINCRBY`, `SADD`, `SREM`, `SCARD`, `SRANDMEMBER`, `ZADD`, `ZSCORE`, `ZRANGEBYSCORE`, and `ZREM`.
 
+- Pass a member to `Murmur::token()` or `Stream::url()`. Custom authorizers can pass a `Member` as `Grant::$member`.
+- Send presence snapshots in ordered parts capped at 65,536 bytes or one eighth of the connection buffer, whichever is smaller. Clients retain 1,024 presence events per topic and reapply events newer than the snapshot position after the final part. The server restarts snapshots that would exceed 512 intervening transitions, leaving half the client tail as margin.
+- Support signed presence subscriptions with the HTTP and Redis drivers. A member's info is fixed when the member joins a channel and updates only after the member has fully left. Renewal requires the same member ID while a topic remains subscribed.
+- Configure presence with `MURMUR_PRESENCE`, `MURMUR_PRESENCE_MAX_MEMBERS`, `MURMUR_PRESENCE_MAX_MEMBER_BYTES`, and `MURMUR_PRESENCE_LEAVE_GRACE`. With Redis presence enabled, the full stream key must contain a non-empty hash tag or no braces. The server's Redis credentials need `EVALSHA`, `EVAL`, `TIME`, `XADD`, `XREVRANGE`, `HGET`, `HSET`, `HDEL`, `HGETALL`, `HVALS`, `HLEN`, `HINCRBY`, `SADD`, `SREM`, `SCARD`, `SRANDMEMBER`, `ZADD`, `ZSCORE`, `ZRANGEBYSCORE`, `ZREM`, `HSETNX`, and `EXPIRE`. All Redis workers must share the presence limits.
 - Advertise the heartbeat interval in seconds as `heartbeat` on `murmur.connected`.
 - Reconnect silent JavaScript streams with a heartbeat watchdog. Configure it with `heartbeatTimeoutMs` and track shared reconnections in `stats().staleReconnects`.
 - Resume the shared JavaScript connection on network recovery and page lifecycle events, including back/forward cache restores. Set `closeWhenHiddenMs` to suspend while hidden or `lifecycle: false` to disable these signals.
@@ -26,8 +27,10 @@ All notable changes to this project are documented in this file. The format is b
 - Dispatch a `SubscriptionsChanged` event when an active stream changes topics and lifecycle events are enabled.
 
 ### Changed
-- `presence-*` topics now require a signed token with a member. Previously, the server accepted them as public topics.
 
+- Laravel authorizes presence channels against the callback registered for the channel name with its `presence-` prefix removed, just as private authorization removes `private-`. Array callback results supply member info. Other truthy results supply identity alone. Invalid member data returns 403. Broadcasting to a presence channel succeeds, and `PresenceNotSupported` is deprecated.
+- `RedisPublisher` rejects reserved `murmur.*` event names except `murmur.end`.
+- `presence-*` topics now require a signed token with a member. Previously, the server accepted them as public topics.
 - Send unnumbered `murmur.heartbeat` events in place of SSE comments on idle streams and on streams that are held or behind the log.
 - Batch Laravel broadcasts across distinct channels in one HTTP request or Redis command. A channel listed twice in one broadcast is published once. HTTP publishers split a batch that exceeds the server's topic or payload limit and fall back to individual requests when an older server rejects the batch. Redis publishers need permission for `EVAL` in addition to `XADD`.
 - Spread SSE heartbeat writes across the configured heartbeat interval to reduce event-loop stalls.

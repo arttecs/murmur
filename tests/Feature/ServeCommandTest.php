@@ -496,3 +496,24 @@ it('refuses to supervise workers when PHP has sigchild enabled', function () {
         React\ChildProcess\Process::setSigchildEnabled($enabled);
     }
 })->skip(! extension_loaded('pcntl'));
+
+it('refuses an invalid presence switch at server startup', function () {
+    config(['murmur.server.presence' => 'disabled']);
+    $this->artisan('murmur:serve')->expectsOutputToContain('murmur.server.presence')->assertExitCode(1);
+});
+
+it('refuses an invalid full Redis stream hash tag at startup', function () {
+    config([
+        'murmur.driver' => 'redis',
+        'database.redis.options.prefix' => 'app:{}:',
+        'murmur.redis.stream' => 'events',
+    ]);
+    $this->artisan('murmur:serve')->expectsOutputToContain('app:{}:events')->assertExitCode(1);
+});
+
+it('rejects an invalid MURMUR_PRESENCE environment value before serving', function () {
+    $process = workerServingProcess(ServerHarness::availablePort(), ['MURMUR_PRESENCE' => 'disabled']);
+    $process->run();
+    expect($process->getExitCode())->toBe(1);
+    expect($process->getOutput().$process->getErrorOutput())->toContain('MURMUR_PRESENCE');
+});
