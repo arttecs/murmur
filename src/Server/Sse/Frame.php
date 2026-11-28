@@ -41,11 +41,13 @@ class Frame
     }
 
     /**
-     * Encode a heartbeat that advances the replay cursor.
+     * Encode a heartbeat with an optional replay position.
      */
-    public static function heartbeat(EventId $position): string
+    public static function heartbeat(?EventId $position = null): string
     {
-        return "id: {$position}\nevent: murmur.heartbeat\ndata: {}\n\n";
+        $id = $position === null ? '' : "id: {$position}\n";
+
+        return "{$id}event: murmur.heartbeat\ndata: {}\n\n";
     }
 
     /**

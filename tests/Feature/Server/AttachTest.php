@@ -296,7 +296,7 @@ it('supplies a new cursor in a heartbeat after an empty log could not number the
         $r = SseReader::open($path, ['Last-Event-ID' => $cursor]);
         $r->start(replaying: true);
         expect($r->attached()['id'])->toBeNull();
-        expect($r->nextRaw())->toBe(': ping');
+        expect($r->nextRaw())->toBe("event: murmur.heartbeat\ndata: {}");
 
         if ($i === 0) {
             $r->close();
@@ -308,7 +308,7 @@ it('supplies a new cursor in a heartbeat after an empty log could not number the
 
     do {
         $frame = $r->next();
-    } while ($frame['comment'] === 'ping' && hrtime(true) < $deadline);
+    } while ($frame['event'] === 'murmur.heartbeat' && $frame['id'] === null && hrtime(true) < $deadline);
 
     expect($frame)->toMatchArray(['event' => 'murmur.heartbeat', 'id' => $id, 'data' => '{}']);
     $r->close();

@@ -287,23 +287,23 @@ class Hub
     }
 
     /**
-     * Share one numbered heartbeat and one fallback comment across the given connections.
+     * Share one numbered heartbeat and one unnumbered fallback across the given connections.
      *
      * @param  SplObjectStorage<Connection, mixed>  $connections
      */
     protected function heartbeatConnections(SplObjectStorage $connections): void
     {
         $position = $this->lastDispatchedId;
-        $comment = Frame::comment();
+        $fallback = Frame::heartbeat();
 
         if ($position === null) {
-            $this->sendTo($connections, fn (Connection $connection) => $connection->send($comment));
+            $this->sendTo($connections, fn (Connection $connection) => $connection->send($fallback));
 
             return;
         }
 
         $frame = Frame::heartbeat($position);
-        $this->sendTo($connections, fn (Connection $connection) => $connection->sendHeartbeat($position, $frame, $comment));
+        $this->sendTo($connections, fn (Connection $connection) => $connection->sendHeartbeat($position, $frame, $fallback));
     }
 
     /**

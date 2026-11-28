@@ -73,7 +73,7 @@ class Connection
     /**
      * Send a heartbeat at the hub's dispatched position.
      */
-    public function sendHeartbeat(EventId $position, string $frame, string $comment): void
+    public function sendHeartbeat(EventId $position, string $frame, string $fallback): void
     {
         $this->send($frame);
     }

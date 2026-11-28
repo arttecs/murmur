@@ -54,7 +54,7 @@ it('sends heartbeats to every connection', function () {
     [$a, $out] = fakeConnection();
     $hub->attach($a, ['news']);
     $hub->heartbeat();
-    expect($out())->toBe(": ping\n\n");
+    expect($out())->toBeFrame::heartbeat();
 });
 
 it('advances an idle connection past dispatched events and still delivers newer events exactly once', function () {
@@ -74,7 +74,7 @@ it('advances an idle connection past dispatched events and still delivers newer 
     expect($out())->toBe(Frame::attached(null)."id: 10-2\nevent: murmur.heartbeat\ndata: {}\n\n".Frame::event($live));
 });
 
-it('uses a comment heartbeat while held and while the dispatched position is behind the marker', function () {
+it('uses an unnumbered heartbeat while held and while the dispatched position is behind the marker', function () {
     $hub = new Hub;
     [, $out, $stream] = fakeConnection();
     $connection = new HeldConnection($stream);
@@ -89,10 +89,10 @@ it('uses a comment heartbeat while held and while the dispatched position is beh
     $hub->heartbeat();
     $hub->dispatch(new Event('news', 'late-fresh', id: $tail));
 
-    expect($out())->toBe(Frame::attached($tail).": ping\n\n: ping\n\n");
+    expect($out())->toBe(Frame::attached($tail)."event: murmur.heartbeat\ndata: {}\n\nevent: murmur.heartbeat\ndata: {}\n\n");
 
     $hub->heartbeat();
-    expect($out())->toBe(Frame::attached($tail).": ping\n\n: ping\n\nid: 10-3\nevent: murmur.heartbeat\ndata: {}\n\n");
+    expect($out())->toBe(Frame::attached($tail)."event: murmur.heartbeat\ndata: {}\n\nevent: murmur.heartbeat\ndata: {}\n\nid: 10-3\nevent: murmur.heartbeat\ndata: {}\n\n");
 });
 
 it('advances a heartbeat past an excluded event without delivering it', function () {
@@ -250,13 +250,13 @@ it('sends one heartbeat per connection over a full rotation', function () {
         $hub->heartbeatSlice();
     }
 
-    expect(array_map(fn ($out) => $out(), $outputs))->toBe(array_fill(0, 8, Frame::comment()));
+    expect(array_map(fn ($out) => $out(), $outputs))->toBe(array_fill(0, 8, Frame::heartbeat()));
 
     for ($tick = 0; $tick < 4; $tick++) {
         $hub->heartbeatSlice();
     }
 
-    expect(array_map(fn ($out) => $out(), $outputs))->toBe(array_fill(0, 8, Frame::comment().Frame::comment()));
+    expect(array_map(fn ($out) => $out(), $outputs))->toBe(array_fill(0, 8, Frame::heartbeat().Frame::heartbeat()));
 });
 
 it('delays the first heartbeat of a new connection by at least half a rotation', function () {
@@ -343,10 +343,10 @@ it('keeps a reattached connection in its original heartbeat slice', function () 
     $hub->attach($second, ['other']);
 
     $hub->heartbeatSlice();
-    expect($firstOutput())->toBe(Frame::comment())->and($secondOutput())->toBe('');
+    expect($firstOutput())->toBe(Frame::heartbeat())->and($secondOutput())->toBe('');
 
     $hub->heartbeatSlice();
-    expect($secondOutput())->toBe(Frame::comment());
+    expect($secondOutput())->toBe(Frame::heartbeat());
 });
 
 it('reads the latest dispatched position when each heartbeat slice runs', function () {
@@ -362,7 +362,7 @@ it('reads the latest dispatched position when each heartbeat slice runs', functi
     $hub->dispatch(new Event('other', 'updated', id: $position));
     $hub->heartbeatSlice();
 
-    expect($firstOutput())->toBe(Frame::comment())->and($secondOutput())->toBe(Frame::heartbeat($position));
+    expect($firstOutput())->toBe(Frame::heartbeat())->and($secondOutput())->toBe(Frame::heartbeat($position));
 });
 
 it('closes a failing connection and still writes to the rest of its slice', function () {
@@ -380,14 +380,14 @@ it('closes a failing connection and still writes to the rest of its slice', func
     $hub->attach($broken, ['news']);
     $hub->attach($healthy, ['news']);
     $hub->heartbeatSlice();
-    expect($earlierOutput())->toBe(Frame::comment());
+    expect($earlierOutput())->toBe(Frame::heartbeat());
 
     $hub->heartbeatSlice();
 
     expect($reason)->toBe('error')
         ->and($hub->connectionCount())->toBe(2)
-        ->and($healthyOutput())->toBe(Frame::comment())
-        ->and($earlierOutput())->toBe(Frame::comment());
+        ->and($healthyOutput())->toBe(Frame::heartbeat())
+        ->and($earlierOutput())->toBe(Frame::heartbeat());
 });
 
 it('never schedules the first heartbeat earlier than half a rotation for any slice count', function (int $slices) {

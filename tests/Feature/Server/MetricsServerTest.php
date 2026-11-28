@@ -132,7 +132,7 @@ it('counts the bytes in a heartbeat without treating it as an event', function (
     })['retry'])->toBe('3000');
     $connected = "event: murmur.connected\ndata: {\"connection_id\":\"{$id}\",\"protocol\":1,\"capabilities\":[\"post\"],\"heartbeat\":0.1,\"control\":\"{$control}\"}\n\n";
 
-    $heartbeat = ': ping';
+    $heartbeat = "event: murmur.heartbeat\ndata: {}";
 
     if ($numbered) {
         $log->append(new Event('other', 'unrelated'));
