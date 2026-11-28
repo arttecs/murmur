@@ -140,6 +140,8 @@ return [
         'connection' => (string) env('MURMUR_REDIS_CONNECTION', 'default'),
         /** Redis URL used by the server for live reading and replay. */
         'url' => (string) env('MURMUR_REDIS_URL', 'redis://127.0.0.1:6379'),
+        /** Pub/Sub channel prefix for relaying subscription changes. */
+        'relay_prefix' => (string) env('MURMUR_REDIS_RELAY_PREFIX', 'murmur:relay'),
         /** Stream name before Laravel's Redis key prefix. Set this to isolate applications in one database. */
         'stream' => (string) env('MURMUR_REDIS_STREAM', 'murmur:events'),
         /** Seconds allowed for a Redis query outside the blocking live read. Increase this for slower Redis round trips. */

@@ -4,6 +4,7 @@ namespace Arttecs\Murmur\Server;
 
 use Arttecs\Murmur\Contracts\EventLog;
 use Arttecs\Murmur\Contracts\SubscriptionAuthorizer;
+use Arttecs\Murmur\Contracts\SubscriptionRelay;
 use Arttecs\Murmur\Server\Auth\JwtSubscriptionAuthorizer;
 use Arttecs\Murmur\Server\Http\Cors;
 use Arttecs\Murmur\Server\Http\PublishHandler;
@@ -157,7 +158,9 @@ class Server
     protected bool $closed = false;
 
     /**
-     * Create a server with an event log and optional loop, logger, subscription authorizer, and lifecycle recorder.
+     * Create a server with an event log and optional server integrations.
+     *
+     * @param  ?SubscriptionRelay  $relay  Cross-node subscription transport.
      */
     public function __construct(
         protected ServerConfig $config,
@@ -166,10 +169,14 @@ class Server
         protected ?LoggerInterface $logger = null,
         ?SubscriptionAuthorizer $authorizer = null,
         ?LifecycleRecorder $lifecycle = null,
+        protected ?SubscriptionRelay $relay = null,
     ) {
         $this->authorizer = $authorizer ?? new JwtSubscriptionAuthorizer($config->secret);
         $this->loop = $loop ?? Loop::get();
         $this->metrics = new Metrics;
+        if ($relay !== null) {
+            $this->metrics->gauge('murmur_relay_healthy', 'Whether the subscription relay can receive messages.', fn (): int => (int) ($this->relay?->healthy() ?? false));
+        }
         $heartbeatSlices = (int) max(1, min(50, floor($config->heartbeatSeconds / 0.1)));
         $this->hub = new Hub($this->metrics, $lifecycle, $heartbeatSlices);
 
@@ -227,7 +234,7 @@ class Server
         $accepting = fn (): bool => $this->shutdown === null;
         $change = $registry === null
             ? null
-            : new SubscriptionChangeHandler($this->config, $registry, $this->authorizer, $accepting, $this->metrics);
+            : new SubscriptionChangeHandler($this->config, $registry, $this->authorizer, $accepting, $this->metrics, $this->relay);
         $sse = new SseHandler(
             $this->config,
             $this->log,
@@ -311,6 +318,14 @@ class Server
 
         if ($this->logger !== null) {
             ErrorReporter::logUsing($this->logger);
+        }
+
+        if ($change !== null && $this->relay !== null) {
+            try {
+                $this->relay->listen($registry->node, $change->receive(...));
+            } catch (Throwable $error) {
+                ErrorReporter::report($error);
+            }
         }
 
         $this->heartbeat = new PeriodicTimer(
@@ -505,6 +520,7 @@ class Server
         }
 
         $this->shutdown = new Deferred;
+        $this->closeRelay();
         $this->logInfo('Murmur graceful shutdown started.');
         $this->socket?->close();
         $this->socket = null;
@@ -592,6 +608,7 @@ class Server
         }
 
         $this->closed = true;
+        $this->closeRelay();
         $this->socket?->close();
         $this->socket = null;
         $this->hub->closeAll();
@@ -625,6 +642,19 @@ class Server
         if ($this->shutdown !== null) {
             $this->logInfo('Murmur graceful shutdown finished.');
             $this->shutdown->resolve(null);
+        }
+    }
+
+    /** Close the optional relay once and isolate transport failures. */
+    protected function closeRelay(): void
+    {
+        $relay = $this->relay;
+        $this->relay = null;
+
+        try {
+            $relay?->close();
+        } catch (Throwable $error) {
+            ErrorReporter::report($error);
         }
     }
 }

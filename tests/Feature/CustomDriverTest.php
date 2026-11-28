@@ -7,6 +7,7 @@ use Arttecs\Murmur\Facades\Murmur;
 use Arttecs\Murmur\MurmurManager;
 use Arttecs\Murmur\Server\Event;
 use Arttecs\Murmur\Server\Log\MemoryEventLog;
+use Arttecs\Murmur\Server\Relay\RedisSubscriptionRelay;
 use Arttecs\Murmur\Tests\Support\FakePublisher;
 use Arttecs\Murmur\Tests\Support\ServerHarness;
 use Arttecs\Murmur\Tests\Support\SlowReplayLog;
@@ -77,4 +78,18 @@ it('keeps the unsupported driver errors for both factories', function () {
         ->toThrow(InvalidArgumentException::class, 'Unsupported Murmur publisher driver [carrier-pigeon].');
     expect(fn () => app(ServeCommand::class)->makeLog())
         ->toThrow(InvalidArgumentException::class, 'Unsupported Murmur server driver [carrier-pigeon].');
+});
+
+it('provides a relay for Redis and supports an optional relay factory', function () {
+    $manager = app(MurmurManager::class);
+    config(['murmur.driver' => 'http']);
+    expect($manager->subscriptionRelay())->toBeNull();
+    config(['murmur.driver' => 'redis']);
+    $relay = $manager->subscriptionRelay();
+    expect($relay)->toBeInstanceOf(RedisSubscriptionRelay::class);
+    config(['murmur.driver' => 'custom']);
+    expect($manager->subscriptionRelay())->toBeNull();
+    Murmur::relayUsing(fn (Application $app) => $relay);
+    expect($manager->subscriptionRelay())->toBe($relay);
+    $relay->close();
 });

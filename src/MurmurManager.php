@@ -7,6 +7,7 @@ use Arttecs\Murmur\Contracts\MetricsStore;
 use Arttecs\Murmur\Contracts\Publisher;
 use Arttecs\Murmur\Contracts\PublishesToManyTopics;
 use Arttecs\Murmur\Contracts\SubscriptionAuthorizer;
+use Arttecs\Murmur\Contracts\SubscriptionRelay;
 use Arttecs\Murmur\Exceptions\MetricsStoreNotConfigured;
 use Arttecs\Murmur\Exceptions\PublishFailed;
 use Arttecs\Murmur\Metrics\CacheMetricsStore;
@@ -21,6 +22,7 @@ use Arttecs\Murmur\Server\Auth\TokenIssuer;
 use Arttecs\Murmur\Server\Event;
 use Arttecs\Murmur\Server\Log\MemoryEventLog;
 use Arttecs\Murmur\Server\Log\RedisEventLog;
+use Arttecs\Murmur\Server\Relay\RedisSubscriptionRelay;
 use Arttecs\Murmur\Server\Server;
 use Arttecs\Murmur\Testing\MurmurFake;
 use Closure;
@@ -75,6 +77,9 @@ class MurmurManager
      * @var (Closure(Application): SubscriptionAuthorizer)|null
      */
     protected ?Closure $subscriptionAuthorizerFactory = null;
+
+    /** Factory for the server's optional subscription relay. */
+    protected ?Closure $subscriptionRelayFactory = null;
 
     /**
      * The callbacks to run when the Artisan command creates the server.
@@ -184,6 +189,31 @@ class MurmurManager
             ),
             default => throw new InvalidArgumentException("Unsupported Murmur server driver [{$driver}]."),
         };
+    }
+
+    /**
+     * Register the factory for the server's subscription relay.
+     *
+     * @param  Closure(Application): SubscriptionRelay  $factory
+     */
+    public function relayUsing(Closure $factory): void
+    {
+        $this->subscriptionRelayFactory = $factory;
+    }
+
+    /** Build the configured relay without contacting Redis. */
+    public function subscriptionRelay(): ?SubscriptionRelay
+    {
+        if ($this->subscriptionRelayFactory !== null) {
+            return ($this->subscriptionRelayFactory)($this->app);
+        }
+
+        return $this->config->get('murmur.driver') === 'redis'
+            ? new RedisSubscriptionRelay(
+                $this->config->get('murmur.redis.url'),
+                $this->config->get('murmur.redis.relay_prefix', 'murmur:relay'),
+            )
+            : null;
     }
 
     /**
