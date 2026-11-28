@@ -36,6 +36,18 @@ For a page on another origin, add the page’s origin to the server’s `MURMUR_
 
 When the server advertises live subscriptions, joins, leaves, and private token renewals share the open stream. `subscriptionTimeoutMs` defaults to 5000. If a join or leave cannot be applied live, the client reconnects with the desired channels. `stats().subscriptionChanges` counts requests sent, including retries, and `stats().subscriptionFallbacks` counts changes that triggered a reconnect.
 
+## Liveness
+
+Murmur resumes from the last replay cursor when an open stream goes quiet. The watchdog uses twice the server's advertised heartbeat interval plus five seconds. Older servers require an explicit timeout. Heartbeats and other delivered stream events refresh the deadline, including on independent streams opened with `client.stream(url)`. The shared connection reports inactivity retries in `stats().staleReconnects`.
+
+When browser lifecycle events are available, the shared connection can retry immediately on network recovery or when the page becomes active. It suspends when the page enters the back/forward cache and resumes on restore, retaining subscriptions and the replay cursor.
+
+| Option | Default | Behavior |
+| --- | --- | --- |
+| `heartbeatTimeoutMs` | Derived from the server heartbeat | Set a positive timeout in milliseconds or use `false` to disable the watchdog. |
+| `closeWhenHiddenMs` | `false` | Set a positive delay in milliseconds to suspend the shared connection while hidden and resume when visible. |
+| `lifecycle` | Enabled | Set to `false` to disable browser network and page lifecycle handling. |
+
 ## Laravel Echo
 
 Install Murmur and Laravel Echo 2.6.3 or a later 2.x release.
