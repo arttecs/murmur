@@ -613,6 +613,199 @@ it('catches up a backpressured replacement during concurrent live publishes with
     $reader->attached();
 })->skip(! extension_loaded('pcntl') || ! extension_loaded('posix'));
 
+it('delivers a maximum-size UTF-8 publish to every worker and shares large batch data during replay', function () {
+    fclose($this->listener);
+    [$this->supervisor, $second] = startMemoryServeWorkers($this->directory, $this->port, [
+        'MURMUR_TEST_WORKER_MEMORY' => '64M',
+        'MURMUR_HEARTBEAT' => '60',
+    ]);
+    waitForServeWorkers(fn () => str_contains($this->supervisor->getOutput(), '(2 workers)'), $this->supervisor);
+    $readers = [streamFromServeWorker($this->port), streamFromServeWorker($second)];
+    foreach ($readers as $reader) {
+        $reader->start();
+    }
+
+    $topics = ['news', ...array_map(fn (int $i) => "topic-{$i}", range(1, 99))];
+    $event = ['topics' => $topics, 'event' => 'utf8', 'data' => ''];
+    $bytes = 65_536 - strlen(json_encode($event, JSON_THROW_ON_ERROR));
+    $event['data'] = str_repeat('日', intdiv($bytes, 3)).str_repeat('x', $bytes % 3);
+    $response = await(publishToServeWorker($this->port, $event));
+    expect($response->getStatusCode())->toBe(202);
+    $ids = json_decode((string) $response->getBody(), true)['ids'];
+    expect($ids)->toHaveCount(100);
+    foreach ($readers as $reader) {
+        expect($reader->next())->toMatchArray(['event' => 'utf8', 'id' => $ids[0]]);
+        $reader->close();
+    }
+
+    $indexFile = $this->directory.'/index-2';
+    $oldPid = (int) file_get_contents($indexFile);
+    $replay = [];
+    foreach (range(1, 4) as $index) {
+        $response = await(publishToServeWorker($this->port, [
+            'topics' => array_slice($topics, 0, 30), 'event' => 'array', 'data' => array_fill(0, 26_000, $index),
+        ]));
+        expect($response->getStatusCode())->toBe(202);
+        $replay[] = json_decode((string) $response->getBody(), true)['ids'][0];
+    }
+
+    expect((int) file_get_contents($indexFile))->toBe($oldPid)
+        ->and($this->supervisor->getOutput())->not->toContain('Restarting');
+    posix_kill($oldPid, SIGKILL);
+    waitForServeWorkers(fn () => (int) file_get_contents($indexFile) !== $oldPid && str_contains(requestServeWorker($second), '200 OK'), $this->supervisor);
+    $reader = streamFromServeWorker($second, $ids[99]);
+    $reader->start(replaying: true);
+    foreach ($replay as $id) {
+        expect($reader->next())->toMatchArray(['event' => 'array', 'id' => $id]);
+    }
+    $reader->attached();
+})->skip(! extension_loaded('pcntl') || ! extension_loaded('posix'));
+
+it('signals a replay gap while keeping a worker that falls off the batch log', function () {
+    fclose($this->listener);
+    [$this->supervisor, $second] = startMemoryServeWorkers($this->directory, $this->port, ['MURMUR_LOG_SIZE' => '3']);
+    waitForServeWorkers(fn () => str_contains($this->supervisor->getOutput(), '(2 workers)'), $this->supervisor);
+    $reader = streamFromServeWorker($second);
+    $reader->start();
+    $indexFile = $this->directory.'/index-2';
+    $pid = (int) file_get_contents($indexFile);
+    posix_kill($pid, SIGSTOP);
+    try {
+        foreach (range(1, 24) as $index) {
+            expect(await(publishToServeWorker($this->port, [
+                'topic' => 'news', 'event' => 'burst', 'data' => str_repeat('x', 60_000),
+            ]))->getStatusCode())->toBe(202);
+        }
+    } finally {
+        posix_kill($pid, SIGCONT);
+    }
+
+    $seen = [];
+    do {
+        $seen[] = $reader->next()['event'];
+    } while (end($seen) === 'burst' && count($seen) <= 24);
+
+    expect($seen)->toContain('murmur.gap')
+        ->and((int) file_get_contents($indexFile))->toBe($pid)
+        ->and($this->supervisor->getOutput())->not->toContain('Restarting');
+})->skip(! extension_loaded('pcntl') || ! extension_loaded('posix'));
+
+it('waits for a lagging replica before attaching at the supplied head', function () {
+    fclose($this->listener);
+    [$this->supervisor, $second] = startMemoryServeWorkers($this->directory, $this->port);
+    waitForServeWorkers(fn () => str_contains($this->supervisor->getOutput(), '(2 workers)'), $this->supervisor);
+    $worker = (int) file_get_contents($this->directory.'/index-2');
+    $supervisor = $this->supervisor->getPid();
+    posix_kill($worker, SIGSTOP);
+    try {
+        foreach (range(1, 24) as $index) {
+            $response = await(publishToServeWorker($this->port, ['topic' => 'news', 'event' => 'old', 'data' => str_repeat('x', 60_000)]));
+            expect($response->getStatusCode())->toBe(202);
+        }
+        $head = json_decode((string) $response->getBody(), true)['id'];
+        posix_kill($supervisor, SIGSTOP);
+        posix_kill($worker, SIGCONT);
+        $reader = streamFromServeWorker($second, $head);
+        $reader->start(replaying: true);
+    } finally {
+        posix_kill($worker, SIGCONT);
+        posix_kill($supervisor, SIGCONT);
+    }
+
+    expect($reader->attached()['id'])->toBe($head);
+    $response = await(publishToServeWorker($second, ['topic' => 'news', 'event' => 'fresh']));
+    $tail = json_decode((string) $response->getBody(), true)['id'];
+    expect($reader->next())->toMatchArray(['event' => 'fresh', 'id' => $tail]);
+
+    $future = streamFromServeWorker($second, '999999999999999999-0');
+    $future->start(replaying: true);
+    expect($future->attached()['id'])->toBe($tail);
+})->skip(! extension_loaded('pcntl') || ! extension_loaded('posix'));
+
+it('fails oversized and interrupted relay calls and serves workers during supervisor shutdown', function () {
+    fclose($this->listener);
+    $this->supervisor = startServeWorkers($this->directory, $this->port, env: [
+        'MURMUR_TEST_PROTOCOL_PEERS' => '1',
+        'MURMUR_TEST_STALL_SECONDS' => '30',
+    ], shortDeadlines: true);
+    waitForServeWorkers(fn () => str_contains($this->supervisor->getOutput(), 'Both workers ready'), $this->supervisor);
+
+    touch($this->directory.'/oversize');
+    waitForServeWorkers(fn () => is_file($this->directory.'/oversize-result'), $this->supervisor);
+    expect(file_get_contents($this->directory.'/oversize-result'))->toBe('null');
+    $origin = (int) file_get_contents($this->directory.'/index-1');
+    expect(serveWorkerAlive($origin))->toBeTrue();
+
+    touch($this->directory.'/oversize-reply');
+    waitForServeWorkers(fn () => is_file($this->directory.'/oversize-reply-result'), $this->supervisor);
+    expect(file_get_contents($this->directory.'/oversize-reply-result'))->toBe('null');
+
+    touch($this->directory.'/hold');
+    waitForServeWorkers(fn () => is_file($this->directory.'/call-arrived'), $this->supervisor);
+    $indexFile = $this->directory.'/index-2';
+    $target = (int) file_get_contents($indexFile);
+    posix_kill($target, SIGKILL);
+    waitForServeWorkers(fn () => is_file($this->directory.'/hold-result'), $this->supervisor);
+    expect(file_get_contents($this->directory.'/hold-result'))->toBe('null');
+    waitForServeWorkers(fn () => (int) file_get_contents($indexFile) !== $target, $this->supervisor);
+
+    $this->supervisor->signal(SIGTERM);
+    waitForServeWorkers(fn () => is_file($this->directory.'/drain-publish') && is_file($this->directory.'/drain-relay'), $this->supervisor);
+    expect(json_decode(file_get_contents($this->directory.'/drain-publish'), true))->toHaveCount(1)
+        ->and(json_decode(file_get_contents($this->directory.'/drain-relay'), true))->toBe(['draining' => true]);
+    touch($this->directory.'/exit');
+    waitForServeWorkers(fn () => ! $this->supervisor->isRunning());
+    expect($this->supervisor->getExitCode())->toBe(0);
+})->skip(! extension_loaded('pcntl') || ! extension_loaded('posix'));
+
+it('returns 503 without sending publishes that exceed the outbound backlog limit', function () {
+    fclose($this->listener);
+    [$this->supervisor] = startMemoryServeWorkers($this->directory, $this->port, ['MURMUR_MAX_PAYLOAD_BYTES' => '2000000']);
+    waitForServeWorkers(fn () => str_contains($this->supervisor->getOutput(), '(2 workers)'), $this->supervisor);
+    $reader = streamFromServeWorker($this->port);
+    $reader->start();
+
+    $pid = $this->supervisor->getPid();
+    posix_kill($pid, SIGSTOP);
+    try {
+        $requests = [];
+        foreach (range(1, 10) as $index) {
+            $requests[] = publishToServeWorker($this->port, [
+                'topic' => 'news', 'event' => "backlog-{$index}", 'data' => str_repeat('x', 1_050_000),
+            ])->then(function ($response) use ($pid) {
+                if ($response->getStatusCode() === 503) {
+                    posix_kill($pid, SIGCONT);
+                }
+
+                return $response;
+            });
+        }
+        $responses = await(all($requests));
+    } finally {
+        posix_kill($pid, SIGCONT);
+    }
+
+    $accepted = [];
+    $rejected = [];
+    foreach ($responses as $index => $response) {
+        $event = 'backlog-'.($index + 1);
+        if ($response->getStatusCode() === 202) {
+            $accepted[] = $event;
+        } else {
+            expect($response->getStatusCode())->toBe(503);
+            $rejected[] = $event;
+        }
+    }
+    expect($accepted)->not->toBeEmpty()->and($rejected)->not->toBeEmpty();
+    expect(await(publishToServeWorker($this->port, ['topic' => 'news', 'event' => 'sentinel']))->getStatusCode())->toBe(202);
+    $delivered = [];
+    while (($event = $reader->next(3)['event']) !== 'sentinel') {
+        $delivered[] = $event;
+        expect(count($delivered))->toBeLessThanOrEqual(count($accepted));
+    }
+    expect($delivered)->toEqualCanonicalizing($accepted);
+})->skip(! extension_loaded('pcntl') || ! extension_loaded('posix'));
+
 it('delivers whispers across Redis workers sharing a listening port', function () {
     [$redis, $key, $url] = redisStream();
     fclose($this->listener);
