@@ -45,7 +45,7 @@ export async function startMurmur(): Promise<{ address: string; stop: () => Prom
     await close(socket)
   }
 
-  const child = spawn('php', [serverScript, String(port), secret], { stdio: ['ignore', 'pipe', 'pipe'] })
+  const child = spawn('php', [serverScript, String(port), secret, `http://127.0.0.1:${port}`], { stdio: ['ignore', 'pipe', 'pipe'] })
   const closed = new Promise<void>(resolve => child.once('close', () => resolve()))
   let stdout = ''
   let stderr = ''

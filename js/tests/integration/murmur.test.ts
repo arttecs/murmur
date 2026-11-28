@@ -10,6 +10,8 @@ import { close, listen, publish, startMurmur, tokenFor } from './server'
 type Attempt = {
   /** The address the client requested. */
   url: URL
+  /** The HTTP method of the stream request. */
+  method: string
   /** Subscription fields from either wire format. */
   parameters: URLSearchParams
   /** The status returned by the server. */
@@ -19,9 +21,6 @@ type Attempt = {
   /** Aborts the HTTP response without affecting other SSE requests. */
   interrupt: () => void
 }
-
-/** The multiplexed transport under test. */
-let transport: 'fetch' | 'eventsource'
 
 /** The server shared by the integration cases. */
 let murmur: Awaited<ReturnType<typeof startMurmur>>
@@ -77,9 +76,11 @@ async function startAuth(
 
 /** Creates a client that records real SSE responses and can gate reconnect requests. */
 function client(
+  transport: NonNullable<MurmurOptions['transport']>,
   options: Partial<MurmurOptions> = {},
   attempts: Attempt[] = [],
   beforeReconnect?: () => Promise<void>,
+  origin?: string,
 ): Murmur {
   /** Records and forwards an SSE request with an independently interruptible signal. */
   const observe: typeof fetch = async (input, request) => {
@@ -98,12 +99,14 @@ function client(
       if (cursor !== null) parameters.set('lastEventId', cursor)
     }
     const controller = new AbortController()
-    const attempt: Attempt = { url, parameters, interrupt: () => controller.abort(new Error('SSE connection interrupted')) }
+    const attempt: Attempt = { url, method: request?.method ?? 'GET', parameters, interrupt: () => controller.abort(new Error('SSE connection interrupted')) }
     attempts.push(attempt)
     const signal = request?.signal
       ? AbortSignal.any([request.signal, controller.signal])
       : controller.signal
-    const response = await fetch(input, { ...request, signal })
+    const headers = new Headers(request?.headers)
+    if (origin !== undefined && request?.method === 'POST') headers.set('Origin', origin)
+    const response = await fetch(input, { ...request, headers, signal })
     attempt.status = response.status
     return response
   }
@@ -127,8 +130,9 @@ function client(
     }
   }
 
+  if (transport === 'auto') vi.stubGlobal('EventSource', ObservedEventSource)
   const m = new Murmur({
-    url: `${murmur.address}/sse`, EventSource: ObservedEventSource, streamFetch: observe, transport, ...options,
+    url: `${murmur.address}/sse`, EventSource: transport === 'auto' ? undefined : ObservedEventSource, streamFetch: observe, transport, ...options,
   })
   clients.push(m)
   return m
@@ -150,30 +154,28 @@ async function expectNoRetry(attempts: Attempt[], count: number, retryDelay: num
   expect(attempts).toHaveLength(count)
 }
 
+beforeAll(async () => {
+  murmur = await startMurmur()
+}, 10_000)
+
+afterEach(async () => {
+  for (const m of clients.splice(0)) m.close()
+  vi.unstubAllGlobals()
+  if (authServer) {
+    await close(authServer)
+    authServer = undefined
+  }
+})
+
+afterAll(async () => {
+  await murmur?.stop()
+})
+
 describe.each(['fetch', 'eventsource'] as const)('Murmur client and PHP server (%s)', kind => {
-  beforeAll(async () => {
-    transport = kind
-    murmur = await startMurmur()
-  }, 10_000)
-
-  afterEach(async () => {
-    for (const m of clients.splice(0)) {
-      m.close()
-    }
-    if (authServer) {
-      await close(authServer)
-      authServer = undefined
-    }
-  })
-
-  afterAll(async () => {
-    await murmur?.stop()
-  })
-
   it('delivers the unwrapped payload to a public channel', async () => {
     const connected = vi.fn()
     const updated = vi.fn<(data: unknown) => void>()
-    const m = client()
+    const m = client(kind)
     m.on('connected', connected)
     m.channel('news').listen('.updated', updated)
     await vi.waitFor(() => expect(connected).toHaveBeenCalledExactlyOnceWith(), waitOptions)
@@ -188,7 +190,7 @@ describe.each(['fetch', 'eventsource'] as const)('Murmur client and PHP server (
     const { endpoint, requests } = await startAuth(() => tokenFor([allowed], 60))
     const connected = vi.fn()
     const shipped = vi.fn<(data: unknown) => void>()
-    const authorized = client({ authEndpoint: endpoint })
+    const authorized = client(kind, { authEndpoint: endpoint })
     authorized.on('connected', connected)
     authorized.private('orders.42').listen('.shipped', shipped)
     await vi.waitFor(() => expect(connected).toHaveBeenCalledExactlyOnceWith(), waitOptions)
@@ -198,7 +200,7 @@ describe.each(['fetch', 'eventsource'] as const)('Murmur client and PHP server (
     await vi.waitFor(() => expect(shipped).toHaveBeenCalledExactlyOnceWith(payload), waitOptions)
 
     const attempts: Attempt[] = []
-    const refused = client({ authEndpoint: endpoint }, attempts)
+    const refused = client(kind, { authEndpoint: endpoint }, attempts)
     const opened = vi.fn()
     const disconnected = vi.fn()
     const received = vi.fn<(data: unknown) => void>()
@@ -219,7 +221,7 @@ describe.each(['fetch', 'eventsource'] as const)('Murmur client and PHP server (
       channel === 'private-denied' ? 403 : tokenFor([channel], 60),
     )
     const attempts: Attempt[] = []
-    const m = client({ authEndpoint: endpoint }, attempts)
+    const m = client(kind, { authEndpoint: endpoint }, attempts)
     const connected = vi.fn()
     const unauthorized = vi.fn()
     const denied = vi.fn()
@@ -257,7 +259,7 @@ describe.each(['fetch', 'eventsource'] as const)('Murmur client and PHP server (
     const connected = vi.fn()
     const namespaced = vi.fn<(data: unknown) => void>()
     const literal = vi.fn<(data: unknown) => void>()
-    const m = client()
+    const m = client(kind)
     m.on('connected', connected)
     m.channel('orders').listen('OrderShipped', namespaced).listen('.OrderShipped', literal)
     await vi.waitFor(() => expect(connected).toHaveBeenCalledExactlyOnceWith(), waitOptions)
@@ -283,7 +285,7 @@ describe.each(['fetch', 'eventsource'] as const)('Murmur client and PHP server (
     const connected = vi.fn()
     const disconnected = vi.fn()
     const received = vi.fn<(data: unknown) => void>()
-    const m = client({ authEndpoint: endpoint, retryMs: 20 }, attempts)
+    const m = client(kind, { authEndpoint: endpoint, retryMs: 20 }, attempts)
     m.on('connected', connected)
     m.on('disconnected', disconnected)
     m.private('renewal').listen('.updated', received)
@@ -317,7 +319,7 @@ describe.each(['fetch', 'eventsource'] as const)('Murmur client and PHP server (
 
   it('skips pre-join history and replays outage events after a new channel attaches', async () => {
     const attempts: Attempt[] = []
-    const m = client({ retryMs: 250 }, attempts)
+    const m = client(kind, { retryMs: 250 }, attempts)
     const first = vi.fn()
     const second = vi.fn()
     const disconnected = vi.fn()
@@ -417,8 +419,8 @@ describe.each(['fetch', 'eventsource'] as const)('Murmur client and PHP server (
     let resumeReconnect: (() => void) | undefined
     const excludedPublished = new Promise<void>(resolve => { resumeReconnect = resolve })
     const beforeReconnect = vi.fn(() => excludedPublished)
-    const sender = client({ retryMs: 1 }, attempts, beforeReconnect)
-    const recipient = client()
+    const sender = client(kind, { retryMs: 1 }, attempts, beforeReconnect)
+    const recipient = client(kind)
     const disconnected = vi.fn()
     const senderUpdates = vi.fn()
     const recipientUpdates = vi.fn()
@@ -460,13 +462,16 @@ describe.each(['fetch', 'eventsource'] as const)('Murmur client and PHP server (
     ])
   })
 
+})
+
+describe('MurmurStream and PHP server', () => {
   it('resumes a stream at the numbered marker when its requested cursor was ahead of the log', async () => {
     const topic = 'private-cursor-correction'
     const tail = await publish(murmur.address, topic, 'entry', 'stored before the join')
     const ahead = '999999999999999999-0'
     const received = vi.fn()
     const attempts: Attempt[] = []
-    client({ retryMs: 25 }, attempts).stream(streamUrl(topic, ahead, 60)).on('entry', received)
+    client('eventsource', { retryMs: 25 }, attempts).stream(streamUrl(topic, ahead, 60)).on('entry', received)
     await vi.waitFor(() => expect(attempts[0]?.attached).toBe(tail), waitOptions)
     expect(attempts[0]?.parameters.get('lastEventId')).toBe(ahead)
     expect(received).not.toHaveBeenCalled()
@@ -484,7 +489,7 @@ describe.each(['fetch', 'eventsource'] as const)('Murmur client and PHP server (
     const payload = { entry: 'retained' }
     await publish(murmur.address, topic, 'entry', payload)
 
-    client().stream(streamUrl(topic, '0-0', 60)).on('gap', gap).on('entry', received)
+    client('eventsource').stream(streamUrl(topic, '0-0', 60)).on('gap', gap).on('entry', received)
     await vi.waitFor(() => expect(received).toHaveBeenCalledExactlyOnceWith(payload), waitOptions)
     expect(gap).toHaveBeenCalledExactlyOnceWith()
   })
@@ -501,7 +506,7 @@ describe.each(['fetch', 'eventsource'] as const)('Murmur client and PHP server (
     const delivered: unknown[] = []
     const ended = vi.fn(() => delivered.push('end'))
     const expired = vi.fn()
-    client({ retryMs: streamRetryMs }, attempts).stream(url)
+    client('eventsource', { retryMs: streamRetryMs }, attempts).stream(url)
       .on('entry', data => delivered.push(data))
       .on('end', ended)
       .on('expired', expired)
@@ -524,7 +529,7 @@ describe.each(['fetch', 'eventsource'] as const)('Murmur client and PHP server (
     const expired = vi.fn()
     const ended = vi.fn()
     const received = vi.fn<(data: unknown) => void>()
-    client({ retryMs: streamRetryMs }, attempts).stream(url, { maxFailures: 3 })
+    client('eventsource', { retryMs: streamRetryMs }, attempts).stream(url, { maxFailures: 3 })
       .on('expired', expired)
       .on('end', ended)
       .on('entry', received)
@@ -534,5 +539,21 @@ describe.each(['fetch', 'eventsource'] as const)('Murmur client and PHP server (
     expect(attempts.map(attempt => [attempt.url.href, attempt.status])).toEqual([[url, 401], [url, 401], [url, 401]])
     expect(ended).not.toHaveBeenCalled()
     expect(received).not.toHaveBeenCalled()
+  })
+})
+
+describe('automatic transport negotiation', () => {
+  it.each(['absent', 'null', 'public'] as const)('negotiates with %s Origin', async origin => {
+    const attempts: Attempt[] = []
+    const m = client('auto', {}, attempts, undefined, origin === 'public' ? murmur.address : origin === 'null' ? 'null' : undefined)
+    const received = vi.fn()
+    const topic = `auto-${origin}`
+    m.channel(topic).listen('.update', received)
+    await vi.waitFor(() => expect(attempts.map(({ method, status }) => [method, status])).toEqual(
+      origin === 'null' ? [['POST', 403], ['GET', 200]] : [['POST', 200]],
+    ), waitOptions)
+    await vi.waitFor(() => expect(m.stats().connected).toBe(true), waitOptions)
+    await publish(murmur.address, topic, 'update', 'ready')
+    await vi.waitFor(() => expect(received).toHaveBeenCalledExactlyOnceWith('ready'), waitOptions)
   })
 })

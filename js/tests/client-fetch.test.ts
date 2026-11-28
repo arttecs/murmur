@@ -38,7 +38,9 @@ it.each([404, 405, 403])('stays on EventSource after legacy or origin response %
   })
   const streamFetch = vi.fn(async () => new Response('{"error":"origin_not_allowed"}', { status }))
   const authorizer = vi.fn(async () => ({ token: 'secret', expires_at: Date.now() / 1000 + 1000 }))
-  const client = new Murmur({ url: 'https://example.test/sse', streamFetch, authorizer, retryMs: 1, retryJitter: 0 })
+  const client = new Murmur({ url: 'https://example.test/sse', streamFetch, authorizer, retryMs: 30_000, retryJitter: 0 })
+  const disconnected = vi.fn()
+  client.on('disconnected', disconnected)
   try {
     client.private('news')
     await vi.waitFor(() => expect(opened).toHaveBeenCalledOnce())
@@ -46,6 +48,7 @@ it.each([404, 405, 403])('stays on EventSource after legacy or origin response %
     await vi.waitFor(() => expect(opened).toHaveBeenCalledTimes(2))
     expect(streamFetch).toHaveBeenCalledOnce()
     expect(authorizer).toHaveBeenCalledOnce()
+    expect(disconnected).not.toHaveBeenCalled()
   } finally {
     client.close()
   }
@@ -62,6 +65,10 @@ it.each([undefined, ['post']] as const)('uses the fallback announcement %j to se
       super()
       opened()
       queueMicrotask(() => {
+        if (opened.mock.calls.length === 2 && !capabilities) {
+          this.dispatchEvent(new Event('error'))
+          return
+        }
         this.dispatchEvent(new Event('open'))
         this.dispatchEvent(new MessageEvent('murmur.connected', {
           data: JSON.stringify({ connection_id: 'a'.repeat(32), protocol: 1, capabilities }),
@@ -79,7 +86,7 @@ it.each([undefined, ['post']] as const)('uses the fallback announcement %j to se
     if (capabilities) {
       await vi.waitFor(() => expect(streamFetch).toHaveBeenCalledTimes(2))
     } else {
-      await vi.waitFor(() => expect(opened).toHaveBeenCalledTimes(2))
+      await vi.waitFor(() => expect(opened).toHaveBeenCalledTimes(3))
       expect(streamFetch).toHaveBeenCalledOnce()
     }
   } finally {
@@ -130,6 +137,254 @@ it.each(['auto', 'eventsource', 'fetch'] as const)('respects %s with an injected
     client.channel('news')
     await vi.waitFor(() => expect(transport === 'fetch' ? streamFetch : opened).toHaveBeenCalledOnce())
     expect(transport === 'fetch' ? opened : streamFetch).not.toHaveBeenCalled()
+  } finally {
+    client.close()
+  }
+})
+
+it('retries fetch when the fallback URL exceeds the budget', async () => {
+  const fallback = vi.fn()
+  vi.stubGlobal('EventSource', fallback)
+  const streamFetch = vi.fn<typeof fetch>().mockRejectedValueOnce(new TypeError('offline'))
+    .mockImplementation(async () => new Response(new ReadableStream(), { headers: { 'Content-Type': 'text/event-stream' } }))
+  const client = new Murmur({
+    url: 'https://example.test/sse', streamFetch, retryMs: 1,
+    authorizer: async () => ({ token: 'x'.repeat(7000), expires_at: Date.now() / 1000 + 1000 }),
+  })
+  try {
+    client.private('news')
+    await vi.waitFor(() => expect(streamFetch).toHaveBeenCalledTimes(2))
+    expect(fallback).not.toHaveBeenCalled()
+  } finally {
+    client.close()
+  }
+})
+
+it.each([400, 413])('stops on HTTP %s until subscriptions change', async status => {
+  const streamFetch = vi.fn(async () => new Response(null, { status }))
+  const client = new Murmur({ url: 'https://example.test/sse', streamFetch, retryMs: 1 })
+  const error = vi.fn()
+  const preparation = vi.fn()
+  client.on('error', error)
+  client.onConnectionPreparation(preparation)
+  try {
+    client.channel('news')
+    await vi.waitFor(() => expect(error).toHaveBeenCalledOnce())
+    expect(error.mock.calls[0]?.[0]?.message).toContain(String(status))
+    expect(streamFetch).toHaveBeenCalledOnce()
+    expect(preparation.mock.calls).toEqual([['connecting'], ['failed']])
+    client.channel('more')
+    await vi.waitFor(() => expect(error).toHaveBeenCalledTimes(2))
+    expect(streamFetch).toHaveBeenCalledTimes(2)
+  } finally {
+    client.close()
+  }
+})
+
+it('rejects an unknown transport', () => {
+  expect(() => new Murmur({ url: 'https://example.test/sse', transport: 'unknown' as 'auto' })).toThrow(RangeError)
+})
+
+it('reports an unavailable explicit EventSource once', async () => {
+  vi.stubGlobal('EventSource', undefined)
+  const client = new Murmur({ url: 'https://example.test/sse', transport: 'eventsource', retryMs: 1 })
+  const error = vi.fn()
+  const disconnected = vi.fn()
+  client.on('error', error)
+  client.on('disconnected', disconnected)
+  try {
+    client.channel('news')
+    await vi.waitFor(() => expect(error).toHaveBeenCalledOnce())
+    expect(disconnected).not.toHaveBeenCalled()
+  } finally {
+    client.close()
+  }
+})
+
+it('keeps fetch when EventSource is unavailable', async () => {
+  vi.stubGlobal('EventSource', undefined)
+  const streamFetch = vi.fn(async () => new Response(null, { status: 404 }))
+  const client = new Murmur({ url: 'https://example.test/sse', streamFetch, retryMs: 1 })
+  try {
+    client.channel('news')
+    await vi.waitFor(() => expect(streamFetch.mock.calls.length).toBeGreaterThan(1))
+  } finally {
+    client.close()
+  }
+})
+
+it('falls back when constructing the fetch source throws', async () => {
+  const fetch = Object.assign(() => Promise.resolve(new Response()), {
+    bind() { throw new TypeError('cannot open fetch source') },
+  })
+  vi.stubGlobal('fetch', fetch)
+  const fallback = vi.fn(function () { return Object.assign(new EventTarget(), { close() {} }) })
+  vi.stubGlobal('EventSource', fallback)
+  const client = new Murmur({ url: 'https://example.test/sse' })
+  try {
+    client.channel('news')
+    await vi.waitFor(() => expect(fallback).toHaveBeenCalledOnce())
+  } finally {
+    client.close()
+  }
+})
+
+it('imports without EventTarget', async () => {
+  vi.resetModules()
+  vi.stubGlobal('EventTarget', undefined)
+  await expect(import('../src/client.js')).resolves.toHaveProperty('Murmur')
+})
+
+it('pins EventSource when fetch fails after promotion', async () => {
+  const opened = vi.fn()
+  vi.stubGlobal('EventSource', class extends EventTarget {
+    /** Announces POST support after opening. */
+    constructor() {
+      super()
+      opened()
+      queueMicrotask(() => {
+        this.dispatchEvent(new Event('open'))
+        this.dispatchEvent(new MessageEvent('murmur.connected', {
+          data: JSON.stringify({ connection_id: 'a'.repeat(32), protocol: 1, capabilities: ['post'] }),
+        }))
+      })
+    }
+    /** Closes the connection. */
+    close() {}
+  })
+  const streamFetch = vi.fn<typeof fetch>().mockRejectedValue(new TypeError('POST blocked'))
+  const client = new Murmur({ url: 'https://example.test/sse', streamFetch, retryMs: 1 })
+  try {
+    for (const [index, topic] of ['news', 'other', 'more'].entries()) {
+      client.channel(topic)
+      await vi.waitFor(() => expect(opened).toHaveBeenCalledTimes(index + 1))
+    }
+    expect(streamFetch).toHaveBeenCalledTimes(2)
+  } finally {
+    client.close()
+  }
+})
+
+it('refreshes rejected private credentials and keeps fetch after a token 403', async () => {
+  const fallback = vi.fn()
+  vi.stubGlobal('EventSource', fallback)
+  const streamFetch = vi.fn<typeof fetch>().mockResolvedValueOnce(new Response('{"error":"invalid_token"}', { status: 403 }))
+    .mockImplementation(async () => new Response(new ReadableStream(), { headers: { 'Content-Type': 'text/event-stream' } }))
+  const authorizer = vi.fn()
+    .mockResolvedValueOnce({ token: 'first', expires_at: Date.now() / 1000 + 1000 })
+    .mockResolvedValueOnce({ token: 'refreshed', expires_at: Date.now() / 1000 + 1000 })
+  const client = new Murmur({ url: 'https://example.test/sse', streamFetch, authorizer, retryMs: 1 })
+  try {
+    client.private('news')
+    await vi.waitFor(() => expect(client.stats().connected).toBe(true))
+    expect(authorizer).toHaveBeenCalledTimes(2)
+    expect(streamFetch.mock.calls.map(([, init]) => JSON.parse(String(init?.body)).tokens)).toEqual([['first'], ['refreshed']])
+    expect(fallback).not.toHaveBeenCalled()
+  } finally {
+    client.close()
+  }
+})
+
+it('keeps fetch on a pre-open network error after fetch already opened', async () => {
+  const fallback = vi.fn()
+  vi.stubGlobal('EventSource', fallback)
+  const headers = { 'Content-Type': 'text/event-stream' }
+  const streamFetch = vi.fn<typeof fetch>()
+    .mockResolvedValueOnce(new Response('', { headers }))
+    .mockRejectedValueOnce(new TypeError('offline'))
+    .mockImplementation(async () => new Response(new ReadableStream(), { headers }))
+  const client = new Murmur({ url: 'https://example.test/sse', streamFetch, retryMs: 1 })
+  try {
+    client.channel('news')
+    await vi.waitFor(() => expect(streamFetch).toHaveBeenCalledTimes(3))
+    expect(fallback).not.toHaveBeenCalled()
+  } finally {
+    client.close()
+  }
+})
+
+it('honors HTTP Retry-After on the next fetch attempt', async () => {
+  const times: number[] = []
+  const streamFetch = vi.fn<typeof fetch>(async () => {
+    times.push(performance.now())
+    if (times.length === 1) return new Response(null, { status: 503, headers: { 'Retry-After': '1' } })
+    return new Response(new ReadableStream(), { headers: { 'Content-Type': 'text/event-stream' } })
+  })
+  const client = new Murmur({ url: 'https://example.test/sse', streamFetch, retryMs: 1, retryJitter: 0 })
+  try {
+    client.channel('news')
+    await vi.waitFor(() => expect(times).toHaveLength(2), { timeout: 2000 })
+    const [first = 0, second = 0] = times
+    expect(second - first).toBeGreaterThanOrEqual(990)
+  } finally {
+    client.close()
+  }
+})
+
+it.each([false, true])('passes the announced connection, fresh topics, and credentials (%s)', async withCredentials => {
+  const connection = 'a'.repeat(32)
+  const encoder = new TextEncoder()
+  const streamFetch = vi.fn<typeof fetch>(async () => new Response(new ReadableStream({
+    start(controller) {
+      controller.enqueue(encoder.encode(
+        `event: murmur.connected\ndata: {"connection_id":"${connection}","protocol":1}\n\nid: 5-0\nevent: murmur.attached\ndata: {}\n\n`,
+      ))
+    },
+  }), { headers: { 'Content-Type': 'text/event-stream' } }))
+  const client = new Murmur({ url: 'https://example.test/sse', streamFetch, withCredentials })
+  try {
+    client.channel('news')
+    await vi.waitFor(() => expect(client.stats().lastEventId).toBe('5-0'))
+    expect(new Headers(streamFetch.mock.calls[0]?.[1]?.headers).has('Last-Event-ID')).toBe(false)
+    client.channel('other')
+    await vi.waitFor(() => expect(streamFetch).toHaveBeenCalledTimes(2))
+    const init = streamFetch.mock.calls[1]?.[1]
+    expect(new Headers(init?.headers).get('Last-Event-ID')).toBe('5-0')
+    expect(init?.credentials).toBe(withCredentials ? 'include' : 'same-origin')
+    expect(JSON.parse(String(init?.body))).toEqual({ topics: ['news', 'other'], connection, fresh: ['other'] })
+  } finally {
+    client.close()
+  }
+})
+
+it('uses pinned EventSource once the subscriptions fit after a legacy response', async () => {
+  const fallback = vi.fn(function () { return Object.assign(new EventTarget(), { close() {} }) })
+  vi.stubGlobal('EventSource', fallback)
+  const streamFetch = vi.fn(async () => new Response(null, { status: 404 }))
+  const client = new Murmur({
+    url: 'https://example.test/sse', streamFetch, retryMs: 30_000,
+    authorizer: async () => ({ token: 'x'.repeat(7000), expires_at: Date.now() / 1000 + 1000 }),
+  })
+  const disconnected = vi.fn()
+  client.on('disconnected', disconnected)
+  try {
+    client.channel('news')
+    client.private('large')
+    await vi.waitFor(() => expect(disconnected).toHaveBeenCalledOnce())
+    client.leave('large')
+    await vi.waitFor(() => expect(fallback).toHaveBeenCalledOnce())
+    expect(streamFetch).toHaveBeenCalledOnce()
+  } finally {
+    client.close()
+  }
+})
+
+it('falls back when opening a replacement fetch source throws synchronously', async () => {
+  const fallback = vi.fn(function () { return Object.assign(new EventTarget(), { close() {} }) })
+  vi.stubGlobal('EventSource', fallback)
+  const first = vi.fn<typeof fetch>(async () => new Response(new ReadableStream(), {
+    headers: { 'Content-Type': 'text/event-stream' },
+  }))
+  vi.stubGlobal('fetch', first)
+  const client = new Murmur({ url: 'https://example.test/sse', retryMs: 1 })
+  try {
+    client.channel('news')
+    await vi.waitFor(() => expect(client.stats().connected).toBe(true))
+    vi.stubGlobal('fetch', Object.assign(first, {
+      bind() { throw new TypeError('cannot open fetch source') },
+    }))
+    client.channel('more')
+    await vi.waitFor(() => expect(fallback).toHaveBeenCalledOnce())
   } finally {
     client.close()
   }
