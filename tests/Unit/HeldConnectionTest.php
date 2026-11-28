@@ -221,6 +221,8 @@ it('caps the transition count for a snapshot blocked on drain', function (int $t
 
     if ($transitions > 512) {
         expect($snapshots())->toBe([$first]);
+        $tracker->refresh();
+        expect($snapshots())->toBe([$first]);
         \React\Async\delay(0.3);
         expect($snapshots()[1]['part'])->toBe(0);
         expect($snapshots()[1]['position'])->not->toBe($first['position']);
@@ -283,4 +285,16 @@ it('streams several large snapshots through the chunk budget without disconnecti
     }
     expect($connection->isClosed())->toBeFalse();
     $tracker->close();
+});
+
+it('writes a gap queued during replay before its replacement snapshot', function () {
+    $connection = new HeldConnection($this->stream);
+    $connection->send(Frame::gap());
+    $connection->queuePresence('presence-room', function () use ($connection): bool {
+        $connection->sendImmediately("event: murmur.presence.members\ndata: {}\n\n");
+
+        return true;
+    });
+    $connection->release();
+    expect($this->frames)->toBe([Frame::attached(null), Frame::gap(), "event: murmur.presence.members\ndata: {}\n\n"]);
 });
