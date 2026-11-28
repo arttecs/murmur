@@ -347,7 +347,7 @@ export class Transport {
       delay += delay * retryJitter * Math.random()
     }
     const now = Date.now()
-    this.retryNotBefore = now + minimumDelay
+    this.retryNotBefore = now + Math.min(minimumDelay, maxRetryMs)
     this.scheduleRetry(Math.max(now + delay, this.retryNotBefore))
   }
 
