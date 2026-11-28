@@ -118,7 +118,6 @@ class RedisEventLog implements EventLog
         protected int $maxPayloadBytes = 65536,
         protected float $queryTimeoutSeconds = 5.0,
         protected int $blockMs = 5000,
-        protected int $presenceMaxMemberBytes = 2048,
     ) {
         if ($maxLength < 1) {
             throw new InvalidArgumentException('The event log capacity must be at least 1.');
@@ -143,7 +142,7 @@ class RedisEventLog implements EventLog
      */
     public function presenceStore(string $node, int $maxMembers, int $maxMemberBytes): RedisPresenceStore
     {
-        return new RedisPresenceStore($this->redisUrl, $this->streamKey, $node, $this->maxLength, $maxMembers, $maxMemberBytes, $this->loop);
+        return new RedisPresenceStore($this->redisUrl, $this->streamKey, $node, $this->maxLength, $maxMembers, $maxMemberBytes, $this->loop, $this->queryTimeoutSeconds);
     }
 
     /**
@@ -532,7 +531,7 @@ class RedisEventLog implements EventLog
 
         $presence = in_array($values['name'] ?? null, ['murmur.presence.joined', 'murmur.presence.left'], true);
         if ($id === null || ! isset($values['topic'], $values['name'], $values['data'])
-            || strlen($values['data']) > ($presence ? max(800, $this->presenceMaxMemberBytes) : $this->maxPayloadBytes)
+            || strlen($values['data']) > $this->maxPayloadBytes
             || ($presence ? ! Topic::isPresence($values['topic']) : ! Event::isPublishableName($values['name']))) {
             return null;
         }

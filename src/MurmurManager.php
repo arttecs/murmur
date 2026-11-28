@@ -186,7 +186,6 @@ class MurmurManager
                 maxPayloadBytes: $this->config->get('murmur.server.max_payload_bytes'),
                 queryTimeoutSeconds: $this->config->get('murmur.redis.query_timeout'),
                 blockMs: $this->config->get('murmur.redis.block_ms'),
-                presenceMaxMemberBytes: (int) $this->config->get('murmur.server.presence_max_member_bytes', 2048),
             ),
             default => throw new InvalidArgumentException("Unsupported Murmur server driver [{$driver}]."),
         };
