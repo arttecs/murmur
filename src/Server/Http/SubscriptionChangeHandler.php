@@ -256,7 +256,12 @@ class SubscriptionChangeHandler
                         continue;
                     }
                     try {
-                        $members[$topic] ??= $grant->member->claim($this->config->presenceMaxMemberBytes);
+                        $claim = $grant->member->claim($this->config->presenceMaxMemberBytes);
+                        if (isset($members[$topic]) && $members[$topic]->id !== $claim->id) {
+                            continue;
+                        }
+
+                        $members[$topic] ??= $claim;
                     } catch (InvalidArgumentException) {
                         continue;
                     }

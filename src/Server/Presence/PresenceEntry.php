@@ -11,6 +11,8 @@ class PresenceEntry
 {
     public bool $wanted = true;
 
+    public ?Member $replacement = null;
+
     public bool $busy = false;
 
     public bool $joined = false;
