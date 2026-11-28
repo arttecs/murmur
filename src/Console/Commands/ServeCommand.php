@@ -73,6 +73,7 @@ class ServeCommand extends Command
                 $this->workerCommand(),
                 $lifecycle,
                 $recorder,
+                $config->liveSubscriptions ? $manager->subscriptionRelay() : null,
             );
         } catch (InvalidArgumentException $exception) {
             $this->error($exception->getMessage());

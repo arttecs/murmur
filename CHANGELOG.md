@@ -10,7 +10,9 @@ All notable changes to this project are documented in this file. The format is b
 - Schedule PHP cycle collection with `MURMUR_GC_INTERVAL` and report collected cycles in `murmur_gc_collected_cycles_total`.
 - Configure the listen backlog with `MURMUR_BACKLOG` (default 4096) to handle bursts of connections.
 - Open SSE streams with JSON subscriptions and tokens via `POST /sse`. The JavaScript client uses fetch when available and falls back to EventSource for older servers.
-- Change topics and renew tokens on an open stream via `POST /sse/subscriptions`. Configure the endpoint with `MURMUR_LIVE_SUBSCRIPTIONS`, the per-stream rate with `MURMUR_SUBSCRIPTION_CHANGES_PER_MINUTE`, and the body size with `MURMUR_MAX_SUBSCRIPTION_BYTES`. The configuration also accepts `MURMUR_RELAY_TIMEOUT` for future relay support.
+- Change topics and renew tokens on an open stream via `POST /sse/subscriptions`. Configure the endpoint with `MURMUR_LIVE_SUBSCRIPTIONS`, the per-stream rate with `MURMUR_SUBSCRIPTION_CHANGES_PER_MINUTE`, and the body size with `MURMUR_MAX_SUBSCRIPTION_BYTES`.
+- The Redis driver relays live subscription changes to the node holding the stream. Configure reply deadlines with `MURMUR_RELAY_TIMEOUT` and channel namespacing with `MURMUR_REDIS_RELAY_PREFIX`. Track relay health and timeouts with `murmur_relay_healthy` and `murmur_relay_timeouts_total`.
+- Register a custom `SubscriptionRelay` through `Murmur::relayUsing()`. The package provides a PHPUnit conformance test case.
 - The `murmur.connected` frame announces `capabilities` and includes a `control` credential when live changes are enabled.
 - Call the configured `SubscriptionAuthorizer` for live changes. For tokenless changes, the authorizer receives `null` and only the requested public topics, when present.
 - Report live changes with `murmur_subscription_changes_total` and `murmur_subscription_changes_served_total`.

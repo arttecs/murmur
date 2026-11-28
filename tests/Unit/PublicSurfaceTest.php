@@ -1,5 +1,6 @@
 <?php
 
+use Arttecs\Murmur\Contracts\SubscriptionRelay;
 use Arttecs\Murmur\Events\ConnectionClosed;
 use Arttecs\Murmur\Events\ConnectionOpened;
 use Arttecs\Murmur\Events\SubscriptionsChanged;
@@ -14,6 +15,7 @@ use Arttecs\Murmur\Server\Replay;
 use Arttecs\Murmur\Server\Server;
 use Arttecs\Murmur\Server\ServerConfig;
 use Arttecs\Murmur\Stream;
+use Arttecs\Murmur\Testing\SubscriptionRelayConformanceTestCase;
 
 it('marks every type outside the public API as internal', function () {
     $public = [
@@ -31,6 +33,8 @@ it('marks every type outside the public API as internal', function () {
         EventId::class,
         Replay::class,
         Stream::class,
+        SubscriptionRelay::class,
+        SubscriptionRelayConformanceTestCase::class,
     ];
     $directory = dirname(__DIR__, 2).'/src/';
     $files = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($directory, FilesystemIterator::SKIP_DOTS));
