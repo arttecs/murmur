@@ -212,7 +212,7 @@ export class Transport {
     source.close()
   }
 
-  /** Prepares the connection and binds its named events. */
+  /** Opens a stream, allowing at most one immediate transport switch per retry cycle. */
   protected async open(allowSwitch = true): Promise<void> {
     const attempt = new AbortController()
     this.pending = attempt

@@ -355,12 +355,12 @@ it('uses pinned EventSource once the subscriptions fit after a legacy response',
     url: 'https://example.test/sse', streamFetch, retryMs: 30_000,
     authorizer: async () => ({ token: 'x'.repeat(7000), expires_at: Date.now() / 1000 + 1000 }),
   })
-  const disconnected = vi.fn()
-  client.on('disconnected', disconnected)
+  const error = vi.fn()
+  client.on('error', error)
   try {
     client.channel('news')
     client.private('large')
-    await vi.waitFor(() => expect(disconnected).toHaveBeenCalledOnce())
+    await vi.waitFor(() => expect(error).toHaveBeenCalledOnce())
     client.leave('large')
     await vi.waitFor(() => expect(fallback).toHaveBeenCalledOnce())
     expect(streamFetch).toHaveBeenCalledOnce()
@@ -385,6 +385,85 @@ it('falls back when opening a replacement fetch source throws synchronously', as
     }))
     client.channel('more')
     await vi.waitFor(() => expect(fallback).toHaveBeenCalledOnce())
+  } finally {
+    client.close()
+  }
+})
+
+it('reports the URL budget immediately after a legacy response with oversized tokens', async () => {
+  vi.stubGlobal('EventSource', vi.fn())
+  const streamFetch = vi.fn(async () => new Response(null, { status: 404 }))
+  const client = new Murmur({
+    url: 'https://example.test/sse', streamFetch, retryMs: 30_000,
+    authorizer: async () => ({ token: 'x'.repeat(7000), expires_at: Date.now() / 1000 + 1000 }),
+  })
+  const error = vi.fn()
+  const preparation = vi.fn()
+  client.on('error', error)
+  client.onConnectionPreparation(preparation)
+  try {
+    client.private('large')
+    await vi.waitFor(() => expect(error).toHaveBeenCalledOnce())
+    expect(preparation).toHaveBeenLastCalledWith('failed')
+    expect(streamFetch).toHaveBeenCalledOnce()
+  } finally {
+    client.close()
+  }
+})
+
+it.each(['fetch', 'eventsource'])('allows one immediate switch starting from %s', async first => {
+  vi.useFakeTimers()
+  const streamFetch = vi.fn<typeof fetch>().mockRejectedValue(new TypeError('offline'))
+  const fallback = vi.fn(function () {
+    const source = Object.assign(new EventTarget(), { close() {} })
+    if (fallback.mock.calls.length < 4) Promise.resolve().then(() => source.dispatchEvent(new Event('error')))
+    return source
+  })
+  vi.stubGlobal('EventSource', fallback)
+  const client = new Murmur({ url: 'https://example.test/sse', streamFetch, retryMs: 30_000, retryJitter: 0 })
+  const disconnected = vi.fn()
+  client.on('disconnected', disconnected)
+  try {
+    client.channel('news')
+    if (first === 'eventsource') await vi.advanceTimersByTimeAsync(30_000)
+    const before = first === 'fetch' ? 1 : 2
+    await vi.advanceTimersByTimeAsync(100)
+    expect(streamFetch).toHaveBeenCalledTimes(before)
+    expect(fallback).toHaveBeenCalledTimes(before)
+    expect(disconnected).toHaveBeenCalledTimes(before)
+  } finally {
+    client.close()
+    vi.useRealTimers()
+  }
+})
+
+it('clears promotion after fetch opens successfully', async () => {
+  const fallback = vi.fn(function () {
+    const source = Object.assign(new EventTarget(), { close() {} })
+    queueMicrotask(() => {
+      source.dispatchEvent(new Event('open'))
+      source.dispatchEvent(new MessageEvent('murmur.connected', {
+        data: JSON.stringify({ connection_id: 'a'.repeat(32), protocol: 1, capabilities: ['post'] }),
+      }))
+    })
+    return source
+  })
+  vi.stubGlobal('EventSource', fallback)
+  const headers = { 'Content-Type': 'text/event-stream' }
+  const streamFetch = vi.fn<typeof fetch>()
+    .mockRejectedValueOnce(new TypeError('initial failure'))
+    .mockResolvedValueOnce(new Response(new ReadableStream(), { headers }))
+    .mockRejectedValueOnce(new TypeError('later failure'))
+    .mockResolvedValueOnce(new Response(new ReadableStream(), { headers }))
+  const client = new Murmur({ url: 'https://example.test/sse', streamFetch, retryMs: 1 })
+  try {
+    client.channel('news')
+    await vi.waitFor(() => expect(client.stats().connections).toBe(1))
+    client.channel('other')
+    await vi.waitFor(() => expect(client.stats().connections).toBe(2))
+    client.channel('more')
+    await vi.waitFor(() => expect(streamFetch).toHaveBeenCalledTimes(4))
+    expect(fallback).toHaveBeenCalledOnce()
   } finally {
     client.close()
   }

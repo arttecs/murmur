@@ -543,7 +543,7 @@ export class Murmur {
     this.transport.setEvents(events)
   }
 
-  /** Selects the next transport and preserves credential failure handling. */
+  /** Returns switch to reopen with another transport, stop for a terminal failure, or undefined for backoff. */
   protected handlePreOpenError(
     _url: string, status: number | undefined, code: string | undefined, kind: StreamKind, openingThrew: boolean,
   ): 'switch' | 'stop' | undefined {
@@ -562,7 +562,7 @@ export class Murmur {
       if (kind === 'fetch' && (legacyResponse || networkFailure || openingThrew) && typeof globalThis.EventSource === 'function') {
         this.eventSourcePinned = legacyResponse || this.promotedToFetch
         if (this.eventSourceFits || this.eventSourcePinned) this.nextTransport = 'eventsource'
-        if (this.eventSourceFits) return 'switch'
+        if (this.nextTransport === 'eventsource') return 'switch'
       }
       if (kind === 'eventsource' && networkFailure) {
         this.nextTransport = 'fetch'
@@ -612,7 +612,7 @@ export class Murmur {
     this.eventSourceFits = new TextEncoder().encode(largestAttempt.pathname + largestAttempt.search).length <= requestTargetBudget
 
     const eventSourceAvailable = typeof (this.options.EventSource ?? globalThis.EventSource) === 'function'
-    if (this.nextTransport === 'fetch' || (this.autoTransport && (!this.eventSourceFits || !eventSourceAvailable))) {
+    if (this.nextTransport === 'fetch' || (this.autoTransport && ((!this.eventSourceFits && !this.eventSourcePinned) || !eventSourceAvailable))) {
       this.attemptSubscriptions = subscriptions
       return {
         url: url.href,
