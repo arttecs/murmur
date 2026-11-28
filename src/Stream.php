@@ -60,13 +60,13 @@ class Stream
     /**
      * Build the subscription URL for the stream.
      */
-    public function url(?int $ttl = null): string
+    public function url(?int $ttl = null, ?array $member = null): string
     {
         $cursor = ($this->createdAtMs - $this->cursorMarginMs).'-0';
         $url = $this->manager->publicUrl().'/sse?topics='.rawurlencode($this->topic).'&lastEventId='.rawurlencode($cursor);
 
-        if (Topic::isPrivate($this->topic)) {
-            $url .= '&token='.rawurlencode($this->manager->token([$this->topic], $ttl));
+        if (Topic::requiresToken($this->topic)) {
+            $url .= '&token='.rawurlencode($this->manager->token([$this->topic], $ttl, $member));
         }
 
         return $url;

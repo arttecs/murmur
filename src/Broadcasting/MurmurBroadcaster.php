@@ -2,7 +2,6 @@
 
 namespace Arttecs\Murmur\Broadcasting;
 
-use Arttecs\Murmur\Exceptions\PresenceNotSupported;
 use Arttecs\Murmur\Exceptions\PublishFailed;
 use Arttecs\Murmur\MurmurManager;
 use Arttecs\Murmur\Server\ConnectionId;
@@ -34,7 +33,6 @@ class MurmurBroadcaster extends Broadcaster
      * @param  array<string, mixed>  $payload
      *
      * @throws InvalidArgumentException
-     * @throws PresenceNotSupported
      * @throws PublishFailed
      */
     public function broadcast(array $channels, $event, array $payload = []): void
@@ -44,12 +42,6 @@ class MurmurBroadcaster extends Broadcaster
         }
 
         $topics = $this->formatChannels($channels);
-
-        foreach ($topics as $topic) {
-            if (str_starts_with($topic, 'presence-')) {
-                throw new PresenceNotSupported('Murmur does not support presence channels.');
-            }
-        }
 
         $socket = $payload['socket'] ?? null;
         $except = is_string($socket) && ConnectionId::isValid($socket) ? $socket : null;
@@ -72,15 +64,11 @@ class MurmurBroadcaster extends Broadcaster
     {
         $topic = $request->channel_name;
 
-        if (is_string($topic) && str_starts_with($topic, 'presence-')) {
-            throw new AccessDeniedHttpException('Murmur does not support presence channels.');
-        }
-
-        if (! is_string($topic) || ! Topic::isValid($topic) || ! Topic::isPrivate($topic) || $topic === 'private-') {
+        if (! is_string($topic) || ! Topic::isValid($topic) || ! Topic::requiresToken($topic) || in_array($topic, ['private-', 'presence-'], true)) {
             throw new AccessDeniedHttpException;
         }
 
-        $channel = substr($topic, strlen('private-'));
+        $channel = substr($topic, Topic::isPresence($topic) ? strlen('presence-') : strlen('private-'));
 
         if ($this->retrieveUser($request, $channel) === null) {
             throw new AccessDeniedHttpException;
@@ -97,7 +85,21 @@ class MurmurBroadcaster extends Broadcaster
      */
     public function validAuthenticationResponse($request, $result): array
     {
-        $token = $this->manager->token([$request->channel_name]);
+        $topic = $request->channel_name;
+        $member = null;
+        if (Topic::isPresence($topic)) {
+            $user = $this->retrieveUser($request, substr($topic, strlen('presence-')));
+            $id = method_exists($user, 'getAuthIdentifierForBroadcasting')
+                ? $user->getAuthIdentifierForBroadcasting()
+                : $user->getAuthIdentifier();
+            $member = ['id' => (string) $id];
+
+            if (is_array($result)) {
+                $member['info'] = $result;
+            }
+        }
+
+        $token = $this->manager->token([$topic], member: $member);
         [, $encodedClaims] = explode('.', $token);
         $claims = JWT::jsonDecode(JWT::urlsafeB64Decode($encodedClaims));
 

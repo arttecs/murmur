@@ -5,6 +5,6 @@ namespace Arttecs\Murmur\Exceptions;
 use RuntimeException;
 
 /**
- * Indicate that a broadcast targeted a presence channel.
+ * @deprecated Presence channels are supported.
  */
 class PresenceNotSupported extends RuntimeException {}
