@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { Murmur, type MurmurOptions } from '../src/client.js'
 import { FakeEventSource } from './fake-event-source.js'
 
+/** The client to close after the current case. */
 let client: Murmur | undefined
 
 beforeEach(() => {
@@ -16,7 +17,8 @@ afterEach(() => {
   vi.useRealTimers()
 })
 
-async function open(options: Partial<MurmurOptions> = {}, heartbeat?: number) {
+/** Opens an injected stream and sends its handshake. */
+async function open(options: Partial<MurmurOptions> = {}, heartbeat?: unknown) {
   client = new Murmur({
     url: 'https://example.test/sse', EventSource: FakeEventSource, retryMs: 10, retryJitter: 0, ...options,
   })
@@ -29,9 +31,10 @@ async function open(options: Partial<MurmurOptions> = {}, heartbeat?: number) {
   return { client, source }
 }
 
-function browser() {
+/** Installs isolated browser lifecycle targets. */
+function browser(visibilityState = 'visible') {
   const page = new EventTarget()
-  const document = Object.assign(new EventTarget(), { visibilityState: 'visible' })
+  const document = Object.assign(new EventTarget(), { visibilityState, cookie: '' })
   const add = vi.fn(page.addEventListener.bind(page))
   const remove = vi.fn(page.removeEventListener.bind(page))
   vi.stubGlobal('addEventListener', add)
@@ -174,4 +177,203 @@ it('removes lifecycle listeners and clears watchdog and hidden timers on close',
   expect(listen.mock.calls.map(([event]) => event).sort()).toEqual(['resume', 'visibilitychange'])
   expect(unlisten.mock.calls).toEqual(listen.mock.calls)
   expect(vi.getTimerCount()).toBe(0)
+})
+
+it('wakes at the server retry floor while skipping the remaining client backoff', async () => {
+  const { document } = browser()
+  const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValue(
+    new Response(null, { status: 429, headers: { 'Retry-After': '30' } }),
+  )
+  client = new Murmur({ url: 'https://example.test/sse', EventSource: FakeEventSource, fetch, retryMs: 60_000 })
+  client.private('news')
+  await vi.advanceTimersByTimeAsync(0)
+  for (let index = 0; index < 5; index++) {
+    document.dispatchEvent(new Event('visibilitychange'))
+    await vi.advanceTimersByTimeAsync(0)
+  }
+  await vi.advanceTimersByTimeAsync(29_999)
+  expect(fetch).toHaveBeenCalledTimes(1)
+  await vi.advanceTimersByTimeAsync(1)
+  expect(fetch).toHaveBeenCalledTimes(2)
+})
+
+it('disables online staleness while continuing to wake pending retries', async () => {
+  const { page } = browser()
+  const { source } = await open({ heartbeatTimeoutMs: false }, 1)
+  vi.setSystemTime(Date.now() + 7000)
+  page.dispatchEvent(new Event('online'))
+  expect(source.closed).toBe(false)
+  source.fail()
+  page.dispatchEvent(new Event('online'))
+  await vi.advanceTimersByTimeAsync(0)
+  expect(FakeEventSource.instances).toHaveLength(2)
+})
+
+it('keeps a terminal stream failure across a hidden and visible cycle', async () => {
+  const { document } = browser()
+  const streamFetch = vi.fn<typeof fetch>(async () => new Response(null, { status: 400 }))
+  client = new Murmur({ url: 'https://example.test/sse', transport: 'fetch', streamFetch, closeWhenHiddenMs: 25 })
+  const status = vi.fn()
+  client.onConnectionPreparation(status)
+  client.channel('news')
+  await vi.advanceTimersByTimeAsync(0)
+  expect(status).toHaveBeenLastCalledWith('failed')
+  document.visibilityState = 'hidden'
+  document.dispatchEvent(new Event('visibilitychange'))
+  await vi.advanceTimersByTimeAsync(25)
+  document.visibilityState = 'visible'
+  document.dispatchEvent(new Event('visibilitychange'))
+  await vi.advanceTimersByTimeAsync(0)
+  expect(streamFetch).toHaveBeenCalledOnce()
+  expect(status).toHaveBeenLastCalledWith('failed')
+})
+
+it('suspends when installed in an already-hidden document', async () => {
+  browser('hidden')
+  const { source } = await open({ closeWhenHiddenMs: 25 })
+  await vi.advanceTimersByTimeAsync(25)
+  expect(source.closed).toBe(true)
+})
+
+it('refreshes the watchdog on application events without replacing the pending timer', async () => {
+  const { client, source } = await open({ heartbeatTimeoutMs: 100 }, 1)
+  client.channel('news').listen('.updated', vi.fn())
+  await vi.advanceTimersByTimeAsync(90)
+  const schedule = vi.spyOn(globalThis, 'setTimeout')
+  try {
+    source.emit('updated', { topic: 'news', data: {} }, '6-0')
+    expect(schedule).not.toHaveBeenCalled()
+  } finally {
+    schedule.mockRestore()
+  }
+  await vi.advanceTimersByTimeAsync(99)
+  expect(source.closed).toBe(false)
+  await vi.advanceTimersByTimeAsync(1)
+  expect(source.closed).toBe(true)
+  expect(client.stats().lastEventId).toBe('6-0')
+})
+
+it('cancels the hidden timer when the document becomes visible', async () => {
+  const { document } = browser()
+  const { source } = await open({ closeWhenHiddenMs: 25 })
+  document.visibilityState = 'hidden'
+  document.dispatchEvent(new Event('visibilitychange'))
+  document.visibilityState = 'visible'
+  document.dispatchEvent(new Event('visibilitychange'))
+  expect(vi.getTimerCount()).toBe(0)
+  await vi.advanceTimersByTimeAsync(25)
+  expect(source.closed).toBe(false)
+})
+
+it('only suspends on a persisted pagehide', async () => {
+  const { page } = browser()
+  const { source } = await open()
+  page.dispatchEvent(Object.assign(new Event('pagehide'), { persisted: false }))
+  expect(source.closed).toBe(false)
+})
+
+it('requires a persisted pageshow before opening a cached page, even after a join', async () => {
+  const { page, document } = browser()
+  const { client } = await open({ closeWhenHiddenMs: 25 }, 1)
+  const disconnected = vi.fn()
+  client.on('disconnected', disconnected)
+  document.visibilityState = 'hidden'
+  document.dispatchEvent(new Event('visibilitychange'))
+  page.dispatchEvent(Object.assign(new Event('pagehide'), { persisted: true }))
+  expect(vi.getTimerCount()).toBe(0)
+  expect(disconnected).toHaveBeenCalledOnce()
+
+  client.channel('other')
+  page.dispatchEvent(new Event('online'))
+  document.dispatchEvent(new Event('resume'))
+  document.visibilityState = 'visible'
+  document.dispatchEvent(new Event('visibilitychange'))
+  page.dispatchEvent(Object.assign(new Event('pageshow'), { persisted: false }))
+  await vi.advanceTimersByTimeAsync(100)
+  expect(FakeEventSource.instances).toHaveLength(1)
+  page.dispatchEvent(Object.assign(new Event('pageshow'), { persisted: true }))
+  await vi.advanceTimersByTimeAsync(0)
+  expect(new URL(FakeEventSource.instances[1]!.url).searchParams.get('topics')).toBe('news,other')
+})
+
+it('keeps a hidden-close suspension across pageshow while still hidden', async () => {
+  const { page, document } = browser()
+  await open({ closeWhenHiddenMs: 25 })
+  document.visibilityState = 'hidden'
+  document.dispatchEvent(new Event('visibilitychange'))
+  await vi.advanceTimersByTimeAsync(25)
+  page.dispatchEvent(Object.assign(new Event('pageshow'), { persisted: true }))
+  await vi.advanceTimersByTimeAsync(0)
+  expect(FakeEventSource.instances).toHaveLength(1)
+})
+
+it.each([-1, 0, NaN, Infinity, '1', null])('ignores invalid advertised heartbeat %s', async heartbeat => {
+  const { source } = await open()
+  const value = heartbeat === Infinity ? '1e999' : heartbeat === '1' ? '"1"' : String(heartbeat)
+  source.dispatchEvent(new MessageEvent('murmur.connected', { data: '{"heartbeat":' + value + '}' }))
+  expect(vi.getTimerCount()).toBe(0)
+  await vi.advanceTimersByTimeAsync(10_000)
+  expect(source.closed).toBe(false)
+})
+
+it('does not run a stale check before the stream opens', async () => {
+  const { page } = browser()
+  client = new Murmur({ url: 'https://example.test/sse', EventSource: FakeEventSource, heartbeatTimeoutMs: 25 })
+  client.channel('news')
+  await vi.advanceTimersByTimeAsync(30)
+  page.dispatchEvent(new Event('pageshow'))
+  expect(FakeEventSource.instances[0]?.closed).toBe(false)
+})
+
+it('rechecks the hidden deadline when the clock moves backwards', async () => {
+  const { document } = browser()
+  const { source } = await open({ closeWhenHiddenMs: 25 })
+  document.visibilityState = 'hidden'
+  document.dispatchEvent(new Event('visibilitychange'))
+  vi.setSystemTime(Date.now() - 10)
+  await vi.advanceTimersByTimeAsync(25)
+  expect(source.closed).toBe(false)
+  await vi.advanceTimersByTimeAsync(10)
+  expect(source.closed).toBe(true)
+})
+
+it('does not suspend when the document is no longer hidden at the deadline', async () => {
+  const { document } = browser()
+  const { source } = await open({ closeWhenHiddenMs: 25 })
+  document.visibilityState = 'hidden'
+  document.dispatchEvent(new Event('visibilitychange'))
+  document.visibilityState = 'visible'
+  await vi.advanceTimersByTimeAsync(25)
+  expect(source.closed).toBe(false)
+})
+
+it('clears a pending attachment and handles a repeated cached pagehide only once', async () => {
+  const { page, document } = browser()
+  class ObservedClient extends Murmur {
+    /** Returns the number of joins waiting for attachment on this attempt. */
+    public get pendingJoins(): number {
+      return this.attemptSubscriptions.length
+    }
+
+    /** Observes lifecycle wakes sent to the transport. */
+    public observeWake() {
+      return vi.spyOn(this.transport, 'wake')
+    }
+  }
+  const observed = new ObservedClient({ url: 'https://example.test/sse', EventSource: FakeEventSource })
+  client = observed
+  const wake = observed.observeWake()
+  const status = vi.fn()
+  client.onConnectionPreparation(status)
+  client.channel('news')
+  await vi.advanceTimersByTimeAsync(0)
+  expect(observed.pendingJoins).toBe(1)
+  const hide = () => page.dispatchEvent(Object.assign(new Event('pagehide'), { persisted: true }))
+  hide()
+  hide()
+  page.dispatchEvent(new Event('online'))
+  document.dispatchEvent(new Event('resume'))
+  expect(wake).not.toHaveBeenCalled()
+  expect(observed.pendingJoins).toBe(0)
+  expect(status.mock.calls).toEqual([['connecting'], ['disconnected']])
 })
