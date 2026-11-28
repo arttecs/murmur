@@ -102,7 +102,7 @@ export function readRequestedCursor(url: string): string | undefined {
 }
 
 /** Compares valid event IDs numerically without losing decimal precision. */
-function isLaterEventId(candidate: string, cursor: string): boolean {
+export function isLaterEventId(candidate: string, cursor: string): boolean {
   const candidateSeparator = candidate.indexOf('-')
   const cursorSeparator = cursor.indexOf('-')
   const candidateTime = BigInt(candidate.slice(0, candidateSeparator))
@@ -333,6 +333,7 @@ export class Transport {
     if (event === 'murmur.heartbeat') {
       if (connection.attached && id !== undefined) {
         this.lastEventId = id
+        this.onMessage(event, data)
       }
       return
     }

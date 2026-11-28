@@ -28,7 +28,11 @@ const news = murmur.channel('news')
 news.listen('.updated', data => console.log(data))
 ```
 
-Use `streamFetch` to customize the fetch transport. Tools that wrap global `fetch` see a long-lived streaming response when the client uses the default implementation.
+The `transport` option defaults to `'auto'`, which uses fetch streaming when supported and falls back to EventSource for older servers. Set it to `'fetch'` or `'eventsource'` to select explicitly. Providing an `EventSource` constructor selects EventSource in auto mode.
+
+Use `streamFetch` to customize fetch streaming and subscription change requests. The `fetch` option configures authorization requests. Tools that wrap global `fetch` see a long-lived streaming response when the client uses the default implementation.
+
+When the server advertises live subscriptions, joins, leaves, and private token renewals share the open stream. `subscriptionTimeoutMs` defaults to 5000. If a join or leave cannot be applied live, the client reconnects with the desired channels. `stats().subscriptionChanges` counts requests sent, including retries, and `stats().subscriptionFallbacks` counts changes that triggered a reconnect.
 
 ## Laravel Echo
 
