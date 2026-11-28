@@ -23,8 +23,7 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Changed
 
-- Send unnumbered `murmur.heartbeat` events in place of SSE comments before the first event and whenever a heartbeat cannot advance the cursor.
-
+- Send unnumbered `murmur.heartbeat` events in place of SSE comments on idle streams and on streams that are held or behind the log.
 - Batch Laravel broadcasts across distinct channels in one HTTP request or Redis command. A channel listed twice in one broadcast is published once. HTTP publishers split a batch that exceeds the server's topic or payload limit and fall back to individual requests when an older server rejects the batch. Redis publishers need permission for `EVAL` in addition to `XADD`.
 - Spread SSE heartbeat writes across the configured heartbeat interval to reduce event-loop stalls.
 - In-memory replay uses a topic index to find matching events after a reconnect cursor.

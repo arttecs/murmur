@@ -377,3 +377,63 @@ it('clears a pending attachment and handles a repeated cached pagehide only once
   expect(observed.pendingJoins).toBe(0)
   expect(status.mock.calls).toEqual([['connecting'], ['disconnected']])
 })
+
+it('watches the replacement stream after an ordinary error', async () => {
+  const { client, source } = await open({}, 1)
+  source.fail()
+  await vi.advanceTimersByTimeAsync(10)
+  const second = FakeEventSource.instances[1]!
+  second.dispatchEvent(new Event('open'))
+  second.emit('murmur.connected', { connection_id: 'a'.repeat(32), protocol: 1, heartbeat: 1 }, '')
+  second.emit('murmur.attached', {}, '5-0')
+  await vi.advanceTimersByTimeAsync(7000)
+  expect(second.closed).toBe(true)
+  expect(client.stats().staleReconnects).toBe(1)
+})
+
+it('waits for the full watchdog timeout when the page becomes visible', async () => {
+  const { document } = browser()
+  const { source } = await open({}, 1)
+  vi.setSystemTime(Date.now() + 6000)
+  document.dispatchEvent(new Event('visibilitychange'))
+  expect(source.closed).toBe(false)
+  vi.setSystemTime(Date.now() + 1000)
+  document.dispatchEvent(new Event('visibilitychange'))
+  expect(source.closed).toBe(true)
+})
+
+it('keeps a longer configured timeout on network recovery', async () => {
+  const { page } = browser()
+  const { source } = await open({ heartbeatTimeoutMs: 120_000 }, 20)
+  vi.setSystemTime(Date.now() + 26_000)
+  page.dispatchEvent(new Event('online'))
+  expect(source.closed).toBe(false)
+  vi.setSystemTime(Date.now() + 94_000)
+  page.dispatchEvent(new Event('online'))
+  expect(source.closed).toBe(true)
+})
+
+it('opens a stream for a new channel during a server retry delay', async () => {
+  const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValue(
+    new Response(null, { status: 429, headers: { 'Retry-After': '3' } }),
+  )
+  client = new Murmur({ url: 'https://example.test/sse', EventSource: FakeEventSource, fetch, retryMs: 10, retryJitter: 0 })
+  client.private('news')
+  await vi.advanceTimersByTimeAsync(0)
+  expect(fetch).toHaveBeenCalledOnce()
+  client.leave('news')
+  client.channel('public')
+  await vi.advanceTimersByTimeAsync(0)
+  expect(FakeEventSource.instances).toHaveLength(1)
+})
+
+it('does not report a disconnection when suspended before the stream opens', async () => {
+  const { page } = browser()
+  client = new Murmur({ url: 'https://example.test/sse', EventSource: FakeEventSource, retryMs: 10, retryJitter: 0 })
+  const disconnected = vi.fn()
+  client.on('disconnected', disconnected)
+  client.channel('news')
+  await vi.advanceTimersByTimeAsync(0)
+  page.dispatchEvent(Object.assign(new Event('pagehide'), { persisted: true }))
+  expect(disconnected).not.toHaveBeenCalled()
+})
