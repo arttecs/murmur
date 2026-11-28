@@ -36,7 +36,7 @@ export function close(server: TcpServer & { closeAllConnections?: () => void }):
 }
 
 /** Starts Murmur and waits for its listening address. */
-export async function startMurmur(): Promise<{ address: string; stop: () => Promise<void> }> {
+export async function startMurmur(heartbeatSeconds = 20, replayDelaySeconds?: number): Promise<{ address: string; stop: () => Promise<void> }> {
   const socket = createServer()
   let port: number
   try {
@@ -45,7 +45,9 @@ export async function startMurmur(): Promise<{ address: string; stop: () => Prom
     await close(socket)
   }
 
-  const child = spawn('php', [serverScript, String(port), secret, `http://127.0.0.1:${port}`], { stdio: ['ignore', 'pipe', 'pipe'] })
+  const args = [serverScript, String(port), secret, `http://127.0.0.1:${port}`, String(heartbeatSeconds)]
+  if (replayDelaySeconds !== undefined) args.push(String(replayDelaySeconds))
+  const child = spawn('php', args, { stdio: ['ignore', 'pipe', 'pipe'] })
   const closed = new Promise<void>(resolve => child.once('close', () => resolve()))
   let stdout = ''
   let stderr = ''
