@@ -34,6 +34,9 @@ class PublishHandler
      */
     public function __invoke(ServerRequestInterface $request, ?Closure $awaitingAcknowledgement = null): ResponseInterface|PromiseInterface
     {
+        $started = hrtime(true);
+        $hint = $this->forward === null ? '' : $request->getHeaderLine('X-Murmur-Publish-Timeout');
+        $timeoutMs = preg_match('/\A[0-9]+\z/', $hint) === 1 && (int) $hint > 0 && (int) $hint <= 5000 ? (int) $hint : null;
         $timestamp = $request->getHeaderLine('X-Murmur-Timestamp');
         $signature = $request->getHeaderLine('X-Murmur-Signature');
 
@@ -41,11 +44,11 @@ class PublishHandler
             return new Response(401, ['Connection' => 'close']);
         }
 
-        return RequestBody::then($request, $this->config->maxPayloadBytes, function (string|false|null $body) use ($timestamp, $signature, $awaitingAcknowledgement): ResponseInterface|PromiseInterface {
+        return RequestBody::then($request, $this->config->maxPayloadBytes, function (string|false|null $body) use ($timestamp, $signature, $awaitingAcknowledgement, $timeoutMs, $started): ResponseInterface|PromiseInterface {
             return match ($body) {
                 null => new Response(422, ['Connection' => 'close']),
                 false => new Response(413, ['Connection' => 'close']),
-                default => $this->publish($body, (int) $timestamp, $signature, $awaitingAcknowledgement),
+                default => $this->publish($body, (int) $timestamp, $signature, $awaitingAcknowledgement, $timeoutMs, $started),
             };
         });
     }
@@ -53,7 +56,7 @@ class PublishHandler
     /**
      * Verify the raw body and append events after validating the entire payload.
      */
-    protected function publish(string $body, int $timestamp, string $signature, ?Closure $awaitingAcknowledgement): ResponseInterface|PromiseInterface
+    protected function publish(string $body, int $timestamp, string $signature, ?Closure $awaitingAcknowledgement, ?int $timeoutMs, int $started): ResponseInterface|PromiseInterface
     {
         if (! Signature::verify($this->config->secret, $timestamp, $body, $signature, time(), $this->config->signatureToleranceSeconds)) {
             return new Response(401);
@@ -94,7 +97,7 @@ class PublishHandler
         if ($this->forward !== null) {
             $awaitingAcknowledgement?->__invoke();
 
-            return ($this->forward)($events)->then(fn (array|int|null $result): ResponseInterface => is_array($result)
+            return ($this->forward)($events, $timeoutMs, $started)->then(fn (array|int|null $result): ResponseInterface => is_array($result)
                 ? $this->accepted($batch, $result)
                 : new Response($result ?? 503));
         }
