@@ -319,3 +319,21 @@ it('rechecks the lease after obtaining a reap candidate', function () {
         await($redis->del($stream, ...$keys));
     }
 });
+
+it('reads stored members without applying the joining worker member byte limit', function () {
+    [$redis, $stream, $url] = redisStream();
+    $prefix = RedisPresenceKeys::namespace($stream);
+    $large = new RedisPresenceStore($url, $stream, 'large', 100, 10, 2048);
+    $small = new RedisPresenceStore($url, $stream, 'small', 100, 10, 64);
+    $member = new Member('first', str_repeat('x', 512));
+    try {
+        await($large->join('presence-room', 'large.entry', $member));
+        $snapshot = await($small->join('presence-room', 'small.entry', new Member('second')));
+        expect($snapshot->members[0])->toEqual($member);
+    } finally {
+        await($large->close());
+        await($small->close());
+        $keys = await($redis->keys($prefix.'*'));
+        await($redis->del($stream, ...$keys));
+    }
+});

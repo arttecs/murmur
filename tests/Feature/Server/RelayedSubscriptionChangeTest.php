@@ -369,9 +369,9 @@ it('drops an unauthenticated change addressed to a known stream', function () {
     expect($reader->next()['event'])->toBe('unchanged');
 });
 
-it('denies relayed presence on a disabled owner while preserving public topics', function () {
+it('round-trips presence over a JSON-only relay and respects the owner switch', function (bool $enabled) {
     $ownerRelay = new InMemorySubscriptionRelay;
-    $owner = ServerHarness::start(['presence' => false], relay: $ownerRelay);
+    $owner = ServerHarness::start(['presence' => $enabled], relay: $ownerRelay);
     $receiver = ServerHarness::start(relay: new InMemorySubscriptionRelay(
         fn (string $node, array $request) => ($ownerRelay->handler)(json_decode(json_encode($request, JSON_THROW_ON_ERROR), true, flags: JSON_THROW_ON_ERROR)),
     ));
@@ -379,11 +379,23 @@ it('denies relayed presence on a disabled owner while preserving public topics',
     $reader->next();
     $control = json_decode($reader->next()['data'], true)['control'];
     $reader->attached();
-    $token = (new TokenIssuer('test-secret-with-at-least-32-bytes'))->issue(['presence-room'], 60, ['id' => 'member']);
+    $token = (new TokenIssuer('test-secret-with-at-least-32-bytes'))->issue(['presence-room'], 60, [
+        'id' => 'member',
+        'info' => (object) ['z' => [(object) ['b' => 3, 'a' => 1]], 'a' => (object) []],
+    ]);
     $reply = await((new Browser)->post(
         $receiver->url('/sse/subscriptions'),
         ['Authorization' => 'Bearer '.$control],
         json_encode(['rev' => 1, 'topics' => ['news', 'presence-room'], 'tokens' => [$token]], JSON_THROW_ON_ERROR),
     ));
-    expect(json_decode((string) $reply->getBody(), true))->toMatchArray(['topics' => ['news'], 'denied' => ['presence-room']]);
-});
+    expect(json_decode((string) $reply->getBody(), true))->toMatchArray([
+        'topics' => $enabled ? ['news', 'presence-room'] : ['news'],
+        'denied' => $enabled ? [] : ['presence-room'],
+    ]);
+    if ($enabled) {
+        do {
+            $snapshot = $reader->next();
+        } while ($snapshot['event'] !== 'murmur.presence.members');
+        expect(json_decode($snapshot['data'])->members[0]->info->a)->toBeInstanceOf(stdClass::class);
+    }
+})->with([true, false]);
