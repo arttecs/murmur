@@ -1,9 +1,10 @@
 <?php
 
 use Arttecs\Murmur\Server\Process\Channel;
+use Arttecs\Murmur\Server\Process\WorkerProtocol;
 use React\Stream\ThroughStream;
 
-it('decodes split and batched messages and ignores invalid JSON', function () {
+it('decodes split and batched messages', function () {
     $input = new ThroughStream;
     $output = new ThroughStream;
     $channel = new Channel($input, $output);
@@ -14,7 +15,7 @@ it('decodes split and batched messages and ignores invalid JSON', function () {
 
     $input->write('{"type":');
     expect($messages)->toBe([]);
-    $input->write("\"ready\"}\ninvalid JSON\n{\"type\":\"next\"}\n{\"type\":");
+    $input->write("\"ready\"}\n{\"type\":\"next\"}\n{\"type\":");
     expect($messages)->toBe([['type' => 'ready'], ['type' => 'next']]);
     $input->write("\"last\"}\n");
     expect($messages)->toBe([['type' => 'ready'], ['type' => 'next'], ['type' => 'last']]);
@@ -87,4 +88,45 @@ it('reads a length-prefixed raw payload at the exact frame limit and rejects exc
 
     $input->write('{"type":"batch","bytes":'.strlen($wire)."}\n");
     expect($channel->writable())->toBeFalse();
+});
+
+it('closes on a truncated payload instead of skipping the remaining bytes', function () {
+    $input = new ThroughStream;
+    $channel = new Channel($input, new ThroughStream);
+    $messages = [];
+    $channel->receive(function (array $message) use (&$messages): void {
+        $messages[] = $message['type'];
+    });
+
+    $input->write("{\"type\":\"batch\",\"bytes\":1}\ntrue\n{\"type\":\"next\"}\n");
+    expect($channel->writable())->toBeFalse()
+        ->and($messages)->toBe(['batch']);
+});
+
+it('stops dispatching buffered frames when the receiver closes the channel', function () {
+    $input = new ThroughStream;
+    $channel = new Channel($input, new ThroughStream);
+    $messages = [];
+    $channel->receive(function (array $message) use ($channel, &$messages): void {
+        $messages[] = $message['type'];
+        $channel->close();
+    });
+
+    $input->write("{\"type\":\"first\"}\n{\"type\":\"second\"}\n");
+    expect($messages)->toBe(['first']);
+});
+
+it('fits a relay envelope with maximum escaped topic names and spare grants', function () {
+    $limit = 100;
+    $topics = array_map(fn (int $index): string => str_repeat('\\', 197).sprintf('%03d', $index), range(0, 3 * $limit - 1));
+    $grants = array_map(fn (string $topic): array => ['topics' => [$topic], 'expires_at' => PHP_FLOAT_MAX], $topics);
+    $frame = Channel::encode([
+        'type' => 'relay_send',
+        'request' => str_repeat('a', 32),
+        'node' => str_repeat('b', 16),
+        'deadline' => PHP_INT_MAX,
+        'body' => ['topics' => array_slice($topics, 0, $limit), 'grants' => $grants],
+    ]);
+
+    expect(strlen($frame))->toBeLessThanOrEqual(WorkerProtocol::frameLimit(64, 1, $limit));
 });

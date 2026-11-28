@@ -192,7 +192,7 @@ class Supervisor
             $this->loop->addSignal($signal, $stop);
         }
 
-        $monitor = new PeriodicTimer($this->loop, 0.1, $this->pollExitedChildren(...));
+        $monitor = new PeriodicTimer($this->loop, Sequencer::MONITOR_INTERVAL, $this->pollExitedChildren(...));
 
         try {
             for ($index = 1; $index <= $this->count; $index++) {
@@ -296,7 +296,7 @@ class Supervisor
                 $this->started = true;
                 $this->report($this->listening, $message['address'], $this->count);
             }
-        }, fn () => $kill('oversized channel message'));
+        }, fn () => $kill('invalid channel frame'));
 
         $process->on('exit', function (?int $code, ?int $signal) use ($index, $pid, $worker, &$failure): void {
             if ($worker !== null) {

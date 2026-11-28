@@ -77,7 +77,7 @@ class Channel
         $length = 0;
         $this->input->on('data', function (string $chunk) use ($listener, $overflow, &$header, &$length): void {
             $this->buffer .= $chunk;
-            while ($this->buffer !== '' || $header !== null) {
+            while (true) {
                 if ($header === null) {
                     $newline = strpos($this->buffer, "\n");
                     if (($newline === false ? strlen($this->buffer) : $newline) >= $this->maxFrameBytes) {
@@ -89,10 +89,8 @@ class Channel
 
                     $header = json_decode(substr($this->buffer, 0, $newline), true);
                     $this->buffer = substr($this->buffer, $newline + 1);
-                    if (! is_array($header)) {
-                        $header = null;
-
-                        continue;
+                    if (! is_array($header) || ! is_string($header['type'] ?? null)) {
+                        break;
                     }
 
                     $length = array_key_exists('bytes', $header) ? $header['bytes'] : 0;
@@ -112,14 +110,15 @@ class Channel
                 }
                 $header = null;
                 $listener($message);
+                if (! $this->writable()) {
+                    return;
+                }
             }
 
-            if ($this->buffer !== '' || $header !== null) {
-                if ($overflow !== null) {
-                    $overflow();
-                }
-                $this->close();
+            if ($overflow !== null) {
+                $overflow();
             }
+            $this->close();
         });
     }
 
@@ -146,8 +145,12 @@ class Channel
     /** Send a message if it fits and the outbound buffer has room. */
     public function send(array $message): bool
     {
-        $frame = self::encode($message);
+        return $this->sendFrame(self::encode($message));
+    }
 
+    /** Submit a pre-encoded frame when the outbound buffer has room. */
+    public function sendFrame(string $frame): bool
+    {
         $length = strlen($frame);
         if (! $this->writable() || ! $this->fits($frame)
             || ($this->backlogLimit !== null && $this->bufferedBytes + $length > max($this->backlogLimit, $length))) {
