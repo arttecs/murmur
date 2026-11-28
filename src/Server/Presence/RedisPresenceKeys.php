@@ -11,6 +11,11 @@ use InvalidArgumentException;
  */
 class RedisPresenceKeys
 {
+    public static function namespace(string $stream): string
+    {
+        return self::prefix($stream).hash('sha256', $stream).':';
+    }
+
     public static function prefix(string $stream): string
     {
         $opening = strpos($stream, '{');

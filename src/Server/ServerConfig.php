@@ -65,6 +65,10 @@ readonly class ServerConfig
         public float $relayTimeoutSeconds = 2.0,
         public int $relaySendsPerMinute = 6000,
         public bool $reusePort = false,
+        public bool $presence = true,
+        public int $presenceMaxMembers = 100,
+        public int $presenceMaxMemberBytes = 2048,
+        public float $presenceLeaveGraceSeconds = 5.0,
     ) {
         Secret::assertValid($secret);
 
@@ -118,6 +122,18 @@ readonly class ServerConfig
 
         if (! is_finite($shutdownSpreadSeconds) || $shutdownSpreadSeconds < 0 || $shutdownSpreadSeconds >= $shutdownGraceSeconds) {
             throw new InvalidArgumentException('The shutdownSpreadSeconds setting must be non-negative and less than shutdownGraceSeconds.');
+        }
+
+        if ($presenceMaxMembers < 1 || $presenceMaxMemberBytes < 64) {
+            throw new InvalidArgumentException('The presenceMaxMembers and presenceMaxMemberBytes settings must be at least 1 and 64 respectively.');
+        }
+
+        if ($presence && ($presenceMaxMembers * ($presenceMaxMemberBytes + 1) + 1400) * 2 >= $maxBufferBytes) {
+            throw new InvalidArgumentException('The presenceMaxMembers and presenceMaxMemberBytes settings must fit a presence snapshot in less than half of maxBufferBytes.');
+        }
+
+        if (! is_finite($presenceLeaveGraceSeconds) || $presenceLeaveGraceSeconds < 0) {
+            throw new InvalidArgumentException('The presenceLeaveGraceSeconds setting must be non-negative and finite.');
         }
 
         if ($backlog > 65535) {
