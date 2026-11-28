@@ -32,6 +32,7 @@ readonly class ServerConfig
      * @param  bool  $liveSubscriptions  Whether open streams can change their subscriptions.
      * @param  int  $subscriptionChangesPerMinute  Maximum burst and refill per minute for a connection.
      * @param  float  $relayTimeoutSeconds  Maximum time to wait for a relay reply, in seconds.
+     * @param  int  $relaySendsPerMinute  Node-wide burst and refill per minute for relay sends.
      *
      * @throws InvalidArgumentException
      */
@@ -61,6 +62,7 @@ readonly class ServerConfig
         public bool $liveSubscriptions = true,
         public int $subscriptionChangesPerMinute = 120,
         public float $relayTimeoutSeconds = 2.0,
+        public int $relaySendsPerMinute = 6000,
     ) {
         Secret::assertValid($secret);
 
@@ -99,6 +101,7 @@ readonly class ServerConfig
             'maxSubscriptionBytes',
             'subscriptionChangesPerMinute',
             'relayTimeoutSeconds',
+            'relaySendsPerMinute',
             'maxBufferBytes',
             'maxReplayEvents',
             'requestTimeoutSeconds',

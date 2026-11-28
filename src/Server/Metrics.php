@@ -26,7 +26,7 @@ class Metrics
         'murmur_gaps_total' => ['Murmur gap frames written to connections.', false],
         'murmur_publish_requests_total' => ['HTTP publish responses by status.', true],
         'murmur_subscription_changes_total' => ['Subscription change responses by status.', true],
-        'murmur_relay_timeouts_total' => ['Subscription relay requests whose reply deadline elapsed.', true],
+        'murmur_relay_timeouts_total' => ['Subscription relay requests whose reply deadline elapsed.', false],
         'murmur_subscription_changes_served_total' => ['Subscription changes served by path.', true],
         'murmur_event_loop_lag_exceeded_total' => ['Event loop lag measurements above the warning threshold.', false],
         'murmur_lifecycle_dropped_total' => ['Connection lifecycle records discarded or left unacknowledged when the worker stops.', false],
@@ -39,6 +39,7 @@ class Metrics
      * Names of the live gauges supplied by the server.
      */
     protected const GAUGES = [
+        'murmur_relay_healthy',
         'murmur_connections',
         'murmur_sockets',
         'murmur_topics',

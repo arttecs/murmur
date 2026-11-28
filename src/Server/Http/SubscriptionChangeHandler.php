@@ -12,7 +12,7 @@ use Arttecs\Murmur\Server\ErrorReporter;
 use Arttecs\Murmur\Server\Metrics;
 use Arttecs\Murmur\Server\RateLimiter;
 use Arttecs\Murmur\Server\Relay\RecentKeys;
-use Arttecs\Murmur\Server\Relay\RedisSubscriptionRelay;
+use Arttecs\Murmur\Server\Relay\RelayEnvelope;
 use Arttecs\Murmur\Server\ServerConfig;
 use Arttecs\Murmur\Server\SubscriptionRegistry;
 use Arttecs\Murmur\Server\Topic;
@@ -20,6 +20,7 @@ use Closure;
 use InvalidArgumentException;
 use Psr\Http\Message\ResponseInterface;
 use Psr\Http\Message\ServerRequestInterface;
+use React\EventLoop\LoopInterface;
 use React\Http\Message\Response;
 use React\Promise\Deferred;
 use React\Promise\PromiseInterface;
@@ -29,6 +30,7 @@ use Throwable;
 
 use function React\Promise\all;
 use function React\Promise\resolve;
+use function React\Promise\Timer\timeout;
 
 /**
  * Verify and apply a request to replace a stream's subscriptions.
@@ -40,11 +42,20 @@ class SubscriptionChangeHandler
     /** Rate buckets for handles owned by other nodes. */
     protected RateLimiter $relayLimiter;
 
+    /** Node-wide budget for outbound relay traffic. */
+    protected RateLimiter $relayBudget;
+
     /** Handles confirmed absent by their owner. */
     protected RecentKeys $deadHandles;
 
+    /** Signs and verifies messages exchanged with other nodes. */
+    protected RelayEnvelope $envelope;
+
     /** Nodes reported to have no subscriber. */
     protected RecentKeys $deadNodes;
+
+    /** Senders whose authenticated validation errors were reported recently. */
+    protected RecentKeys $invalidSenders;
 
     /** Remote changes currently authorizing or awaiting a reply. */
     protected int $pending = 0;
@@ -58,6 +69,8 @@ class SubscriptionChangeHandler
      * @param  SubscriptionAuthorizer  $authorizer  Authorizer for requested changes.
      * @param  ?Metrics  $metrics  Counters for response statuses.
      * @param  ?SubscriptionRelay  $relay  Transport for remote changes.
+     * @param  int  $relayTableCapacity  Maximum entries in each relay lookup table.
+     * @param  ?LoopInterface  $loop  Loop that schedules relay deadlines.
      */
     public function __construct(
         protected ServerConfig $config,
@@ -66,10 +79,15 @@ class SubscriptionChangeHandler
         protected Closure $accepting,
         protected ?Metrics $metrics = null,
         protected ?SubscriptionRelay $relay = null,
+        int $relayTableCapacity = 10000,
+        protected ?LoopInterface $loop = null,
     ) {
-        $this->relayLimiter = new RateLimiter($config->subscriptionChangesPerMinute);
-        $this->deadHandles = new RecentKeys;
-        $this->deadNodes = new RecentKeys;
+        $this->envelope = new RelayEnvelope($config->secret);
+        $this->relayLimiter = new RateLimiter($config->subscriptionChangesPerMinute, $relayTableCapacity);
+        $this->relayBudget = new RateLimiter($config->relaySendsPerMinute, 1);
+        $this->deadHandles = new RecentKeys($relayTableCapacity);
+        $this->deadNodes = new RecentKeys($relayTableCapacity);
+        $this->invalidSenders = new RecentKeys($relayTableCapacity);
     }
 
     /**
@@ -77,7 +95,7 @@ class SubscriptionChangeHandler
      */
     public function __invoke(ServerRequestInterface $request, ConnectionInterface $client): ResponseInterface|PromiseInterface
     {
-        $response = $this->handle($request);
+        $response = $this->handle($request, $client);
         $count = function (ResponseInterface $response) use ($client): ResponseInterface {
             if ($client->isWritable()) {
                 $this->metrics?->increment('murmur_subscription_changes_total', labels: ['status' => (string) $response->getStatusCode()]);
@@ -92,7 +110,7 @@ class SubscriptionChangeHandler
     /**
      * Verify the credential, parse the body and resolve the change.
      */
-    protected function handle(ServerRequestInterface $request): ResponseInterface|PromiseInterface
+    protected function handle(ServerRequestInterface $request, ConnectionInterface $client): ResponseInterface|PromiseInterface
     {
         $headers = Cors::headers($request, $this->config);
         if ($headers === false) {
@@ -112,7 +130,7 @@ class SubscriptionChangeHandler
             return new Response(503, $headers);
         }
 
-        return RequestBody::then($request, $this->config->maxSubscriptionBytes, function (string|false|null $body) use ($request, $credential, $headers): ResponseInterface|PromiseInterface {
+        return RequestBody::then($request, $this->config->maxSubscriptionBytes, function (string|false|null $body) use ($request, $credential, $headers, $client): ResponseInterface|PromiseInterface {
             if ($body === false) {
                 return new Response(413, $headers + ['Connection' => 'close']);
             }
@@ -130,20 +148,21 @@ class SubscriptionChangeHandler
             }
 
             if (! $this->registry->owns($credential['node'])) {
-                return $this->forward($credential['node'], $credential['handle'], $rev, $subscription, $headers);
+                return $this->forward($credential['node'], $credential['handle'], $rev, $subscription, $headers, $client);
             }
 
             $handle = $credential['handle'];
             $rejection = $this->registry->admit($handle, $rev, hrtime(true) / 1e9);
 
-            return $rejection?->response($headers) ?? $this->authorize($handle, $rev, $subscription, $headers);
+            return resolve($rejection?->response($headers) ?? $this->authorize($handle, $rev, $subscription, $headers))
+                ->then(fn (ResponseInterface $response): ResponseInterface => $this->countPath('local', $response, $client));
         });
     }
 
     /**
      * Authorize the requested topics, with cancellation propagated to pending calls.
      */
-    protected function authorize(string $handle, int $rev, SubscriptionRequest $subscription, array $headers, ?string $node = null): PromiseInterface
+    protected function authorize(string $handle, int $rev, SubscriptionRequest $subscription, array $headers, ?string $node = null, ?ConnectionInterface $client = null): PromiseInterface
     {
         $topics = array_values(array_unique($subscription->topics));
         $tokens = array_values(array_unique($subscription->tokens));
@@ -164,7 +183,7 @@ class SubscriptionChangeHandler
         });
         $authorization->then($decision->resolve(...), $decision->reject(...));
 
-        return $decision->promise()->then(function (?array $grants) use ($handle, $rev, $topics, $headers, $node): ResponseInterface|PromiseInterface {
+        return $decision->promise()->then(function (?array $grants) use ($handle, $rev, $topics, $headers, $node, $client): ResponseInterface|PromiseInterface {
             if ($grants === null || ! ($this->accepting)()) {
                 return new Response(503, $headers);
             }
@@ -175,7 +194,7 @@ class SubscriptionChangeHandler
             }
 
             if ($node !== null) {
-                return $this->send($node, $handle, $rev, $topics, $grants, $headers);
+                return $this->send($node, $handle, $rev, $topics, $grants, $headers, $client);
             }
 
             return $this->registry->apply($handle, $rev, $topics, $grants, $now)->response($headers);
@@ -191,7 +210,7 @@ class SubscriptionChangeHandler
     }
 
     /** Enforce local relay limits before authorizing a remote change. */
-    protected function forward(string $node, string $handle, int $rev, SubscriptionRequest $subscription, array $headers): ResponseInterface|PromiseInterface
+    protected function forward(string $node, string $handle, int $rev, SubscriptionRequest $subscription, array $headers, ConnectionInterface $client): ResponseInterface|PromiseInterface
     {
         $now = hrtime(true) / 1e9;
         $key = $node.'.'.$handle;
@@ -201,12 +220,16 @@ class SubscriptionChangeHandler
         }
 
         if ($this->deadHandles->has($key, $now) || $this->deadNodes->has($node, $now) || $this->pending >= 1000 || $this->relay === null) {
-            return $this->unanswered()->response($headers);
+            return $this->countPath('unanswered', $this->notFound()->response($headers), $client);
+        }
+
+        if ($this->relayBudget->attempt('relay', $now) !== null) {
+            return $this->countPath('unanswered', $this->notFound()->response($headers), $client);
         }
 
         $this->pending++;
 
-        return $this->authorize($handle, $rev, $subscription, $headers, $node)->finally(function (): void {
+        return $this->authorize($handle, $rev, $subscription, $headers, $node, $client)->finally(function (): void {
             $this->pending--;
         });
     }
@@ -217,7 +240,7 @@ class SubscriptionChangeHandler
      * At most twice the topic limit can survive as spare coverage on the owner.
      * Include all requested coverage and those highest-expiry spare candidates.
      */
-    protected function send(string $node, string $handle, int $rev, array $topics, array $grants, array $headers): PromiseInterface
+    protected function send(string $node, string $handle, int $rev, array $topics, array $grants, array $headers, ConnectionInterface $client): PromiseInterface
     {
         $coverage = [];
         foreach ($grants as $grant) {
@@ -233,50 +256,69 @@ class SubscriptionChangeHandler
         foreach ($coverage as $topic => $expiry) {
             $wire[] = ['topics' => [(string) $topic], 'expires_at' => $expiry];
         }
-        $request = ['handle' => $handle, 'rev' => $rev, 'topics' => $topics, 'grants' => $wire];
+        $request = $this->envelope->request($this->registry->node, $node, ['handle' => $handle, 'rev' => $rev, 'topics' => $topics, 'grants' => $wire]);
         $timeout = $this->config->relayTimeoutSeconds;
         $start = hrtime(true) / 1e9;
 
-        $observe = function (string $outcome) use ($node): void {
-            if ($outcome === 'unreachable') {
-                $this->deadNodes->remember($node, hrtime(true) / 1e9 + 5);
-            } else {
-                $this->metrics?->increment('murmur_relay_timeouts_total');
-            }
-        };
-
-        return resolve(null)->then(fn () => $this->relay instanceof RedisSubscriptionRelay
-            ? $this->relay->sendObserved($node, $request, $timeout, $observe)
-            : $this->relay->send($node, $request, $timeout))
+        return timeout(resolve(null)->then(fn () => $this->relay->send($node, $request, $timeout)), $timeout + 0.01, $this->loop)
             ->catch(fn () => null)
-            ->then(function (mixed $reply) use ($node, $handle, $start, $timeout, $headers): ResponseInterface {
-                $result = is_array($reply) ? ChangeResult::fromArray($reply) : null;
+            ->then(function (mixed $reply) use ($node, $handle, $start, $timeout, $headers, $request, $client): ResponseInterface {
+                $verified = is_array($reply) ? $this->envelope->verifyReply($request, $reply) : null;
+                $result = $verified === null ? null : ChangeResult::fromArray($verified);
                 if ($result === null) {
-                    if (! ($this->relay instanceof RedisSubscriptionRelay) && hrtime(true) / 1e9 - $start >= $timeout) {
+                    $elapsed = hrtime(true) / 1e9 - $start;
+                    if ($elapsed >= $timeout) {
                         $this->metrics?->increment('murmur_relay_timeouts_total');
+                    } elseif ($reply === null && $client->isWritable() && $elapsed < $timeout * 0.9) {
+                        $this->deadNodes->remember($node, hrtime(true) / 1e9 + 5);
                     }
 
-                    return $this->unanswered()->response($headers);
+                    return $this->countPath('unanswered', $this->notFound()->response($headers), $client);
                 }
 
-                $this->metrics?->increment('murmur_subscription_changes_served_total', labels: ['path' => 'relay']);
-                if ($result->status === 404 && ($result->body['error'] ?? null) === 'connection_not_found') {
+                if ($result->status === 404 && ($verified['invalid_request'] ?? false) !== true) {
                     $this->deadHandles->remember($node.'.'.$handle);
                 }
 
-                return $result->response($headers);
+                return $this->countPath('relay', $result->response($headers), $client);
             });
     }
 
     /** Validate a remote request before admitting and applying it on the owner. */
     public function receive(array $request): array
     {
+        try {
+            $payload = $this->envelope->verifyRequest($this->registry->node, $request);
+        } catch (Throwable $error) {
+            ErrorReporter::report($error);
+
+            throw $error;
+        }
+
+        try {
+            $result = $this->applyRelayed($payload);
+        } catch (InvalidArgumentException $error) {
+            $now = hrtime(true) / 1e9;
+            if (! $this->invalidSenders->has($request['from'], $now)) {
+                $this->invalidSenders->remember($request['from'], $now + 60);
+                ErrorReporter::report($error);
+            }
+
+            return $this->envelope->reply($request, $this->notFound()->toArray() + ['invalid_request' => true]);
+        }
+
+        return $this->envelope->reply($request, $result->toArray());
+    }
+
+    /** Validate authenticated request fields and apply the change locally. */
+    protected function applyRelayed(array $request): ChangeResult
+    {
         $handle = $request['handle'] ?? null;
         $rev = $request['rev'] ?? null;
         $topics = $request['topics'] ?? null;
         $wire = $request['grants'] ?? null;
         $limit = $this->config->maxTopicsPerConnection;
-        if (count($request) !== 4 || ! is_string($handle) || strlen($handle) !== 32 || preg_match('/\A[0-9a-f]{32}\z/', $handle) !== 1
+        if (! is_string($handle) || strlen($handle) !== 32 || preg_match('/\A[0-9a-f]{32}\z/', $handle) !== 1
             || ! is_int($rev) || $rev < 1 || $rev > 9_007_199_254_740_991
             || ! $this->validTopics($topics, $limit)
             || ! is_array($wire) || ! array_is_list($wire) || count($wire) > 3 * $limit) {
@@ -288,7 +330,7 @@ class SubscriptionChangeHandler
         foreach ($wire as $grant) {
             $covered = is_array($grant) ? ($grant['topics'] ?? null) : null;
             $expiry = is_array($grant) ? ($grant['expires_at'] ?? null) : null;
-            if (! is_array($grant) || count($grant) !== 2 || ! $this->validTopics($covered, $remaining) || ! is_int($expiry) || $expiry < 1) {
+            if (! is_array($grant) || ! $this->validTopics($covered, $remaining) || ! is_int($expiry) || $expiry < 1) {
                 throw new InvalidArgumentException('Malformed relayed subscription coverage.');
             }
 
@@ -297,11 +339,11 @@ class SubscriptionChangeHandler
         }
 
         if (! ($this->accepting)()) {
-            return (new ChangeResult(503))->toArray();
+            return new ChangeResult(503);
         }
 
-        return ($this->registry->admit($handle, $rev, hrtime(true) / 1e9)
-            ?? $this->registry->apply($handle, $rev, $topics, $grants, microtime(true)))->toArray();
+        return $this->registry->admit($handle, $rev, hrtime(true) / 1e9)
+            ?? $this->registry->apply($handle, $rev, $topics, $grants, microtime(true));
     }
 
     /** Check a bounded, nonempty list of valid topic names. */
@@ -311,11 +353,19 @@ class SubscriptionChangeHandler
             && array_filter($topics, fn (mixed $topic): bool => is_string($topic) && Topic::isValid($topic)) === $topics;
     }
 
-    /** Count and return a change that needs a client reconnect. */
-    protected function unanswered(): ChangeResult
+    /** Count a response only while the HTTP client can receive it. */
+    protected function countPath(string $path, ResponseInterface $response, ConnectionInterface $client): ResponseInterface
     {
-        $this->metrics?->increment('murmur_subscription_changes_served_total', labels: ['path' => 'unanswered']);
+        if ($client->isWritable()) {
+            $this->metrics?->increment('murmur_subscription_changes_served_total', labels: ['path' => $path]);
+        }
 
+        return $response;
+    }
+
+    /** Return the result that asks the client to reconnect. */
+    protected function notFound(): ChangeResult
+    {
         return new ChangeResult(404, ['error' => 'connection_not_found']);
     }
 }

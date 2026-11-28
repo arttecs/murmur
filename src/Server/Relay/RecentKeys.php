@@ -9,15 +9,15 @@ namespace Arttecs\Murmur\Server\Relay;
  */
 class RecentKeys
 {
-    /** Deadline for each key, in monotonic seconds. */
-    private array $entries = [];
+    /** @var array<string, float> Deadline for each key, in monotonic seconds. */
+    protected array $entries = [];
 
     /**
      * Set the maximum number of keys to retain.
      *
      * @param  int  $capacity  Maximum table size.
      */
-    public function __construct(private int $capacity = 10000) {}
+    public function __construct(protected int $capacity = 10000) {}
 
     /** Check and refresh a live key's position. */
     public function has(string $key, float $now): bool

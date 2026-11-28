@@ -42,13 +42,47 @@ readonly class ChangeResult
         $body = $data['body'] ?? null;
         $retryAfter = $data['retryAfter'] ?? null;
 
-        if (! is_int($status) || $status < 200 || $status > 599
-            || ($body !== null && ! is_array($body))
-            || ($retryAfter !== null && (! is_int($retryAfter) || $retryAfter < 1))) {
+        if (($body !== null && ! is_array($body)) || ($retryAfter !== null && ! is_int($retryAfter))) {
             return null;
         }
 
-        return new self($status, $body, $retryAfter);
+        $fields = match ($status) {
+            200 => ['rev', 'topics', 'denied', 'expires_at', 'position'],
+            404, 422 => ['error'],
+            409 => ($body['error'] ?? null) === 'stale_revision' ? ['error', 'rev', 'topics'] : ['error'],
+            429, 503 => [],
+            default => null,
+        };
+
+        if ($fields === null || ($fields === [] ? $body !== null : ! is_array($body))) {
+            return null;
+        }
+
+        $body = $body === null ? null : array_intersect_key($body, array_flip($fields));
+        if ($body !== null && count($body) !== count($fields)) {
+            return null;
+        }
+
+        $valid = match ($status) {
+            200 => is_int($body['rev']) && static::validTopics($body['topics']) && static::validTopics($body['denied'])
+                && ($body['expires_at'] === null || is_int($body['expires_at']))
+                && ($body['position'] === null || (is_string($body['position']) && EventId::tryParse($body['position']) !== null)),
+            404 => $body['error'] === 'connection_not_found',
+            409 => $body['error'] === 'not_attached'
+                || ($body['error'] === 'stale_revision' && is_int($body['rev']) && static::validTopics($body['topics'])),
+            422 => $body['error'] === 'invalid_token',
+            429 => $retryAfter !== null,
+            503 => true,
+        };
+
+        return $valid ? new self($status, $body, $retryAfter === null ? null : max(1, min(60, $retryAfter))) : null;
+    }
+
+    /** Check that every entry in the list is a valid topic name. */
+    protected static function validTopics(mixed $topics): bool
+    {
+        return is_array($topics) && array_is_list($topics)
+            && array_filter($topics, fn (mixed $topic): bool => is_string($topic) && Topic::isValid($topic)) === $topics;
     }
 
     /**

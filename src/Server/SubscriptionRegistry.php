@@ -35,13 +35,11 @@ class SubscriptionRegistry
      * @param  ServerConfig  $config  Server limits and signing secret.
      * @param  Hub  $hub  Hub that owns the live topic index.
      * @param  LoopInterface  $loop  Loop that schedules grant expiry.
-     * @param  ?Metrics  $metrics  Counters for local changes.
      */
     public function __construct(
         protected ServerConfig $config,
         protected Hub $hub,
         protected LoopInterface $loop,
-        protected ?Metrics $metrics = null,
     ) {
         $this->node = bin2hex(random_bytes(8));
         $this->limiter = new RateLimiter($config->subscriptionChangesPerMinute);
@@ -136,7 +134,6 @@ class SubscriptionRegistry
             return $rejection;
         }
 
-        $this->metrics?->increment('murmur_subscription_changes_served_total', labels: ['path' => 'local']);
         $stream = $this->streams[$handle];
         $connection = $stream['connection'];
         $coverage = static::mergeCoverage($stream['coverage'], $grants, $now);

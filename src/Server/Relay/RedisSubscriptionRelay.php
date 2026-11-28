@@ -28,40 +28,43 @@ use function React\Promise\Timer\timeout;
 class RedisSubscriptionRelay implements SubscriptionRelay
 {
     /** Bound each envelope before JSON decoding. */
-    private const MAX_MESSAGE_BYTES = 4_194_304;
+    protected int $maxMessageBytes;
 
     /** Loop shared by the two Redis clients and relay timers. */
-    private LoopInterface $loop;
+    protected LoopInterface $loop;
 
     /** Connected subscriber or current subscription attempt. */
-    private ?Client $subscriber = null;
+    protected ?Client $subscriber = null;
 
     /** Lazy Redis publisher. */
-    private ?Client $commands = null;
+    protected ?Client $commands = null;
 
     /** Number of pending commands on the publisher. */
-    private int $publishing = 0;
+    protected int $publishing = 0;
 
     /** Local subscriber address. */
-    private ?string $node = null;
+    protected ?string $node = null;
 
     /** Callback for incoming requests. */
-    private ?Closure $handler = null;
+    protected ?Closure $handler = null;
 
     /** Whether the subscriber has acknowledged the subscription. */
-    private bool $subscribed = false;
+    protected bool $subscribed = false;
 
     /** Whether this relay has been closed. */
-    private bool $closed = false;
+    protected bool $closed = false;
+
+    /** Next subscriber liveness check. */
+    protected ?TimerInterface $watchdog = null;
 
     /** Pending reconnect. */
-    private ?TimerInterface $retry = null;
+    protected ?TimerInterface $retry = null;
 
     /** Current reconnect delay in seconds. */
-    private float $backoff = 0.1;
+    protected float $backoff = 0.1;
 
-    /** Outstanding requests indexed by correlation ID. */
-    private array $pending = [];
+    /** @var array<string, array{string, Deferred, TimerInterface}> Outstanding requests indexed by correlation ID. */
+    protected array $pending = [];
 
     /**
      * Configure the Redis connection and channel namespace.
@@ -69,9 +72,15 @@ class RedisSubscriptionRelay implements SubscriptionRelay
      * @param  string  $redisUrl  Redis connection URI.
      * @param  string  $prefix  Channel namespace.
      * @param  ?LoopInterface  $loop  Event loop.
+     * @param  int  $maxTopicsPerConnection  Maximum topics used to size relay envelopes.
      */
-    public function __construct(private string $redisUrl, private string $prefix = 'murmur:relay', ?LoopInterface $loop = null)
+    public function __construct(protected string $redisUrl, protected string $prefix = 'murmur:relay', ?LoopInterface $loop = null, int $maxTopicsPerConnection = 50)
     {
+        if (preg_match('/\A[^\p{Z}\p{C}\s]+\z/u', $prefix) !== 1) {
+            throw new InvalidArgumentException('The Redis subscription relay prefix must be nonempty and contain no whitespace or control characters.');
+        }
+
+        $this->maxMessageBytes = 4096 + 4 * 1280 * $maxTopicsPerConnection;
         $this->loop = $loop ?? Loop::get();
     }
 
@@ -88,7 +97,7 @@ class RedisSubscriptionRelay implements SubscriptionRelay
     }
 
     /** Attempt a subscription and retry after disconnect or failure. */
-    private function subscribe(): void
+    protected function subscribe(): void
     {
         try {
             $client = $this->subscriber = (new Factory($this->loop))->createLazyClient($this->redisUrl);
@@ -99,6 +108,7 @@ class RedisSubscriptionRelay implements SubscriptionRelay
                     if ($this->subscriber === $client) {
                         $this->subscribed = true;
                         $this->backoff = 0.1;
+                        $this->watchSubscriber($client);
                     }
                 },
                 fn () => $this->reconnect(),
@@ -108,14 +118,48 @@ class RedisSubscriptionRelay implements SubscriptionRelay
         }
     }
 
+    /** Check the dedicated subscriber even when the channel is idle. */
+    protected function watchSubscriber(Client $client): void
+    {
+        $this->watchdog = $this->loop->addTimer(1.0, function () use ($client): void {
+            if ($this->subscriber !== $client || ! $this->healthy()) {
+                return;
+            }
+
+            $this->watchdog = null;
+            timeout($client->ping(), 1.0, $this->loop)->then(
+                function () use ($client): void {
+                    if ($this->subscriber === $client && $this->healthy()) {
+                        $this->watchSubscriber($client);
+                    }
+                },
+                function () use ($client): void {
+                    if ($this->subscriber === $client) {
+                        $this->reconnect();
+                    }
+                },
+            );
+        });
+    }
+
+    /** Cancel the next liveness check. */
+    protected function stopWatchdog(): void
+    {
+        if ($this->watchdog !== null) {
+            $this->loop->cancelTimer($this->watchdog);
+            $this->watchdog = null;
+        }
+    }
+
     /** Release the old subscriber and back off before resubscribing. */
-    private function reconnect(): void
+    protected function reconnect(): void
     {
         if ($this->closed || $this->retry !== null) {
             return;
         }
 
         $this->subscribed = false;
+        $this->stopWatchdog();
         $this->retry = $this->loop->addTimer($this->backoff, function (): void {
             $this->retry = null;
             $this->subscribe();
@@ -129,12 +173,6 @@ class RedisSubscriptionRelay implements SubscriptionRelay
     /** Send a correlated request. */
     public function send(string $node, array $request, float $timeoutSeconds): PromiseInterface
     {
-        return $this->sendObserved($node, $request, $timeoutSeconds, static function (): void {});
-    }
-
-    /** Report a known missing listener or elapsed deadline to the server. */
-    public function sendObserved(string $node, array $request, float $timeoutSeconds, Closure $observe): PromiseInterface
-    {
         if (! $this->healthy() || ! self::hex($node, 16) || ! is_finite($timeoutSeconds) || $timeoutSeconds <= 0 || count($this->pending) >= 1000) {
             return resolve(null);
         }
@@ -142,18 +180,16 @@ class RedisSubscriptionRelay implements SubscriptionRelay
         try {
             $id = bin2hex(random_bytes(16));
             $deferred = new Deferred(fn () => $this->settle($id, null));
-            $timer = $this->loop->addTimer($timeoutSeconds, function () use ($id, $observe): void {
+            $timer = $this->loop->addTimer($timeoutSeconds, function () use ($id): void {
                 if (isset($this->pending[$id])) {
-                    $this->observe($observe, 'timeout');
                     $this->settle($id, null);
                 }
             });
             $this->pending[$id] = [$node, $deferred, $timer];
 
             $this->publish($node, 'request', $id, $request, $timeoutSeconds)->then(
-                function ($receivers) use ($id, $observe): void {
+                function ($receivers) use ($id): void {
                     if ($receivers === 0 && isset($this->pending[$id])) {
-                        $this->observe($observe, 'unreachable');
                         $this->settle($id, null);
                     }
                 },
@@ -170,25 +206,15 @@ class RedisSubscriptionRelay implements SubscriptionRelay
         }
     }
 
-    /** Account for a transport outcome without disrupting request settlement. */
-    private function observe(Closure $observe, string $outcome): void
-    {
-        try {
-            $observe($outcome);
-        } catch (Throwable $error) {
-            ErrorReporter::report($error);
-        }
-    }
-
     /** Encode and publish one bounded envelope. */
-    private function publish(string $node, string $type, string $id, array $payload, float $deadline): PromiseInterface
+    protected function publish(string $node, string $type, string $id, array $payload, float $deadline): PromiseInterface
     {
         if ($this->publishing >= 1000) {
             throw new RuntimeException('Subscription relay publisher is at capacity.');
         }
 
-        $message = json_encode(['type' => $type, 'id' => $id, 'from' => $this->node, 'payload' => $payload], JSON_THROW_ON_ERROR);
-        if (strlen($message) > self::MAX_MESSAGE_BYTES) {
+        $message = json_encode(['type' => $type, 'id' => $id, 'from' => $this->node, 'payload' => $payload], JSON_THROW_ON_ERROR | JSON_PRESERVE_ZERO_FRACTION);
+        if (strlen($message) > $this->maxMessageBytes) {
             throw new InvalidArgumentException('Subscription relay envelope exceeds its size limit.');
         }
 
@@ -211,14 +237,14 @@ class RedisSubscriptionRelay implements SubscriptionRelay
     }
 
     /** Dispatch a validated envelope, containing all failures within the callback. */
-    private function receive(string $message): void
+    protected function receive(string $message): void
     {
         if ($this->closed) {
             return;
         }
 
         try {
-            $data = strlen($message) <= self::MAX_MESSAGE_BYTES ? json_decode($message, true, 16) : null;
+            $data = strlen($message) <= $this->maxMessageBytes ? json_decode($message, true, 16) : null;
             $type = $data['type'] ?? null;
             $id = $data['id'] ?? null;
             $from = $data['from'] ?? null;
@@ -244,7 +270,7 @@ class RedisSubscriptionRelay implements SubscriptionRelay
     }
 
     /** Clear the timer and resolve a request once. */
-    private function settle(string $id, ?array $reply): void
+    protected function settle(string $id, ?array $reply): void
     {
         if (! isset($this->pending[$id])) {
             return;
@@ -257,13 +283,13 @@ class RedisSubscriptionRelay implements SubscriptionRelay
     }
 
     /** Form the Redis channel for a validated node address. */
-    private function channel(string $node): string
+    protected function channel(string $node): string
     {
         return $this->prefix.':'.$node;
     }
 
     /** Check a fixed-width hexadecimal address or correlation ID. */
-    private static function hex(mixed $value, int $length): bool
+    protected static function hex(mixed $value, int $length): bool
     {
         return is_string($value) && strlen($value) === $length && preg_match('/\A[0-9a-f]+\z/', $value) === 1;
     }
@@ -282,6 +308,7 @@ class RedisSubscriptionRelay implements SubscriptionRelay
         }
 
         $this->closed = true;
+        $this->stopWatchdog();
         if ($this->retry !== null) {
             $this->loop->cancelTimer($this->retry);
             $this->retry = null;

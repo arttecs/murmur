@@ -10,6 +10,7 @@ use Arttecs\Murmur\Server\Log\MemoryEventLog;
 use Arttecs\Murmur\Server\Log\RedisEventLog;
 use Arttecs\Murmur\Server\Server;
 use Arttecs\Murmur\Tests\Support\CallbackSubscriptionAuthorizer;
+use Arttecs\Murmur\Tests\Support\InMemorySubscriptionRelay;
 use Arttecs\Murmur\Tests\Support\ServerHarness;
 use Arttecs\Murmur\Tests\Support\SseReader;
 use Clue\Redis\Protocol\Factory as ProtocolFactory;
@@ -408,6 +409,7 @@ it('validates the live subscription switch from Laravel config', function (strin
         'murmur.server.live_subscriptions' => $value,
         'murmur.server.subscription_changes_per_minute' => 30,
         'murmur.server.relay_timeout' => 0.5,
+        'murmur.server.relay_sends_per_minute' => 42,
     ]);
     $command = app(ServeCommand::class);
     $command->setLaravel(app());
@@ -422,9 +424,26 @@ it('validates the live subscription switch from Laravel config', function (strin
     $config = $command->makeConfig();
     expect($config->liveSubscriptions)->toBe($expected)
         ->and($config->subscriptionChangesPerMinute)->toBe(30)
-        ->and($config->relayTimeoutSeconds)->toBe(0.5);
+        ->and($config->relayTimeoutSeconds)->toBe(0.5)
+        ->and($config->relaySendsPerMinute)->toBe(42);
 })->with([
     ['off', false], ['no', false], ['false', false], ['0', false],
     ['on', true], ['yes', true], ['true', true], ['1', true],
     ['', true], ['disabled', null],
 ]);
+
+it('passes the configured subscription relay to the listening server', function () {
+    $previousLoop = Loop::get();
+    $loop = new StreamSelectLoop;
+    Loop::set($loop);
+    $relay = new InMemorySubscriptionRelay;
+    Murmur::relayUsing(fn () => $relay);
+    $loop->addTimer(0.01, $loop->stop(...));
+
+    try {
+        $this->artisan('murmur:serve', ['--port' => ServerHarness::availablePort()])->assertSuccessful();
+        expect($relay->node ?? '')->toMatch('/\A[0-9a-f]{16}\z/');
+    } finally {
+        Loop::set($previousLoop);
+    }
+});

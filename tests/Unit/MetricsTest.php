@@ -21,6 +21,7 @@ it('declares zero value counters in order and reads gauges on each snapshot', fu
         'murmur_replay_failures_total',
         'murmur_replayed_events_total',
         'murmur_gaps_total',
+        'murmur_relay_timeouts_total',
         'murmur_event_loop_lag_exceeded_total',
         'murmur_lifecycle_dropped_total',
         'murmur_lifecycle_sent_total',

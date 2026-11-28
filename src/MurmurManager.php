@@ -212,6 +212,7 @@ class MurmurManager
             ? new RedisSubscriptionRelay(
                 $this->config->get('murmur.redis.url'),
                 $this->config->get('murmur.redis.relay_prefix', 'murmur:relay'),
+                maxTopicsPerConnection: (int) $this->config->get('murmur.server.max_topics_per_connection', 50),
             )
             : null;
     }

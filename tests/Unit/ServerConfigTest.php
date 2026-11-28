@@ -87,6 +87,7 @@ it('rejects invalid live subscription limits', function (array $settings) {
 })->with([
     [['subscriptionChangesPerMinute' => 0]],
     [['relayTimeoutSeconds' => 0.0]],
+    [['relaySendsPerMinute' => 0]],
     [['relayTimeoutSeconds' => INF]],
     [['relayTimeoutSeconds' => NAN]],
     [['relayTimeoutSeconds' => -1.0]],
