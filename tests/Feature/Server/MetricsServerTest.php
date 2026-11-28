@@ -58,7 +58,7 @@ it('tracks events, connections, output bytes and gauges for a listening server',
         expect($frame['event'])->toBe('murmur.connected');
         $control = json_decode($frame['data'], true)['control'];
     })['retry'])->toBe('3000');
-    $connected = "event: murmur.connected\ndata: {\"connection_id\":\"{$id}\",\"protocol\":1,\"capabilities\":[\"post\"],\"heartbeat\":20,\"control\":\"{$control}\"}\n\n";
+    $connected = "event: murmur.connected\ndata: {\"connection_id\":\"{$id}\",\"protocol\":1,\"capabilities\":[\"post\",\"presence\"],\"heartbeat\":20,\"control\":\"{$control}\"}\n\n";
     $open = serverMetricValues($h);
     expect($open)->toMatchArray([
         'murmur_connections_opened_total' => 1,
@@ -130,7 +130,7 @@ it('counts the bytes in a heartbeat without treating it as an event', function (
         expect($frame['event'])->toBe('murmur.connected');
         $control = json_decode($frame['data'], true)['control'];
     })['retry'])->toBe('3000');
-    $connected = "event: murmur.connected\ndata: {\"connection_id\":\"{$id}\",\"protocol\":1,\"capabilities\":[\"post\"],\"heartbeat\":0.1,\"control\":\"{$control}\"}\n\n";
+    $connected = "event: murmur.connected\ndata: {\"connection_id\":\"{$id}\",\"protocol\":1,\"capabilities\":[\"post\",\"presence\"],\"heartbeat\":0.1,\"control\":\"{$control}\"}\n\n";
 
     $heartbeat = "event: murmur.heartbeat\ndata: {}";
 
@@ -160,7 +160,7 @@ it('counts replayed events and gap frames at the time they are written', functio
         expect($frame['event'])->toBe('murmur.connected');
         $control = json_decode($frame['data'], true)['control'];
     })['retry'])->toBe('3000');
-    $connected = "event: murmur.connected\ndata: {\"connection_id\":\"{$id}\",\"protocol\":1,\"capabilities\":[\"post\"],\"heartbeat\":20,\"control\":\"{$control}\"}\n\n";
+    $connected = "event: murmur.connected\ndata: {\"connection_id\":\"{$id}\",\"protocol\":1,\"capabilities\":[\"post\",\"presence\"],\"heartbeat\":20,\"control\":\"{$control}\"}\n\n";
     expect($reader->next()['event'])->toBe('murmur.gap');
     expect($reader->next()['event'])->toBe('retained');
     expect($reader->attached()['id'])->toBe((string) $event->id);
@@ -176,7 +176,7 @@ it('counts replayed events and gap frames at the time they are written', functio
 
 it('counts slow consumers only when their output or pending replay queue exceeds the limit', function (bool $held) {
     $log = $held ? new SlowReplayLog(3.0) : new MemoryEventLog;
-    $h = ServerHarness::start(['maxBufferBytes' => 65536], $log);
+    $h = ServerHarness::start(['maxBufferBytes' => 65536, 'presence' => false], $log);
     $client = $h->subscribeWithoutReading('/sse?topics=news'.($held ? '&lastEventId=1-0' : ''));
 
     try {

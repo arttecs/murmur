@@ -101,7 +101,9 @@ class SseHandler
         $tokens = $subscription->tokens;
 
         $authorization = all(array_map(
-            fn (?string $token): PromiseInterface => resolve(null)->then(fn () => $this->authorizer->authorize($token, $topics)),
+            fn (?string $token): PromiseInterface => resolve(null)->then(fn () => $this->authorizer->authorize($token, $topics)->then(
+                fn (Grant $grant): Grant => $token === null && $grant->member !== null ? new Grant($grant->topics, $grant->expiresAt) : $grant,
+            )),
             $tokens === [] ? [null] : array_values(array_unique($tokens)),
         ));
 
@@ -122,7 +124,7 @@ class SseHandler
                 return new Response(401, $headers);
             }
 
-            [, $denied, $expiresAt] = SubscriptionRegistry::coverage($topics, $grants);
+            [, $denied, $expiresAt, $members] = SubscriptionRegistry::coverage($topics, $grants, $this->config->presence, $this->config->presenceMaxMemberBytes);
 
             if ($denied !== []) {
                 return new Response(403, $headers);
@@ -132,7 +134,7 @@ class SseHandler
                 return new Response(503, $headers);
             }
 
-            return $this->subscribe($client, $headers, $topics, $subscription->fresh, $subscription->connectionId, $subscription->cursor, $expiresAt, $grants);
+            return $this->subscribe($client, $headers, $topics, $subscription->fresh, $subscription->connectionId, $subscription->cursor, $expiresAt, $grants, $members);
         })->catch(function (Throwable $error) use ($headers): ResponseInterface {
             if ($error instanceof InvalidToken) {
                 return new Response(401, $headers);
@@ -160,6 +162,7 @@ class SseHandler
         ?EventId $cursor,
         ?int $expiresAt,
         array $grants,
+        array $members,
     ): ResponseInterface {
         if ($cursor !== null) {
             $this->metrics?->increment('murmur_replays_total');
@@ -169,7 +172,7 @@ class SseHandler
 
         $connection = new HeldConnection($stream, $this->config->maxBufferBytes, $cursor, $this->metrics, $id);
 
-        $this->hub->attach($connection, $topics);
+        $this->hub->attach($connection, $topics, $members);
         $connection->onClose(function () use ($client): void {
             if ($client->isWritable()) {
                 $client->close();
@@ -201,7 +204,7 @@ class SseHandler
                 return;
             }
 
-            $connection->sendImmediately(Frame::connected($connection->id, $this->config->heartbeatSeconds, $control));
+            $connection->sendImmediately(Frame::connected($connection->id, $this->config->heartbeatSeconds, $control, $this->config->presence));
 
             if ($connection->isClosed()) {
                 return;
@@ -215,6 +218,7 @@ class SseHandler
                 }
 
                 $connection->release($replay, $fresh);
+                $this->hub->attached($connection);
             })->catch(function (Throwable $error) use ($endStream): void {
                 $this->reportReplayFailure($error);
                 $endStream('error');

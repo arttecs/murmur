@@ -17,6 +17,34 @@ use React\Stream\WritableStreamInterface;
  */
 class HeldConnection extends Connection
 {
+    public readonly string $handle;
+
+    private int $presenceHolds = 0;
+
+    private int $presenceBytes = 0;
+
+    private array $presenceEvents = [];
+
+    public function holdPresence(): void
+    {
+        $this->presenceHolds++;
+    }
+
+    public function releasePresence(): void
+    {
+        if (--$this->presenceHolds !== 0) {
+            return;
+        }
+
+        $events = $this->presenceEvents;
+        $this->presenceEvents = [];
+        $this->presenceBytes = 0;
+
+        foreach ($events as [$event, $frame]) {
+            $this->sendEvent($event, $frame);
+        }
+    }
+
     /**
      * The live events and heartbeat frames held until replay finishes, or null once delivery is live.
      *
@@ -44,6 +72,7 @@ class HeldConnection extends Connection
         ?Metrics $metrics = null,
         ?string $id = null,
     ) {
+        $this->handle = bin2hex(random_bytes(16));
         parent::__construct($stream, $maxBufferBytes, $metrics, $id);
     }
 
@@ -66,7 +95,7 @@ class HeldConnection extends Connection
      */
     public function sendHeartbeat(EventId $position, string $frame, string $fallback): void
     {
-        if ($this->held !== null || ($this->lastWrittenId !== null && $position->compare($this->lastWrittenId) < 0)) {
+        if ($this->presenceHolds !== 0 || $this->held !== null || ($this->lastWrittenId !== null && $position->compare($this->lastWrittenId) < 0)) {
             $this->send($fallback);
 
             return;
@@ -84,6 +113,22 @@ class HeldConnection extends Connection
     public function sendEvent(Event $event, ?string $frame = null): void
     {
         if ($this->excludes($event)) {
+            return;
+        }
+
+        if ($this->presenceHolds !== 0) {
+            $frame ??= Frame::event($event);
+            $this->presenceBytes += strlen($frame);
+            if ($this->presenceBytes > $this->maxBufferBytes / 2) {
+                $this->presenceEvents = [];
+                $this->metrics?->increment('murmur_slow_consumers_total');
+                $this->close('slow_consumer');
+
+                return;
+            }
+
+            $this->presenceEvents[] = [$event, $frame];
+
             return;
         }
 
@@ -247,6 +292,8 @@ class HeldConnection extends Connection
     {
         $this->held = null;
         $this->heldBytes = 0;
+        $this->presenceEvents = [];
+        $this->presenceBytes = 0;
 
         parent::close($reason);
     }

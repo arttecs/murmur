@@ -11,6 +11,8 @@ use Arttecs\Murmur\Server\Http\PublishHandler;
 use Arttecs\Murmur\Server\Http\SseHandler;
 use Arttecs\Murmur\Server\Http\SubscriptionChangeHandler;
 use Arttecs\Murmur\Server\Log\MemoryEventLog;
+use Arttecs\Murmur\Server\Presence\MemoryPresenceStore;
+use Arttecs\Murmur\Server\Presence\PresenceTracker;
 use Arttecs\Murmur\Server\Sse\Frame;
 use Closure;
 use LogicException;
@@ -157,6 +159,10 @@ class Server
      */
     protected bool $closed = false;
 
+    protected ?PresenceTracker $presence = null;
+
+    protected string $node;
+
     /**
      * Create a server with an event log and optional server integrations.
      *
@@ -170,15 +176,26 @@ class Server
         ?SubscriptionAuthorizer $authorizer = null,
         ?LifecycleRecorder $lifecycle = null,
         protected ?SubscriptionRelay $relay = null,
+        ?Closure $makePresenceStore = null,
     ) {
-        $this->authorizer = $authorizer ?? new JwtSubscriptionAuthorizer($config->secret);
+        $this->authorizer = $authorizer ?? new JwtSubscriptionAuthorizer($config->secret, $config->presenceMaxMemberBytes);
         $this->loop = $loop ?? Loop::get();
         $this->metrics = new Metrics;
         if ($relay !== null) {
             $this->metrics->gauge('murmur_relay_healthy', 'Whether the subscription relay can receive messages.', fn (): int => (int) ($this->relay?->healthy() ?? false));
         }
         $heartbeatSlices = (int) max(1, min(50, floor($config->heartbeatSeconds / 0.1)));
-        $this->hub = new Hub($this->metrics, $lifecycle, $heartbeatSlices);
+        $this->node = bin2hex(random_bytes(8));
+        if ($config->presence) {
+            $store = $makePresenceStore !== null ? $makePresenceStore($this->node) : ($log instanceof MemoryEventLog
+                ? new MemoryPresenceStore($log, $config->presenceMaxMembers, $config->presenceMaxMemberBytes)
+                : null);
+            if ($store !== null) {
+                $this->presence = new PresenceTracker($store, $this->loop, $this->node, $config->presenceLeaveGraceSeconds, $config->presenceMaxMemberBytes, $this->metrics);
+                $this->metrics->gauge('murmur_presence_entries', 'Presence entries held by this node.', $this->presence->count(...));
+            }
+        }
+        $this->hub = new Hub($this->metrics, $lifecycle, $heartbeatSlices, $this->presence);
 
         $this->metrics->gauge('murmur_connections', 'Open SSE connections.', $this->hub->connectionCount(...));
         $this->metrics->gauge('murmur_sockets', 'Accepted TCP sockets currently open.', fn (): int => count($this->clients));
@@ -229,7 +246,7 @@ class Server
     protected function bind(): void
     {
         $registry = $this->config->liveSubscriptions
-            ? new SubscriptionRegistry($this->config, $this->hub, $this->loop)
+            ? new SubscriptionRegistry($this->config, $this->hub, $this->loop, $this->node)
             : null;
         $accepting = fn (): bool => $this->shutdown === null;
         $change = $registry === null
@@ -617,6 +634,7 @@ class Server
         $this->socket?->close();
         $this->socket = null;
         $this->hub->closeAll();
+        $this->presence?->close();
 
         foreach ($this->clients as $client) {
             $client->close();

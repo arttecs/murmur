@@ -50,7 +50,7 @@ class ServerHarness
      * @param  array<string, mixed>  $overrides
      * @param  ?SubscriptionRelay  $relay  Cross-node subscription transport.
      */
-    public static function start(array $overrides = [], ?EventLog $log = null, ?SubscriptionAuthorizer $authorizer = null, ?LifecycleRecorder $lifecycle = null, ?SubscriptionRelay $relay = null): ServerHarness
+    public static function start(array $overrides = [], ?EventLog $log = null, ?SubscriptionAuthorizer $authorizer = null, ?LifecycleRecorder $lifecycle = null, ?SubscriptionRelay $relay = null, ?\Closure $makePresenceStore = null): ServerHarness
     {
         $config = new ServerConfig(...$overrides + [
             'secret' => 'test-secret-with-at-least-32-bytes',
@@ -59,7 +59,7 @@ class ServerHarness
         ]);
 
         $log ??= new MemoryEventLog;
-        $server = new Server($config, $log, authorizer: $authorizer, lifecycle: $lifecycle, relay: $relay);
+        $server = new Server($config, $log, authorizer: $authorizer, lifecycle: $lifecycle, relay: $relay, makePresenceStore: $makePresenceStore);
         await($server->listen());
 
         return self::$running[] = new self($server, $config, $log);
