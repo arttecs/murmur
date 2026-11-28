@@ -1,11 +1,15 @@
 <?php
 
+use Arttecs\Murmur\Server\Auth\Signature;
 use Arttecs\Murmur\Server\Auth\TokenIssuer;
+use Arttecs\Murmur\Server\EventId;
 use Arttecs\Murmur\Tests\Support\SseReader;
 use React\Http\Browser;
+use React\Promise\PromiseInterface;
 use Symfony\Component\Process\Process;
 
 use function React\Async\await;
+use function React\Promise\all;
 
 beforeEach(function () {
     $this->directory = sys_get_temp_dir().'/murmur-workers-'.bin2hex(random_bytes(8));
@@ -16,6 +20,7 @@ beforeEach(function () {
 });
 
 afterEach(function () {
+    SseReader::closeAll();
     if (isset($this->supervisor)) {
         $this->supervisor->stop(2, SIGTERM);
     }
@@ -112,7 +117,7 @@ function serveWorkerAlive(int $pid): bool
 
 function requestServeWorker(int $port): string
 {
-    $socket = stream_socket_client("tcp://127.0.0.1:{$port}", timeout: 1);
+    $socket = @stream_socket_client("tcp://127.0.0.1:{$port}", timeout: 1);
     if ($socket === false) {
         return '';
     }
@@ -365,12 +370,236 @@ it('treats an empty worker count as one', function (?string $option, array $env)
     'empty environment variable' => [null, ['MURMUR_WORKERS' => '']],
 ])->skip(! extension_loaded('pcntl') || ! extension_loaded('posix'));
 
-it('refuses a custom driver returning a memory event log', function () {
-    $this->supervisor = startServeWorkers($this->directory, $this->port, env: ['MURMUR_DRIVER' => 'memory-test']);
-    waitForServeWorkers(fn () => ! $this->supervisor->isRunning());
-    expect($this->supervisor->getExitCode())->toBe(1);
-    expect($this->supervisor->getOutput())->toContain('The configured driver uses an in-memory event log');
-})->skip(! extension_loaded('pcntl') || ! extension_loaded('posix'));
+it('supervises a custom driver returning a memory event log', function () {
+    fclose($this->listener);
+    $this->supervisor = startServeWorkers($this->directory, $this->port, env: [
+        'MURMUR_DRIVER' => 'memory-test',
+        'MURMUR_LIVE_SUBSCRIPTIONS' => 'true',
+    ]);
+    waitForServeWorkers(fn () => str_contains($this->supervisor->getOutput(), '(2 workers)'), $this->supervisor);
+    expect(requestServeWorker($this->port))->toContain('200 OK');
+});
+
+/** Start two real HTTP workers with explicitly addressable test ports. */
+function startMemoryServeWorkers(string $directory, int $port, array $env = [], bool $testSupervisor = false): array
+{
+    $listener = stream_socket_server('tcp://127.0.0.1:0');
+    $second = (int) substr(strrchr(stream_socket_get_name($listener, false), ':'), 1);
+    fclose($listener);
+    $process = startServeWorkers($directory, $port, env: $env + [
+        'MURMUR_DRIVER' => 'http',
+        'MURMUR_LIVE_SUBSCRIPTIONS' => 'true',
+        'MURMUR_TEST_SECOND_PORT' => (string) $second,
+        'MURMUR_MAX_BUFFER_BYTES' => '2097152',
+    ], shortDeadlines: $testSupervisor);
+
+    return [$process, $second];
+}
+
+/** Send a signed publish without waiting, so tests can run multiple publishers concurrently. */
+function publishToServeWorker(int $port, array $event): PromiseInterface
+{
+    $body = json_encode($event, JSON_THROW_ON_ERROR);
+    $time = time();
+
+    return (new Browser)->withRejectErrorResponse(false)->withTimeout(9)->post("http://127.0.0.1:{$port}/publish", [
+        'X-Murmur-Timestamp' => (string) $time,
+        'X-Murmur-Signature' => Signature::sign('test-secret-with-at-least-32-bytes', $time, $body),
+    ], $body);
+}
+
+/** Open an SSE stream on a particular worker. */
+function streamFromServeWorker(int $port, ?string $after = null): SseReader
+{
+    return SseReader::open("http://127.0.0.1:{$port}/sse?topics=news,sports", $after === null ? [] : ['Last-Event-ID' => $after]);
+}
+
+it('sequences concurrent publishes on both workers and replays their shared history after restart', function () {
+    fclose($this->listener);
+    [$this->supervisor, $second] = startMemoryServeWorkers($this->directory, $this->port, ['MURMUR_MAX_PAYLOAD_BYTES' => '120000']);
+    waitForServeWorkers(fn () => str_contains($this->supervisor->getOutput(), '(2 workers)'), $this->supervisor);
+
+    $left = streamFromServeWorker($this->port);
+    $right = streamFromServeWorker($second);
+    $connection = null;
+    $left->start(onConnected: function (array $frame) use (&$connection): void {
+        $connection = json_decode($frame['data'], true);
+    });
+    $right->start();
+
+    $invalid = await(publishToServeWorker($second, ['topics' => ['news', 'invalid topic'], 'event' => 'invalid']));
+    expect($invalid->getStatusCode())->toBe(422)
+        ->and($invalid->getHeaderLine('X-Murmur-Publish-Topics'))->toBe('100');
+    $oversized = await(publishToServeWorker($second, ['topic' => 'news', 'event' => 'invalid', 'data' => str_repeat('x', 120_000)]));
+    expect($oversized->getStatusCode())->toBe(413)
+        ->and($oversized->getHeaderLine('Connection'))->toBe('close');
+
+    $batch = await(publishToServeWorker($second, [
+        'topics' => ['news', 'sports'],
+        'event' => 'batch',
+        'data' => (object) ['0' => str_repeat('x', 70_000)],
+        'except' => $connection['connection_id'],
+    ]));
+    expect($batch->getStatusCode())->toBe(202);
+    $batchIds = json_decode((string) $batch->getBody(), true)['ids'];
+    $first = $right->next();
+    expect([$first['id'], $right->next()['id']])->toBe($batchIds)
+        ->and($first['data'])->toContain('"0"');
+
+    $requests = [];
+    foreach (range(1, 8) as $index) {
+        $requests[] = publishToServeWorker($index % 2 === 0 ? $second : $this->port, ['topic' => 'news', 'event' => 'concurrent', 'data' => $index]);
+    }
+    $responses = await(all($requests));
+    $ids = [];
+    foreach ($responses as $response) {
+        expect($response->getStatusCode())->toBe(202);
+        $ids[] = json_decode((string) $response->getBody(), true)['id'];
+    }
+
+    usort($ids, fn (string $a, string $b) => EventId::tryParse($a)->compare(EventId::tryParse($b)));
+    expect(array_unique($ids))->toBe($ids);
+    foreach ($ids as $id) {
+        expect($left->next()['id'])->toBe($id)
+            ->and($right->next()['id'])->toBe($id);
+    }
+
+    $right->close();
+    $cross = streamFromServeWorker($this->port, $batchIds[1]);
+    $cross->start(replaying: true);
+    foreach ($ids as $id) {
+        expect($cross->next()['id'])->toBe($id);
+    }
+    $cross->attached();
+
+    $oldPid = (int) file_get_contents($this->directory.'/index-2');
+    posix_kill($oldPid, SIGKILL);
+    waitForServeWorkers(fn () => (int) file_get_contents($this->directory.'/index-2') !== $oldPid && str_contains(requestServeWorker($second), '200 OK'), $this->supervisor);
+    $replacement = streamFromServeWorker($second, $batchIds[0]);
+    $replacement->start(replaying: true);
+    foreach ([$batchIds[1], ...$ids] as $id) {
+        expect($replacement->next()['id'])->toBe($id);
+    }
+    $replacement->attached();
+});
+
+it('uses the application relay when configured and otherwise routes to the connection owner', function (bool $applicationRelay) {
+    fclose($this->listener);
+    [$this->supervisor, $second] = startMemoryServeWorkers($this->directory, $this->port, [
+        'MURMUR_TEST_APPLICATION_RELAY' => $applicationRelay ? '1' : '0',
+    ]);
+    waitForServeWorkers(fn () => str_contains($this->supervisor->getOutput(), '(2 workers)'), $this->supervisor);
+
+    $reader = streamFromServeWorker($this->port);
+    $control = null;
+    $reader->start(onConnected: function (array $frame) use (&$control): void {
+        $control = json_decode($frame['data'], true)['control'];
+    });
+    $response = await((new Browser)->withRejectErrorResponse(false)->post("http://127.0.0.1:{$second}/sse/subscriptions", [
+        'Authorization' => 'Bearer '.$control,
+    ], '{"rev":1,"topics":["updates"]}'));
+    if ($applicationRelay) {
+        expect($response->getStatusCode())->toBe(404);
+
+        return;
+    }
+
+    expect($response->getStatusCode())->toBe(200)
+        ->and(json_decode((string) $response->getBody(), true)['topics'])->toBe(['updates']);
+
+    $publish = await(publishToServeWorker($second, ['topic' => 'updates', 'event' => 'relayed']));
+    $id = json_decode((string) $publish->getBody(), true)['id'];
+    expect($reader->next())->toMatchArray(['event' => 'relayed', 'id' => $id]);
+})->with(['channel relay' => [false], 'application relay' => [true]]);
+
+it('returns 503 when a stalled supervisor cannot acknowledge a publish', function () {
+    fclose($this->listener);
+    [$this->supervisor] = startMemoryServeWorkers($this->directory, $this->port, ['MURMUR_REQUEST_TIMEOUT' => '1']);
+    waitForServeWorkers(fn () => str_contains($this->supervisor->getOutput(), '(2 workers)'), $this->supervisor);
+    $pid = $this->supervisor->getPid();
+    posix_kill($pid, SIGSTOP);
+
+    try {
+        $response = await(publishToServeWorker($this->port, ['topic' => 'news', 'event' => 'unacknowledged']));
+        expect($response->getStatusCode())->toBe(503);
+    } finally {
+        posix_kill($pid, SIGCONT);
+    }
+});
+
+it('restarts a worker whose pending output exceeds its byte budget', function () {
+    fclose($this->listener);
+    [$this->supervisor, $second] = startMemoryServeWorkers($this->directory, $this->port, [
+        'MURMUR_TEST_PENDING_BYTES' => '240000',
+    ], testSupervisor: true);
+    waitForServeWorkers(fn () => str_contains($this->supervisor->getOutput(), 'Both workers ready'), $this->supervisor);
+    $oldPid = (int) file_get_contents($this->directory.'/index-2');
+    posix_kill($oldPid, SIGSTOP);
+
+    $ids = [];
+    try {
+        foreach (range(1, 12) as $index) {
+            $response = await(publishToServeWorker($this->port, ['topic' => 'news', 'event' => 'retained', 'data' => str_repeat('x', 55_000)]));
+            expect($response->getStatusCode())->toBe(202);
+            $ids[] = json_decode((string) $response->getBody(), true)['id'];
+        }
+        waitForServeWorkers(fn () => str_contains($this->supervisor->getOutput(), 'pending channel output exceeded its limit'), $this->supervisor);
+        waitForServeWorkers(fn () => (int) file_get_contents($this->directory.'/index-2') !== $oldPid && str_contains(requestServeWorker($second), '200 OK'), $this->supervisor);
+    } catch (Throwable $error) {
+        throw new RuntimeException($error->getMessage().' '.$this->supervisor->getOutput().$this->supervisor->getErrorOutput(), previous: $error);
+    } finally {
+        if (serveWorkerAlive($oldPid)) {
+            posix_kill($oldPid, SIGCONT);
+        }
+    }
+
+    $reader = streamFromServeWorker($second, $ids[0]);
+    $reader->start(replaying: true);
+    foreach (array_slice($ids, 1) as $id) {
+        expect($reader->next())->toMatchArray(['id' => $id, 'event' => 'retained']);
+    }
+    $reader->attached();
+});
+
+it('hands a backpressured snapshot over to concurrent live publishes without loss or duplicates', function () {
+    fclose($this->listener);
+    [$this->supervisor, $second] = startMemoryServeWorkers($this->directory, $this->port);
+    waitForServeWorkers(fn () => str_contains($this->supervisor->getOutput(), '(2 workers)'), $this->supervisor);
+
+    $event = ['topic' => 'news', 'event' => 'retained', 'data' => str_repeat('x', 50_000)];
+    $ids = [];
+    foreach (range(1, 8) as $index) {
+        $response = await(publishToServeWorker($this->port, $event));
+        expect($response->getStatusCode())->toBe(202);
+        $ids[] = json_decode((string) $response->getBody(), true)['id'];
+    }
+
+    $indexFile = $this->directory.'/index-2';
+    $oldPid = (int) file_get_contents($indexFile);
+    $stopFile = $this->directory.'/stop-before-bootstrap';
+    touch($stopFile);
+    posix_kill($oldPid, SIGKILL);
+    waitForServeWorkers(fn () => (int) file_get_contents($indexFile) !== $oldPid && ! file_exists($stopFile), $this->supervisor);
+    $newPid = (int) file_get_contents($indexFile);
+
+    try {
+        foreach (range(1, 4) as $index) {
+            $response = await(publishToServeWorker($this->port, $event));
+            expect($response->getStatusCode())->toBe(202);
+            $ids[] = json_decode((string) $response->getBody(), true)['id'];
+        }
+    } finally {
+        posix_kill($newPid, SIGCONT);
+    }
+
+    waitForServeWorkers(fn () => str_contains(requestServeWorker($second), '200 OK'), $this->supervisor);
+    $reader = streamFromServeWorker($second, $ids[0]);
+    $reader->start(replaying: true);
+    foreach (array_slice($ids, 1) as $id) {
+        expect($reader->next())->toMatchArray(['id' => $id, 'event' => 'retained']);
+    }
+    $reader->attached();
+});
 
 it('delivers whispers across Redis workers sharing a listening port', function () {
     [$redis, $key, $url] = redisStream();

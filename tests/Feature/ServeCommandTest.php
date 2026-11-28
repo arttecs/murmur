@@ -460,12 +460,6 @@ it('rejects an invalid serve worker count', function (mixed $workers) {
         ->assertFailed();
 })->with([0, 65, true, 1.0, '1.5', 'two']);
 
-it('rejects several workers with the built-in memory log', function () {
-    $this->artisan('murmur:serve', ['--workers' => '2'])
-        ->expectsOutput('Several Murmur workers require a shared event log. The http driver uses an in-memory event log.')
-        ->assertFailed();
-})->skip(! extension_loaded('pcntl'));
-
 it('rejects several workers with an ephemeral port', function () {
     $this->artisan('murmur:serve', ['--workers' => '2', '--port' => '0'])
         ->expectsOutput('Several Murmur workers require a non-zero port.')
@@ -473,7 +467,7 @@ it('rejects several workers with an ephemeral port', function () {
 })->skip(! extension_loaded('pcntl'));
 
 it('rejects several workers with live subscriptions and no relay', function () {
-    Murmur::extend('shared-test', fn () => throw new LogicException, fn () => new MemoryEventLog);
+    Murmur::extend('shared-test', fn () => throw new LogicException, fn () => Mockery::mock(EventLog::class)->shouldReceive('close')->once()->getMock());
     config(['murmur.driver' => 'shared-test', 'murmur.server.live_subscriptions' => true]);
 
     $this->artisan('murmur:serve', ['--workers' => '2'])
