@@ -174,3 +174,46 @@ it('rejects a delayed join from a superseded Redis write generation', function (
         $redis->close();
     }
 });
+
+it('serializes concurrent joins and leaves of the same member across Redis nodes', function () {
+    $url = getenv('MURMUR_TEST_REDIS_URL') ?: 'redis://127.0.0.1:6379';
+    $redis = (new Factory)->createLazyClient($url);
+    try {
+        await($redis->ping());
+    } catch (Throwable $error) {
+        $redis->close();
+        if (getenv('CI') !== false) {
+            throw $error;
+        }
+
+        $this->markTestSkipped('Redis is unreachable.');
+    }
+
+    $stream = 'murmur:test:'.bin2hex(random_bytes(16));
+    $left = new RedisPresenceStore($url, $stream, 'left', 100, 1);
+    $right = new RedisPresenceStore($url, $stream, 'right', 100, 1);
+    try {
+        expect(await($redis->xlen($stream)))->toBe(0);
+        [$first, $second] = await(\React\Promise\all([
+            $left->join('presence-room', 'left.a', new Member('same', 'left')),
+            $right->join('presence-room', 'right.b', new Member('same', 'right')),
+        ]));
+        expect($second)->toEqual($first);
+        expect($first->position)->not->toBeNull();
+
+        await(\React\Promise\all([
+            $left->leave('presence-room', 'left.a'),
+            $right->leave('presence-room', 'right.b'),
+        ]));
+        $entries = await($redis->xrange($stream, '-', '+'));
+        expect($entries[0][0])->toBe((string) $first->position);
+        expect(array_map(fn (array $entry) => $entry[1][3], $entries))
+            ->toBe(['murmur.presence.joined', 'murmur.presence.left']);
+    } finally {
+        await($left->close());
+        await($right->close());
+        $keys = await($redis->keys(RedisPresenceKeys::namespace($stream).'*'));
+        await($redis->del($stream, ...$keys));
+        $redis->close();
+    }
+});
