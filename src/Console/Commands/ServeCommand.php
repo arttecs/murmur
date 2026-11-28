@@ -268,6 +268,11 @@ class ServeCommand extends Command
      */
     public function makeConfig(): ServerConfig
     {
+        $url = parse_url((string) config('murmur.public_url'));
+        $publicOrigin = isset($url['scheme'], $url['host'])
+            ? $url['scheme'].'://'.$url['host'].(isset($url['port']) ? ':'.$url['port'] : '')
+            : null;
+
         return new ServerConfig(
             secret: (string) config('murmur.secret'),
             host: (string) ($this->option('host') ?? config('murmur.server.host')),
@@ -289,6 +294,7 @@ class ServeCommand extends Command
             shutdownSpreadSeconds: (float) config('murmur.server.shutdown_spread'),
             backlog: (int) config('murmur.server.backlog'),
             maxTopicsPerPublish: (int) config('murmur.server.max_topics_per_publish'),
+            publicOrigin: $publicOrigin,
         );
     }
 

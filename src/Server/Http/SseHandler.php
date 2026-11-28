@@ -7,7 +7,6 @@ use Arttecs\Murmur\Contracts\SubscriptionAuthorizer;
 use Arttecs\Murmur\Exceptions\InvalidToken;
 use Arttecs\Murmur\Server\Auth\Grant;
 use Arttecs\Murmur\Server\Connection;
-use Arttecs\Murmur\Server\ConnectionId;
 use Arttecs\Murmur\Server\ErrorReporter;
 use Arttecs\Murmur\Server\Event;
 use Arttecs\Murmur\Server\EventId;
@@ -66,49 +65,47 @@ class SseHandler
      */
     public function __invoke(ServerRequestInterface $request, ConnectionInterface $client): ResponseInterface|PromiseInterface
     {
-        $headers = [];
-        $origin = $request->getHeaderLine('Origin');
+        $headers = Cors::headers($request, $this->config);
 
-        if (in_array('*', $this->config->allowedOrigins, true)) {
-            $headers['Access-Control-Allow-Origin'] = '*';
-        } elseif ($request->hasHeader('Origin')) {
-            if (! in_array(Origin::normalize($origin), $this->config->allowedOrigins, true)) {
-                return new Response(403);
+        if ($headers === false) {
+            return Cors::refusal();
+        }
+
+        if ($request->getMethod() === 'GET') {
+            $subscription = SubscriptionRequest::fromQuery($request, $this->config);
+
+            return $subscription === null ? new Response(400, $headers) : $this->open($subscription, $client, $headers);
+        }
+
+        if (! ($this->accepting)()) {
+            return new Response(503, $headers);
+        }
+
+        $body = RequestBody::read($request, $this->config->maxPayloadBytes);
+
+        $finish = function (string|false|null $body) use ($request, $client, $headers): ResponseInterface|PromiseInterface {
+            if ($body === false) {
+                return new Response(413, $headers + ['Connection' => 'close']);
             }
 
-            $headers['Access-Control-Allow-Origin'] = $origin;
-        }
+            $subscription = $body === null ? null : SubscriptionRequest::fromBody($body, $request, $this->config);
 
-        $query = $request->getQueryParams();
-        $topics = is_string($query['topics'] ?? null) ? explode(',', $query['topics']) : [];
+            return $subscription === null ? new Response(400, $headers) : $this->open($subscription, $client, $headers);
+        };
 
-        if ($topics === [] || count($topics) > $this->config->maxTopicsPerConnection || array_filter($topics, Topic::isValid(...)) !== $topics) {
-            return new Response(400, $headers);
-        }
+        return $body instanceof PromiseInterface ? $body->then($finish) : $finish($body);
+    }
 
-        $id = $query['connection'] ?? null;
-
-        if ($id !== null && (! is_string($id) || ! ConnectionId::isValid($id))) {
-            return new Response(400, $headers);
-        }
-
-        $fresh = isset($query['fresh']) && is_string($query['fresh']) ? explode(',', $query['fresh']) : [];
-
-        if (isset($query['fresh']) && ($fresh === [] || array_diff($fresh, $topics) !== [])) {
-            return new Response(400, $headers);
-        }
-
-        $tokens = isset($query['token']) && is_string($query['token']) ? explode(',', $query['token']) : [];
-
-        if (isset($query['token']) && ($tokens === [] || count($tokens) > $this->config->maxTopicsPerConnection || in_array('', $tokens, true))) {
-            return new Response(400, $headers);
-        }
-
-        $cursor = EventId::tryParse($request->getHeaderLine('Last-Event-ID'));
-
-        if ($cursor === null && is_string($query['lastEventId'] ?? null)) {
-            $cursor = EventId::tryParse($query['lastEventId']);
-        }
+    /**
+     * Authorize and open a stream from a validated subscription.
+     *
+     * @param  array<string, string>  $headers
+     * @return PromiseInterface<ResponseInterface>
+     */
+    protected function open(SubscriptionRequest $subscription, ConnectionInterface $client, array $headers): PromiseInterface
+    {
+        $topics = $subscription->topics;
+        $tokens = $subscription->tokens;
 
         $authorization = all(array_map(
             fn (?string $token): PromiseInterface => resolve(null)->then(fn () => $this->authorizer->authorize($token, $topics)),
@@ -121,7 +118,7 @@ class SseHandler
         });
         $authorization->then($decision->resolve(...), $decision->reject(...));
 
-        return $decision->promise()->then(function (?array $grants) use ($client, $headers, $topics, $fresh, $id, $cursor): ResponseInterface {
+        return $decision->promise()->then(function (?array $grants) use ($client, $headers, $topics, $subscription): ResponseInterface {
             if ($grants === null || ! $client->isWritable() || ! ($this->accepting)()) {
                 return new Response(503, $headers);
             }
@@ -142,7 +139,7 @@ class SseHandler
                 return new Response(503, $headers);
             }
 
-            return $this->subscribe($client, $headers, $topics, $fresh, $id, $cursor, $expiresAt);
+            return $this->subscribe($client, $headers, $topics, $subscription->fresh, $subscription->connectionId, $subscription->cursor, $expiresAt);
         })->catch(function (Throwable $error) use ($headers): ResponseInterface {
             if ($error instanceof InvalidToken) {
                 return new Response(401, $headers);

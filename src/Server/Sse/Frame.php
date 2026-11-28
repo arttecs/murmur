@@ -59,11 +59,15 @@ class Frame
     /**
      * Announce the connection ID without setting a replay cursor.
      */
-    public static function connected(string $id): string
+    public static function connected(string $id, ?string $control = null): string
     {
-        $protocol = Server::PROTOCOL;
+        $data = ['connection_id' => $id, 'protocol' => Server::PROTOCOL, 'capabilities' => ['post']];
 
-        return "event: murmur.connected\ndata: {\"connection_id\":\"{$id}\",\"protocol\":{$protocol}}\n\n";
+        if ($control !== null) {
+            $data['control'] = $control;
+        }
+
+        return "event: murmur.connected\ndata: ".json_encode($data, JSON_THROW_ON_ERROR)."\n\n";
     }
 
     /**

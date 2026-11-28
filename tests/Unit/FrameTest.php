@@ -49,3 +49,10 @@ it('omits the id line for an event without an id', function () {
 it('keeps comments on a single line', function () {
     expect(Frame::comment("a\nb"))->toBe(": a b\n\n");
 });
+
+it('announces the post capability and an optional control credential', function () {
+    $id = str_repeat('a', 32);
+
+    expect(Frame::connected($id))->toBe("event: murmur.connected\ndata: {\"connection_id\":\"{$id}\",\"protocol\":1,\"capabilities\":[\"post\"]}\n\n")
+        ->and(Frame::connected($id, 'credential'))->toBe("event: murmur.connected\ndata: {\"connection_id\":\"{$id}\",\"protocol\":1,\"capabilities\":[\"post\"],\"control\":\"credential\"}\n\n");
+});

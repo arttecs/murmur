@@ -65,3 +65,13 @@ it('accepts uppercase ASCII origins under a locale with a different case table',
         setlocale(LC_CTYPE, $previous);
     }
 });
+
+it('normalizes the configured public origin', function () {
+    expect(new ServerConfig('test-secret-with-at-least-32-bytes', publicOrigin: 'HTTPS://App.Test:443'))
+        ->publicOrigin->toBe('https://app.test');
+});
+
+it('rejects an invalid configured public origin', function () {
+    expect(fn () => new ServerConfig('test-secret-with-at-least-32-bytes', publicOrigin: 'https://app.test/path'))
+        ->toThrow(InvalidArgumentException::class, 'publicOrigin');
+});

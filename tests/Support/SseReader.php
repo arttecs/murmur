@@ -70,9 +70,9 @@ class SseReader
      *
      * @param  array<string, string>  $headers
      */
-    public static function open(string $url, array $headers = []): SseReader
+    public static function open(string $url, array $headers = [], string $method = 'GET', string $body = ''): SseReader
     {
-        $response = (new Browser)->withRejectErrorResponse(false)->requestStreaming('GET', $url, $headers);
+        $response = (new Browser)->withRejectErrorResponse(false)->requestStreaming($method, $url, $headers, $body);
 
         return self::$readers[] = await($response->then(fn (ResponseInterface $response): self => new self($response)));
     }

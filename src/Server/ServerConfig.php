@@ -20,6 +20,11 @@ readonly class ServerConfig
     public array $allowedOrigins;
 
     /**
+     * The normalized origin of the server's public URL.
+     */
+    public ?string $publicOrigin;
+
+    /**
      * Create the server configuration and validate its settings.
      *
      * @param  list<string>  $allowedOrigins
@@ -47,6 +52,7 @@ readonly class ServerConfig
         public float $shutdownSpreadSeconds = 2.0,
         public int $backlog = 4096,
         public int $maxTopicsPerPublish = 100,
+        ?string $publicOrigin = null,
     ) {
         Secret::assertValid($secret);
 
@@ -63,6 +69,11 @@ readonly class ServerConfig
         }
 
         $this->allowedOrigins = $origins;
+        $this->publicOrigin = $publicOrigin === null ? null : Origin::normalize($publicOrigin);
+
+        if ($publicOrigin !== null && $this->publicOrigin === null) {
+            throw new InvalidArgumentException('The publicOrigin setting must be a valid origin without a path, query, or fragment.');
+        }
 
         if ($port < 1 || $port > 65535) {
             throw new InvalidArgumentException('The port must be between 1 and 65535.');

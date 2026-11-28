@@ -11,9 +11,7 @@ use Arttecs\Murmur\Server\Topic;
 use Psr\Http\Message\ResponseInterface;
 use Psr\Http\Message\ServerRequestInterface;
 use React\Http\Message\Response;
-use React\Promise\Deferred;
 use React\Promise\PromiseInterface;
-use React\Stream\ReadableStreamInterface;
 use stdClass;
 
 /**
@@ -42,47 +40,17 @@ class PublishHandler
             return new Response(401, ['Connection' => 'close']);
         }
 
-        $body = $request->getBody();
+        $body = RequestBody::read($request, $this->config->maxPayloadBytes);
 
-        if ($body->getSize() > $this->config->maxPayloadBytes) {
-            return new Response(413, ['Connection' => 'close']);
-        }
-
-        if (! $body instanceof ReadableStreamInterface) {
-            return $this->publish((string) $body, (int) $timestamp, $signature);
-        }
-
-        $result = new Deferred;
-        $buffer = '';
-
-        $body->on('data', function (string $chunk) use (&$buffer, $result): void {
-            if ($buffer === null) {
-                return;
-            }
-
-            if (strlen($buffer) + strlen($chunk) > $this->config->maxPayloadBytes) {
-                $buffer = null;
-                $result->resolve(new Response(413, ['Connection' => 'close']));
-
-                return;
-            }
-
-            $buffer .= $chunk;
-        });
-
-        $body->on('end', function () use (&$buffer, $result): void {
-            $result->resolve($buffer);
-        });
-
-        $body->on('close', fn () => $result->resolve(null));
-
-        return $result->promise()->then(function (string|ResponseInterface|null $body) use ($timestamp, $signature): ResponseInterface {
-            return match (true) {
-                $body === null => new Response(422, ['Connection' => 'close']),
-                is_string($body) => $this->publish($body, (int) $timestamp, $signature),
-                default => $body,
+        $finish = function (string|false|null $body) use ($timestamp, $signature): ResponseInterface {
+            return match ($body) {
+                null => new Response(422, ['Connection' => 'close']),
+                false => new Response(413, ['Connection' => 'close']),
+                default => $this->publish($body, (int) $timestamp, $signature),
             };
-        });
+        };
+
+        return $body instanceof PromiseInterface ? $body->then($finish) : $finish($body);
     }
 
     /**
