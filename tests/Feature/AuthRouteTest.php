@@ -60,13 +60,30 @@ it('denies public and malformed channel names before any callback runs', functio
     'too long' => [['channel_name' => 'private-'.str_repeat('x', 200)]],
 ]);
 
-it('denies presence channels with an explanation', function () {
-    Broadcast::channel('rooms.1', fn (): bool => true);
+it('issues a member token from the presence callback and broadcasting identity', function () {
+    Broadcast::channel('rooms.1', fn (): array => ['name' => 'Ada']);
+    $user = new class(['id' => 9]) extends User
+    {
+        public function getAuthIdentifierForBroadcasting(): string
+        {
+            return 'broadcast-9';
+        }
+    };
+
+    $response = $this->actingAs($user)
+        ->postJson('/broadcasting/auth', ['channel_name' => 'presence-rooms.1'])
+        ->assertOk();
+
+    $grant = (new TokenVerifier(config('murmur.secret')))->verify($response->json('token'));
+    expect($grant->member->id)->toBe('broadcast-9')->and($grant->member->info->name)->toBe('Ada');
+});
+
+it('denies presence when the channel callback returns a falsy value', function () {
+    Broadcast::channel('rooms.1', fn (): array => []);
 
     $this->actingAs(new User(['id' => 9]))
         ->postJson('/broadcasting/auth', ['channel_name' => 'presence-rooms.1'])
-        ->assertForbidden()
-        ->assertJsonPath('message', 'Murmur does not support presence channels.');
+        ->assertForbidden();
 });
 
 it('uses the configured guard for each channel', function () {

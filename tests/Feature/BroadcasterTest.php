@@ -1,6 +1,5 @@
 <?php
 
-use Arttecs\Murmur\Exceptions\PresenceNotSupported;
 use Arttecs\Murmur\Tests\Fixtures\NewsUpdated;
 use Arttecs\Murmur\Tests\Fixtures\OrderShipped;
 use Arttecs\Murmur\Tests\Fixtures\SomeoneJoined;
@@ -26,10 +25,12 @@ it('uses broadcastAs when defined', function () {
     expect($publisher->events[0]->name)->toBe('updated');
 });
 
-it('refuses presence channels', function () {
-    fakePublisher();
+it('broadcasts to a presence channel', function () {
+    $publisher = fakePublisher();
     broadcast(new SomeoneJoined);
-})->throws(PresenceNotSupported::class);
+
+    expect($publisher->events[0]->topic)->toStartWith('presence-');
+});
 
 it('removes the socket id from the payload', function () {
     $publisher = fakePublisher();
@@ -38,12 +39,11 @@ it('removes the socket id from the payload', function () {
     expect($publisher->events[0]->data)->toBe(['id' => 7]);
 });
 
-it('publishes nothing when one of the channels is a presence channel', function () {
+it('publishes to public and presence channels in one broadcast', function () {
     $publisher = fakePublisher();
+    Broadcast::connection('murmur')->broadcast(['news', 'presence-room.1'], 'updated');
 
-    expect(fn () => Broadcast::connection('murmur')->broadcast(['news', 'presence-room.1'], 'updated'))
-        ->toThrow(PresenceNotSupported::class);
-    expect($publisher->events)->toBe([]);
+    expect(array_column($publisher->events, 'topic'))->toBe(['news', 'presence-room.1']);
 });
 
 it('rejects reserved event names when broadcasting', function () {

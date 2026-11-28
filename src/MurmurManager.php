@@ -186,6 +186,7 @@ class MurmurManager
                 maxPayloadBytes: $this->config->get('murmur.server.max_payload_bytes'),
                 queryTimeoutSeconds: $this->config->get('murmur.redis.query_timeout'),
                 blockMs: $this->config->get('murmur.redis.block_ms'),
+                presenceMaxMemberBytes: (int) $this->config->get('murmur.server.presence_max_member_bytes', 2048),
             ),
             default => throw new InvalidArgumentException("Unsupported Murmur server driver [{$driver}]."),
         };
@@ -213,6 +214,7 @@ class MurmurManager
                 $this->config->get('murmur.redis.url'),
                 $this->config->get('murmur.redis.relay_prefix', 'murmur:relay'),
                 maxTopicsPerConnection: (int) $this->config->get('murmur.server.max_topics_per_connection', 50),
+                presenceMaxMemberBytes: (int) $this->config->get('murmur.server.presence_max_member_bytes', 2048),
             )
             : null;
     }
@@ -391,7 +393,7 @@ class MurmurManager
      *
      * @throws InvalidArgumentException
      */
-    public function token(array $topics, ?int $ttl = null): string
+    public function token(array $topics, ?int $ttl = null, ?array $member = null): string
     {
         $secret = (string) $this->config->get('murmur.secret');
 
@@ -399,9 +401,9 @@ class MurmurManager
             $secret = 'murmur-test-secret-for-in-memory-publications';
         }
 
-        $issuer = new TokenIssuer($secret, fn () => now()->timestamp);
+        $issuer = new TokenIssuer($secret, fn () => now()->timestamp, (int) $this->config->get('murmur.server.presence_max_member_bytes', 2048));
 
-        return $issuer->issue($topics, $ttl ?? $this->config->get('murmur.token_ttl'));
+        return $issuer->issue($topics, $ttl ?? $this->config->get('murmur.token_ttl'), $member);
     }
 
     /**
