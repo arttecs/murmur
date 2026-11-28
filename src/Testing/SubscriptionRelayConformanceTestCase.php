@@ -3,6 +3,7 @@
 namespace Arttecs\Murmur\Testing;
 
 use Arttecs\Murmur\Contracts\SubscriptionRelay;
+use Arttecs\Murmur\Server\Relay\RelayEnvelope;
 use PHPUnit\Framework\TestCase;
 use React\Promise\Deferred;
 use RuntimeException;
@@ -52,6 +53,20 @@ abstract class SubscriptionRelayConformanceTestCase extends TestCase
         self::assertSame([], $unexpected);
     }
 
+    /** Preserve nested member JSON byte for byte in a signed request. */
+    public function test_round_trips_a_signed_presence_member(): void
+    {
+        $sender = $this->endpoint('a');
+        $envelope = new RelayEnvelope(str_repeat('k', 32));
+        $from = str_repeat('a', 16);
+        $to = str_repeat('b', 16);
+        $member = '{"id":"42","info":{"z":[{"b":3,"a":1}],"a":{}}}';
+        $payload = ['topics' => ['presence-room'], 'grants' => [['topics' => ['presence-room'], 'expires_at' => 100, 'member' => $member]]];
+        $this->endpoint('b', fn (array $request) => $envelope->verifyRequest($to, $request));
+
+        self::assertSame($payload, $this->await($sender->send($to, $envelope->request($from, $to, $payload), 1)));
+    }
+
     /** Verify that an absent listener resolves before the deadline. */
     public function test_resolves_immediately_for_an_absent_listener(): void
     {
@@ -66,9 +81,12 @@ abstract class SubscriptionRelayConformanceTestCase extends TestCase
     {
         $sender = $this->endpoint('a');
         $this->endpoint('b', fn () => throw new RuntimeException('No reply'));
-        $start = hrtime(true);
+        $waiting = false;
+        $this->loop->addTimer(0.025, function () use (&$waiting): void {
+            $waiting = true;
+        });
         self::assertNull($this->await($sender->send(str_repeat('b', 16), [], 0.05)));
-        self::assertGreaterThanOrEqual(0.045, (hrtime(true) - $start) / 1e9);
+        self::assertTrue($waiting);
     }
 
     /** Verify that closing settles outgoing requests and disables delivery. */

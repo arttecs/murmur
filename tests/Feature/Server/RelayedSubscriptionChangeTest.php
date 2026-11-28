@@ -6,6 +6,7 @@ use Arttecs\Murmur\Contracts\SubscriptionRelay;
 use Arttecs\Murmur\Metrics\Snapshot;
 use Arttecs\Murmur\Server\Auth\ControlCredential;
 use Arttecs\Murmur\Server\Auth\Grant;
+use Arttecs\Murmur\Server\Auth\TokenIssuer;
 use Arttecs\Murmur\Server\Metrics;
 use Arttecs\Murmur\Server\Relay\RedisSubscriptionRelay;
 use Arttecs\Murmur\Server\Relay\RelayEnvelope;
@@ -366,4 +367,23 @@ it('drops an unauthenticated change addressed to a known stream', function () {
     expect(fn () => ($relay->handler)($request))->toThrow(InvalidArgumentException::class);
     $owner->publish('news', 'unchanged', 1);
     expect($reader->next()['event'])->toBe('unchanged');
+});
+
+it('denies relayed presence on a disabled owner while preserving public topics', function () {
+    $ownerRelay = new InMemorySubscriptionRelay;
+    $owner = ServerHarness::start(['presence' => false], relay: $ownerRelay);
+    $receiver = ServerHarness::start(relay: new InMemorySubscriptionRelay(
+        fn (string $node, array $request) => ($ownerRelay->handler)(json_decode(json_encode($request, JSON_THROW_ON_ERROR), true, flags: JSON_THROW_ON_ERROR)),
+    ));
+    $reader = SseReader::open($owner->url('/sse?topics=news'));
+    $reader->next();
+    $control = json_decode($reader->next()['data'], true)['control'];
+    $reader->attached();
+    $token = (new TokenIssuer('test-secret-with-at-least-32-bytes'))->issue(['presence-room'], 60, ['id' => 'member']);
+    $reply = await((new Browser)->post(
+        $receiver->url('/sse/subscriptions'),
+        ['Authorization' => 'Bearer '.$control],
+        json_encode(['rev' => 1, 'topics' => ['news', 'presence-room'], 'tokens' => [$token]], JSON_THROW_ON_ERROR),
+    ));
+    expect(json_decode((string) $reply->getBody(), true))->toMatchArray(['topics' => ['news'], 'denied' => ['presence-room']]);
 });
