@@ -8,6 +8,7 @@ use Arttecs\Murmur\Server\Presence\PresenceFailure;
 use Arttecs\Murmur\Server\Presence\RedisPresenceKeys;
 use Arttecs\Murmur\Server\Presence\RedisPresenceStore;
 use Clue\React\Redis\Factory;
+use Clue\Redis\Protocol\Model\ErrorReply;
 
 use function React\Async\await;
 
@@ -136,6 +137,40 @@ it('uses the same Redis Cluster slot as the stream', function () {
 
         $this->markTestSkipped('Redis Cluster KEYSLOT is unavailable.');
     } finally {
+        $redis->close();
+    }
+});
+
+it('rejects a delayed join from a superseded Redis write generation', function () {
+    $url = getenv('MURMUR_TEST_REDIS_URL') ?: 'redis://127.0.0.1:6379';
+    $redis = (new Factory)->createLazyClient($url);
+    try {
+        await($redis->ping());
+    } catch (Throwable $error) {
+        $redis->close();
+        if (getenv('CI') !== false) {
+            throw $error;
+        }
+
+        $this->markTestSkipped('Redis is unreachable.');
+    }
+
+    $stream = 'murmur:test:'.bin2hex(random_bytes(16));
+    $prefix = RedisPresenceKeys::namespace($stream);
+    $store = new RedisPresenceStore($url, $stream, 'node', 100, 10);
+
+    try {
+        await($redis->hset($prefix.'epochs', 'node', 1));
+        expect(fn () => await($store->join('presence-room', 'node.entry', new Member('stale'))))
+            ->toThrow(ErrorReply::class, 'stale presence operation');
+        expect(await($redis->xlen($stream)))->toBe(0);
+
+        $snapshot = await($store->join('presence-room', 'node.entry', new Member('retried')));
+        expect(array_column($snapshot->members, 'id'))->toBe(['retried']);
+    } finally {
+        await($store->close());
+        $keys = await($redis->keys($prefix.'*'));
+        await($redis->del($stream, ...$keys));
         $redis->close();
     }
 });

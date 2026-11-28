@@ -21,9 +21,29 @@ use function React\Promise\Timer\timeout;
  */
 class RedisPresenceStore implements PresenceStore
 {
+    private const FENCE = <<<'LUA'
+local function fence(nodes, recovering, epochs, node, epoch)
+    local known = redis.call('HGET', epochs, node)
+    if known and tonumber(known) > tonumber(epoch) then
+        return false
+    end
+    if known ~= epoch then
+        redis.call('HSET', epochs, node, epoch)
+    end
+    local now = redis.call('TIME')
+    if redis.call('ZADD', nodes, 'NX', now[1] * 1000 + math.floor(now[2] / 1000), node) == 1 then
+        redis.call('SADD', recovering, node)
+    end
+    return true
+end
+LUA;
+
     private const JOIN = <<<'LUA'
-local stream, entries, members, counts, topics, nodes, recovering = unpack(KEYS)
-local topic, entry, id, member, cap, logSize, node = unpack(ARGV)
+local stream, entries, members, counts, topics, nodes, recovering, epochs = unpack(KEYS)
+local topic, entry, id, member, cap, logSize, node, epoch = unpack(ARGV)
+if not fence(nodes, recovering, epochs, node, epoch) then
+    return redis.error_reply('ERR stale presence operation')
+end
 if not redis.call('HGET', entries, entry) then
     local count = redis.call('HGET', counts, id)
     if not count then
@@ -36,10 +56,6 @@ if not redis.call('HGET', entries, entry) then
     redis.call('HINCRBY', counts, id, 1)
     redis.call('HSET', entries, entry, id)
     redis.call('SADD', topics, topic)
-    local now = redis.call('TIME')
-    if redis.call('ZADD', nodes, 'NX', now[1] * 1000 + math.floor(now[2] / 1000), node) == 1 then
-        redis.call('SADD', recovering, node)
-    end
 end
 local tail = redis.call('XREVRANGE', stream, '+', '-', 'COUNT', 1)
 local snapshot = redis.call('HVALS', members)
@@ -70,6 +86,9 @@ end
 LUA;
 
     private const LEAVE = <<<'LUA'
+if not fence(KEYS[6], KEYS[7], KEYS[8], node, ARGV[5]) then
+    return redis.error_reply('ERR stale presence operation')
+end
 local id = redis.call('HGET', entries, entry)
 if id then
     remove(entry, id)
@@ -112,6 +131,7 @@ redis.call('SREM', topics, topic)
 if redis.call('SCARD', topics) == 0 then
     redis.call('ZREM', nodes, node)
     redis.call('SREM', recovering, node)
+    redis.call('HDEL', KEYS[8], node)
 else
     redis.call('SADD', recovering, node)
 end
@@ -123,6 +143,8 @@ LUA;
     private LoopInterface $loop;
 
     private string $prefix;
+
+    private int $epoch = 0;
 
     public function __construct(
         string $url,
@@ -140,7 +162,7 @@ LUA;
 
     public function join(string $topic, string $entry, Member $member): PromiseInterface
     {
-        return resolve(null)->then(fn () => $this->script(
+        return resolve(null)->then(fn () => $this->write(
             self::JOIN,
             [...$this->keys($topic, $this->node), $this->prefix.'nodes', $this->prefix.'recovering'],
             [$topic, $entry, $member->id, json_encode($member->claim($this->maxMemberBytes), JSON_THROW_ON_ERROR), $this->maxMembers, $this->logSize, $this->node],
@@ -160,7 +182,11 @@ LUA;
 
     public function leave(string $topic, string $entry): PromiseInterface
     {
-        return $this->script(self::REMOVE."\n".self::LEAVE, $this->keys($topic, $this->node), [$topic, $entry, $this->node, $this->logSize])
+        return $this->write(
+            self::REMOVE."\n".self::LEAVE,
+            [...$this->keys($topic, $this->node), $this->prefix.'nodes', $this->prefix.'recovering'],
+            [$topic, $entry, $this->node, $this->logSize],
+        )
             ->then(fn () => null);
     }
 
@@ -199,7 +225,7 @@ LUA;
                 $pending = resolve(null);
                 foreach ($topics as $topic) {
                     $pending = $pending->then(fn () => $this->script(self::REMOVE."\n".self::REAP,
-                        [...$this->keys($topic, $node), $this->prefix.'nodes', $this->prefix.'recovering'],
+                        [...$this->keys($topic, $node), $this->prefix.'nodes', $this->prefix.'recovering', $this->prefix.'epochs'],
                         [$topic, '', $node, $this->logSize],
                     ));
                 }
@@ -217,6 +243,21 @@ LUA;
             $this->prefix.'c:'.$topic,
             $this->prefix.'n:'.$node,
         ];
+    }
+
+    /**
+     * Fence ambiguous writes before a retry can use a different Redis connection.
+     */
+    private function write(string $script, array $keys, array $args): PromiseInterface
+    {
+        $epoch = $this->epoch;
+
+        return $this->script(self::FENCE."\n".$script, [...$keys, $this->prefix.'epochs'], [...$args, $epoch])
+            ->catch(function (Throwable $error) use ($epoch): never {
+                $this->epoch = max($this->epoch, $epoch + 1);
+
+                throw $error;
+            });
     }
 
     private function script(string $script, array $keys, array $args = []): PromiseInterface
