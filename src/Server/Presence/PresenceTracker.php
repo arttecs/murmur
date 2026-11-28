@@ -173,6 +173,8 @@ class PresenceTracker
         }
 
         $state->wanted = false;
+        $state->series++;
+        $state->connection->forgetPresence($state->topic);
         $state->refresh = false;
         $this->cancel($state);
         if ($this->grace === 0.0) {
@@ -192,10 +194,6 @@ class PresenceTracker
     private function run(PresenceEntry $state): void
     {
         if ($this->closed || $state->busy || $state->forgotten) {
-            return;
-        }
-
-        if (! $state->connection->isAttached() && $state->wanted) {
             return;
         }
 
@@ -231,9 +229,9 @@ class PresenceTracker
         }
 
         $state->refresh = false;
+        $state->series++;
         $state->busy = true;
-        $connection = $state->connection;
-        $connection->holdPresence();
+        $state->connection->samplePresence($state->topic);
 
         $this->store->join($state->topic, $state->entry, $state->member)->then(function (PresenceSnapshot|PresenceFailure $result) use ($state): void {
             if ($result instanceof PresenceSnapshot) {
@@ -241,12 +239,8 @@ class PresenceTracker
                     $this->metrics->increment('murmur_presence_joins_total');
                 }
                 $state->joined = true;
-                $state->backoff = 0.25;
                 if ($state->wanted && ! $state->forgotten && ! $state->refresh) {
-                    $this->frame($state, 'members', [
-                        'members' => array_map(fn (Member $member) => $member->claim($this->maxMemberBytes), $result->members),
-                        'position' => $result->position === null ? null : (string) $result->position,
-                    ]);
+                    $this->snapshot($state, $result);
                 }
             } elseif ($state->wanted && ! $state->forgotten && ! $state->refresh) {
                 $state->joined = false;
@@ -258,18 +252,43 @@ class PresenceTracker
                 $this->failed($state, 'unavailable');
                 $this->retry($state);
             }
-        })->finally(function () use ($state, $connection): void {
-            $connection->releasePresence();
+        })->finally(function () use ($state): void {
             $state->busy = false;
             $this->run($state);
         })->catch(ErrorReporter::report(...));
     }
 
-    public function attached(HeldConnection $connection): void
+    private function snapshot(PresenceEntry $state, PresenceSnapshot $result): void
     {
-        foreach ($this->entries[spl_object_id($connection)] ?? [] as $state) {
-            $this->run($state);
-        }
+        $connection = $state->connection;
+        $frames = PresenceFrames::snapshot($state->topic, $result, $connection->presenceChunkBytes());
+        $series = ++$state->series;
+        $connection->queuePresence(function () use ($state, $connection, $frames, $series): bool {
+            if (! $state->wanted || $state->forgotten || $state->series !== $series) {
+                return true;
+            }
+
+            if ($connection->presenceCount($state->topic) > PresenceFrames::SNAPSHOT_TAIL) {
+                $this->metrics->increment('murmur_presence_failures_total', labels: ['reason' => 'churn']);
+                $connection->forgetPresence($state->topic);
+                $this->retry($state);
+
+                return true;
+            }
+
+            [$frame, $last] = $frames->current();
+            $connection->sendImmediately($frame);
+            if ($last) {
+                $state->backoff = 0.25;
+                $connection->forgetPresence($state->topic);
+
+                return true;
+            }
+
+            $frames->next();
+
+            return false;
+        });
     }
 
     private function failed(PresenceEntry $state, string $reason): void
@@ -280,7 +299,13 @@ class PresenceTracker
 
     private function frame(PresenceEntry $state, string $type, array $data): void
     {
-        $state->connection->send('event: murmur.presence.'.$type."\ndata: ".json_encode(['topic' => $state->topic] + $data, JSON_THROW_ON_ERROR)."\n\n");
+        $state->connection->queuePresence(function () use ($state, $type, $data): bool {
+            if ($state->wanted && ! $state->forgotten) {
+                $state->connection->sendImmediately('event: murmur.presence.'.$type."\ndata: ".json_encode(['topic' => $state->topic] + $data, JSON_THROW_ON_ERROR)."\n\n");
+            }
+
+            return true;
+        });
     }
 
     private function retry(PresenceEntry $state): void

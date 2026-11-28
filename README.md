@@ -84,7 +84,9 @@ Read the [Murmur documentation](https://murmur.arttecs.com/docs/).
 
 ## Presence wire frames
 
-A `presence-*` subscription requires a token carrying a member. With presence enabled, `murmur.connected` advertises the `presence` capability. A successful subscription receives an unnumbered `murmur.presence.members` frame containing `topic`, `members`, and `position`. Replace the local member list with the snapshot. Apply numbered `murmur.presence.joined` and `murmur.presence.left` events for that topic in ID order when their IDs exceed `position`. Each new snapshot replaces the list, including after replay.
+A `presence-*` subscription requires a signed member token. With presence enabled, `murmur.connected` advertises the `presence` capability. Unnumbered `murmur.presence.members` frames contain `topic`, `members`, `position`, and a zero-based `part`. An intermediate frame contains `more: true`. The final frame omits `more`. Chunks have the same position and are capped at the smaller of 65,536 bytes and one eighth of the connection buffer. A new `part: 0` discards any incomplete series for that topic.
+
+Clients retain the last 1,024 numbered `murmur.presence.joined` and `murmur.presence.left` events per topic. On a final chunk, replace the member list and reapply retained events with IDs greater than `position` in order. Ignore older events thereafter. The server allows at most 512 transitions between issuing the snapshot request and writing the final chunk, leaving half the client tail as margin. It abandons and retries an older snapshot with backoff when that limit is exceeded.
 
 An unnumbered `murmur.presence.failed` frame contains `topic` and `reason` (`full` or `unavailable`). The event subscription stays open. The server retries an unavailable store while the subscription remains active.
 

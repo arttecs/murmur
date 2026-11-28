@@ -269,8 +269,8 @@ it('delivers cross-node Redis changes and restores memberships after a reaped no
         }
 
         $observer = openPresence($remote, 'observe');
-        presenceFrame($observer, 'members');
-        presenceFrame($observer, 'joined');
+        $initial = [$observer->next(), $observer->next()];
+        expect(array_column($initial, 'event'))->toEqualCanonicalizing(['murmur.presence.members', 'murmur.presence.joined']);
         $reader = SseReader::open($owner->url('/sse?topics=news'));
         $reader->next();
         $control = json_decode($reader->next()['data'], true)['control'];
