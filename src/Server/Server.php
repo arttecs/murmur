@@ -11,6 +11,7 @@ use Arttecs\Murmur\Server\Http\PublishHandler;
 use Arttecs\Murmur\Server\Http\SseHandler;
 use Arttecs\Murmur\Server\Http\SubscriptionChangeHandler;
 use Arttecs\Murmur\Server\Log\MemoryEventLog;
+use Arttecs\Murmur\Server\Log\RedisEventLog;
 use Arttecs\Murmur\Server\Presence\MemoryPresenceStore;
 use Arttecs\Murmur\Server\Presence\PresenceTracker;
 use Arttecs\Murmur\Server\Sse\Frame;
@@ -187,9 +188,11 @@ class Server
         $heartbeatSlices = (int) max(1, min(50, floor($config->heartbeatSeconds / 0.1)));
         $this->node = bin2hex(random_bytes(8));
         if ($config->presence) {
-            $store = $makePresenceStore !== null ? $makePresenceStore($this->node) : ($log instanceof MemoryEventLog
-                ? new MemoryPresenceStore($log, $config->presenceMaxMembers, $config->presenceMaxMemberBytes)
-                : null);
+            $store = $makePresenceStore !== null ? $makePresenceStore($this->node) : match (true) {
+                $log instanceof MemoryEventLog => new MemoryPresenceStore($log, $config->presenceMaxMembers, $config->presenceMaxMemberBytes),
+                $log instanceof RedisEventLog => $log->presenceStore($this->node, $config->presenceMaxMembers, $config->presenceMaxMemberBytes),
+                default => null,
+            };
             if ($store !== null) {
                 $this->presence = new PresenceTracker($store, $this->loop, $this->node, $config->presenceLeaveGraceSeconds, $config->presenceMaxMemberBytes, $this->metrics);
                 $this->metrics->gauge('murmur_presence_entries', 'Presence entries held by this node.', $this->presence->count(...));

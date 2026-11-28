@@ -223,19 +223,19 @@ class PresenceTracker
                 }
                 $state->joined = true;
                 $state->backoff = 0.25;
-                if ($state->wanted && ! $state->forgotten) {
+                if ($state->wanted && ! $state->forgotten && ! $state->refresh) {
                     $this->frame($state, 'members', [
                         'members' => array_map(fn (Member $member) => $member->claim($this->maxMemberBytes), $result->members),
                         'position' => $result->position === null ? null : (string) $result->position,
                     ]);
                 }
-            } elseif ($state->wanted && ! $state->forgotten) {
+            } elseif ($state->wanted && ! $state->forgotten && ! $state->refresh) {
                 $state->joined = false;
                 $this->failed($state, $result->value);
             }
         }, function (Throwable $error) use ($state): void {
             ErrorReporter::report($error);
-            if ($state->wanted && ! $state->forgotten) {
+            if ($state->wanted && ! $state->forgotten && ! $state->refresh) {
                 $this->failed($state, 'unavailable');
                 $this->retry($state);
             }

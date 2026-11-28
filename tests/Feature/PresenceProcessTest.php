@@ -20,14 +20,8 @@ it('reaps the presence of a killed serving process', function () {
         'MURMUR_METRICS_STORE' => '',
     ]);
     $prefix = RedisPresenceKeys::namespace($stream);
-    $store = null;
-    $observerServer = ServerHarness::start(
-        ['secret' => config('murmur.secret')],
-        new RedisEventLog($url, $stream),
-        makePresenceStore: function (string $node) use ($url, $stream, &$store) {
-            return $store = new RedisPresenceStore($url, $stream, $node, 10000, 100);
-        },
-    );
+    $observerServer = ServerHarness::start(['secret' => config('murmur.secret')], new RedisEventLog($url, $stream));
+    $reaper = new RedisPresenceStore($url, $stream, 'test-reaper', 10000, 100);
 
     $subscribe = function (string $base, string $member): array {
         $token = (new TokenIssuer(config('murmur.secret')))->issue(['presence-room'], 60, ['id' => $member]);
@@ -53,7 +47,7 @@ it('reaps the presence of a killed serving process', function () {
         $process->signal(SIGKILL);
         waitForMetricsCondition(fn () => ! $process->isRunning());
         await($client->zadd($prefix.'nodes', 0, $killed));
-        await($store->reap());
+        await($reaper->reap());
 
         $left = $observer->next();
         expect($left['event'])->toBe('murmur.presence.left')
@@ -61,6 +55,7 @@ it('reaps the presence of a killed serving process', function () {
     } finally {
         $process->stop(0);
         $observerServer->stop();
+        await($reaper->close());
         $keys = await($client->keys($prefix.'*'));
         if ($keys !== []) {
             await($client->del(...$keys));
