@@ -27,13 +27,16 @@ it('refuses an unlisted origin with origin_not_allowed', function (string $metho
         ->and((string) $response->getBody())->toBe('{"error":"origin_not_allowed"}');
 })->with([['OPTIONS', 'https://other.test'], ['POST', 'https://other.test'], ['GET', 'https://other.test'], ['POST', 'null']]);
 
-it('accepts the public origin with an empty allowlist', function () {
+it('accepts the public origin with an empty allowlist', function (string $method) {
     $h = ServerHarness::start(['publicOrigin' => 'https://app.test']);
-    $r = $h->postStream('{"topics":["news"]}', ['Origin' => 'https://app.test']);
+    $headers = ['Origin' => 'https://app.test'];
+    $r = $method === 'GET'
+        ? SseReader::open($h->url('/sse?topics=news'), $headers)
+        : $h->postStream('{"topics":["news"]}', $headers);
 
     expect($r->status())->toBe(200)
         ->and($r->header('Access-Control-Allow-Origin'))->toBe('https://app.test');
-});
+})->with(['GET', 'POST']);
 
 it('keeps accepting GET without an Origin header', function () {
     $r = SseReader::open(ServerHarness::start()->url('/sse?topics=news'));
@@ -41,3 +44,36 @@ it('keeps accepting GET without an Origin header', function () {
     expect($r->status())->toBe(200)
         ->and($r->header('Access-Control-Allow-Origin'))->toBeNull();
 });
+
+it('exposes retry and protocol headers on cross-origin SSE responses', function () {
+    $h = ServerHarness::start(['allowedOrigins' => ['https://app.test']]);
+    $reader = $h->postStream('{"topics":["news"]}', ['Origin' => 'https://app.test']);
+
+    expect($reader->header('Access-Control-Expose-Headers'))->toBe('Retry-After, X-Murmur-Protocol');
+});
+
+it('answers preflight with a wildcard allowlist or without an origin', function (array $allowlist, array $headers, string $allowOrigin, array $vary) {
+    $h = ServerHarness::start(['allowedOrigins' => $allowlist]);
+    $response = await((new Browser)->request('OPTIONS', $h->url('/sse'), $headers));
+
+    expect($response->getStatusCode())->toBe(204)
+        ->and($response->getHeaderLine('Access-Control-Allow-Origin'))->toBe($allowOrigin)
+        ->and($response->getHeader('Vary'))->toBe($vary);
+})->with([
+    'wildcard' => [['*'], ['Origin' => 'https://app.test'], '*', []],
+    'no origin' => [['https://app.test'], [], '', ['Origin']],
+]);
+
+it('keeps CORS headers and counts rejected POST subscriptions', function (int $status, string $body) {
+    $h = ServerHarness::start(['allowedOrigins' => ['https://app.test']]);
+    $reader = $h->postStream($body, ['Origin' => 'https://app.test']);
+
+    expect($reader->status())->toBe($status)
+        ->and($reader->header('Access-Control-Allow-Origin'))->toBe('https://app.test')
+        ->and($reader->header('Vary'))->toBe('Origin')
+        ->and($h->metrics()->value('murmur_connections_rejected_total', ['status' => (string) $status]))->toBe(1);
+})->with([
+    [400, '{}'],
+    [401, '{"topics":["private-news"]}'],
+    [413, str_repeat('x', 65537)],
+]);

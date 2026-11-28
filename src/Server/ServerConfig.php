@@ -53,6 +53,8 @@ readonly class ServerConfig
         public int $backlog = 4096,
         public int $maxTopicsPerPublish = 100,
         ?string $publicOrigin = null,
+        /** Maximum bytes accepted in a subscription request body. */
+        public int $maxSubscriptionBytes = 32768,
     ) {
         Secret::assertValid($secret);
 
@@ -88,6 +90,7 @@ readonly class ServerConfig
             'maxTopicsPerConnection',
             'maxTopicsPerPublish',
             'maxPayloadBytes',
+            'maxSubscriptionBytes',
             'maxBufferBytes',
             'maxReplayEvents',
             'requestTimeoutSeconds',

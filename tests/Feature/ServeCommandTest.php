@@ -36,6 +36,7 @@ it('maps laravel config and options onto the server config', function () {
     config([
         'murmur.server.heartbeat' => 5,
         'murmur.server.backlog' => 2048,
+        'murmur.server.max_subscription_bytes' => 4096,
         'murmur.server.allowed_origins' => ['https://app.test'],
         'murmur.server.max_sockets' => 950,
         'murmur.server.request_timeout' => 3.5,
@@ -56,6 +57,7 @@ it('maps laravel config and options onto the server config', function () {
     expect($config->maxConnections)->toBe(900);
     expect($config->maxSockets)->toBe(950);
     expect($config->requestTimeoutSeconds)->toBe(3.5);
+    expect($config->maxSubscriptionBytes)->toBe(4096);
     expect($config->maxReplayEvents)->toBe(15);
     expect($config->signatureToleranceSeconds)->toBe(30);
     expect($config->loopLagThresholdMs)->toBe(25);
@@ -64,6 +66,18 @@ it('maps laravel config and options onto the server config', function () {
     expect($config->allowedOrigins)->toBe(['https://app.test']);
     expect($config->secret)->toBe('test-secret-with-at-least-32-bytes');
 });
+
+it('derives the public origin from the configured URL', function (string $url, ?string $origin) {
+    config(['murmur.public_url' => $url]);
+    $command = app(ServeCommand::class);
+    $command->setLaravel(app());
+    $command->setInput(new ArrayInput([], $command->getDefinition()));
+
+    expect($command->makeConfig()->publicOrigin)->toBe($origin);
+})->with([
+    ['https://App.Test:443/murmur', 'https://app.test'],
+    ['https://bücher.example/murmur', null],
+]);
 
 it('refuses to start above the stream select socket limit', function () {
     $previousLoop = Loop::get();

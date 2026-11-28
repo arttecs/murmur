@@ -55,14 +55,13 @@ class Cors
         $headers = static::headers($request, $config);
 
         if ($headers === false) {
-            return static::refusal()->withHeader('Vary', 'Origin');
+            return static::refusal();
         }
 
         return new Response(204, $headers + [
             'Access-Control-Allow-Methods' => 'GET, POST',
             'Access-Control-Allow-Headers' => 'Authorization, Content-Type, Last-Event-ID',
             'Access-Control-Max-Age' => '600',
-            'Vary' => 'Origin',
         ]);
     }
 }

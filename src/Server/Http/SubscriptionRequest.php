@@ -18,17 +18,18 @@ readonly class SubscriptionRequest
 {
     /**
      * Create a subscription from validated parameters.
+     *
+     * @param  list<string>  $topics  The requested topics.
+     * @param  list<string>  $tokens  The supplied authorization tokens.
+     * @param  list<string>  $fresh  The topics that skip replay.
+     * @param  ?string  $connectionId  The optional client-selected connection ID.
+     * @param  ?EventId  $cursor  The cursor from which to resume replay.
      */
     protected function __construct(
-        /** @var list<string> The requested topics. */
         public array $topics,
-        /** @var list<string> The supplied authorization tokens. */
         public array $tokens,
-        /** @var list<string> The topics that skip replay. */
         public array $fresh,
-        /** The optional client-selected connection ID. */
         public ?string $connectionId,
-        /** The cursor from which to resume replay. */
         public ?EventId $cursor,
     ) {}
 

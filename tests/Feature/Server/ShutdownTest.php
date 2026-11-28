@@ -47,7 +47,7 @@ it('ends streams in order with a retry frame and keeps delivering to the streams
     }
 });
 
-it('answers accepted ready and subscription requests with 503 while draining and refuses new sockets', function () {
+it('answers accepted ready and subscription requests with 503 while draining and refuses new sockets', function (string $subscription) {
     $h = ServerHarness::start(['shutdownSpreadSeconds' => 0.5]);
     $address = substr($h->url(''), strlen('http://'));
     $ready = $h->connect();
@@ -69,7 +69,7 @@ it('answers accepted ready and subscription requests with 503 while draining and
         $shutdown = $h->shutdown();
         expect(fn () => await(timeout((new Connector)->connect($address), 0.5)))->toThrow(RuntimeException::class);
         $ready->write("GET /ready HTTP/1.1\r\nHost: localhost\r\n\r\n");
-        $sse->write("GET /sse?topics=news HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        $sse->write($subscription);
 
         expect(await(timeout($responses['/ready'], 1.0)))->toContain('503 Service Unavailable', 'Cache-Control: no-store', '{"status":"unavailable"}');
         expect(await(timeout($responses['/sse?topics=news'], 1.0)))->toContain('503 Service Unavailable');
@@ -78,7 +78,10 @@ it('answers accepted ready and subscription requests with 503 while draining and
         $ready->close();
         $sse->close();
     }
-});
+})->with([
+    "GET /sse?topics=news HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    "POST /sse HTTP/1.1\r\nHost: localhost\r\nContent-Length: 19\r\n\r\n{\"topics\":[\"news\"]}",
+]);
 
 it('ends every open stream immediately when spreading is disabled', function () {
     $h = ServerHarness::start(['shutdownSpreadSeconds' => 0.0]);

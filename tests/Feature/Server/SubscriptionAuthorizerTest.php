@@ -215,7 +215,7 @@ it('opens a private subscription without a timer for an expiry beyond the horizo
     $response->getBody()->close();
 });
 
-it('cancels pending authorization when the client closes the socket first', function () {
+it('cancels pending authorization when the client closes the socket first', function (string $request) {
     $started = new Deferred;
     $cancelled = new Deferred;
     $pending = new Deferred(function () use ($cancelled): never {
@@ -232,7 +232,7 @@ it('cancels pending authorization when the client closes the socket first', func
     $client = $h->connect();
 
     try {
-        $client->write("GET /sse?topics=private-a&token=opaque HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        $client->write($request);
         await(timeout($started->promise(), 1.0));
         expect($h->metrics()->value('murmur_sockets'))->toBe(1);
         $client->close();
@@ -243,7 +243,10 @@ it('cancels pending authorization when the client closes the socket first', func
     } finally {
         $client->close();
     }
-});
+})->with([
+    'GET' => ["GET /sse?topics=private-a&token=opaque HTTP/1.1\r\nHost: localhost\r\n\r\n"],
+    'POST' => ["POST /sse HTTP/1.1\r\nHost: localhost\r\nContent-Length: 44\r\n\r\n{\"topics\":[\"private-a\"],\"tokens\":[\"opaque\"]}"],
+]);
 
 it('queues no events when the grant is denied or the client closes during authorization', function (bool $disconnect, int $status) {
     $pending = new Deferred;
