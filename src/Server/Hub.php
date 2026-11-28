@@ -77,11 +77,20 @@ class Hub
             return;
         }
 
-        $startedAt = null;
+        $attachment = ['startedAt' => null];
+        $change = [];
         $topics = array_values(array_unique($topics));
 
         if (isset($this->connections[$connection])) {
-            ['startedAt' => $startedAt, 'slice' => $slice] = $this->connections[$connection];
+            $attachment = $this->connections[$connection];
+            if ($this->lifecycle !== null) {
+                $added = array_values(array_diff($topics, $attachment['topics']));
+                $removed = array_values(array_diff($attachment['topics'], $topics));
+                if ($added !== [] || $removed !== []) {
+                    $change = compact('added', 'removed');
+                }
+            }
+
             $this->removeSubscriptions($connection);
             unset($this->connections[$connection]);
         } else {
@@ -91,19 +100,23 @@ class Hub
             });
 
             if ($this->lifecycle !== null) {
-                $startedAt = hrtime(true);
+                $attachment['startedAt'] = hrtime(true);
                 $this->recordLifecycle($connection, $topics);
             }
 
-            $slice = $this->heartbeatSliceFor();
-            $this->heartbeatBuckets[$slice][$connection] = null;
+            $attachment['slice'] = $this->heartbeatSliceFor();
+            $this->heartbeatBuckets[$attachment['slice']][$connection] = null;
         }
 
-        $this->connections[$connection] = compact('topics', 'startedAt', 'slice');
+        $this->connections[$connection] = ['topics' => $topics] + $attachment;
 
         foreach ($topics as $topic) {
             $this->topics[$topic] ??= new SplObjectStorage;
             $this->topics[$topic][$connection] = null;
+        }
+
+        if ($change !== []) {
+            $this->recordLifecycle($connection, $topics, $change);
         }
     }
 
@@ -127,15 +140,15 @@ class Hub
      * Enqueue a lifecycle record and count a drop if the queue cannot retain it.
      *
      * @param  list<string>  $topics
-     * @param  array{durationSeconds?: float, reason?: string}  $closed
+     * @param  array{durationSeconds?: float, reason?: string, added?: list<string>, removed?: list<string>}  $details
      */
-    protected function recordLifecycle(Connection $connection, array $topics, array $closed = []): void
+    protected function recordLifecycle(Connection $connection, array $topics, array $details = []): void
     {
         $dropped = $this->lifecycle->enqueue([
             'connectionId' => $connection->id,
             'topics' => $topics,
             'occurredAt' => time(),
-            ...$closed,
+            ...$details,
         ]);
 
         if ($dropped > 0) {
@@ -317,6 +330,14 @@ class Hub
     public function connections(): array
     {
         return iterator_to_array($this->connections, false);
+    }
+
+    /**
+     * Get the last position dispatched by this hub.
+     */
+    public function position(): ?EventId
+    {
+        return $this->lastDispatchedId;
     }
 
     /**

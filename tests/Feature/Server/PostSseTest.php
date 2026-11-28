@@ -70,5 +70,5 @@ it('announces the post capability in murmur.connected', function () {
     $r->next();
     $connected = $r->next();
     expect($connected['event'])->toBe('murmur.connected')
-        ->and(json_decode($connected['data'], true))->toBe(['connection_id' => $id, 'protocol' => 1, 'capabilities' => ['post']]);
+        ->and(json_decode($connected['data'], true))->toMatchArray(['connection_id' => $id, 'protocol' => 1, 'capabilities' => ['post']]);
 });

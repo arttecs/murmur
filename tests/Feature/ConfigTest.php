@@ -144,3 +144,9 @@ class ConfigTest extends TestCase
         ];
     }
 }
+
+it('defaults to allowing live subscription changes', function () {
+    expect(config('murmur.server.live_subscriptions'))->toBeTrue()
+        ->and(config('murmur.server.subscription_changes_per_minute'))->toBe(120)
+        ->and(config('murmur.server.relay_timeout'))->toBe(2.0);
+});

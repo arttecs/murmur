@@ -15,12 +15,12 @@ use Arttecs\Murmur\Server\Metrics;
 use Arttecs\Murmur\Server\Replay;
 use Arttecs\Murmur\Server\ServerConfig;
 use Arttecs\Murmur\Server\Sse\Frame;
-use Arttecs\Murmur\Server\Topic;
+use Arttecs\Murmur\Server\SubscriptionExpiry;
+use Arttecs\Murmur\Server\SubscriptionRegistry;
 use Closure;
 use Psr\Http\Message\ResponseInterface;
 use Psr\Http\Message\ServerRequestInterface;
 use React\EventLoop\LoopInterface;
-use React\EventLoop\TimerInterface;
 use React\Http\Message\Response;
 use React\Promise\Deferred;
 use React\Promise\PromiseInterface;
@@ -39,11 +39,6 @@ use function React\Promise\resolve;
 class SseHandler
 {
     /**
-     * The longest grant expiry delay to schedule, in seconds (ten years).
-     */
-    protected const MAX_EXPIRY_DELAY_SECONDS = 315_360_000;
-
-    /**
      * Create an SSE handler that shares the server's hub, log, and loop.
      *
      * @param  Closure(): bool  $accepting
@@ -56,6 +51,8 @@ class SseHandler
         protected SubscriptionAuthorizer $authorizer,
         protected Closure $accepting,
         protected ?Metrics $metrics = null,
+        /** Registry for streams that allow live changes. */
+        protected ?SubscriptionRegistry $registry = null,
     ) {}
 
     /**
@@ -125,9 +122,9 @@ class SseHandler
                 return new Response(401, $headers);
             }
 
-            $expiresAt = $this->authorizationExpiry(array_filter($topics, Topic::isPrivate(...)), $grants);
+            [, $denied, $expiresAt] = SubscriptionRegistry::coverage($topics, $grants);
 
-            if ($expiresAt === false) {
+            if ($denied !== []) {
                 return new Response(403, $headers);
             }
 
@@ -135,7 +132,7 @@ class SseHandler
                 return new Response(503, $headers);
             }
 
-            return $this->subscribe($client, $headers, $topics, $subscription->fresh, $subscription->connectionId, $subscription->cursor, $expiresAt);
+            return $this->subscribe($client, $headers, $topics, $subscription->fresh, $subscription->connectionId, $subscription->cursor, $expiresAt, $grants);
         })->catch(function (Throwable $error) use ($headers): ResponseInterface {
             if ($error instanceof InvalidToken) {
                 return new Response(401, $headers);
@@ -162,6 +159,7 @@ class SseHandler
         ?string $id,
         ?EventId $cursor,
         ?int $expiresAt,
+        array $grants,
     ): ResponseInterface {
         if ($cursor !== null) {
             $this->metrics?->increment('murmur_replays_total');
@@ -180,16 +178,19 @@ class SseHandler
 
         $endStream = fn (string $reason) => $this->endStream($connection, $client, $reason);
 
-        $delay = $expiresAt === null ? null : $expiresAt - microtime(true);
+        $expire = fn () => $endStream('expired');
+        $control = $this->registry?->register($connection, $topics, $grants, $expire);
 
-        if ($delay !== null && $delay <= static::MAX_EXPIRY_DELAY_SECONDS && $delay < intdiv(PHP_INT_MAX, 1000)) {
-            $this->scheduleExpiry($connection, $client, $expiresAt, $delay);
+        if ($this->registry === null && $expiresAt !== null) {
+            $expiry = new SubscriptionExpiry($this->loop, $expire);
+            $connection->onClose(fn () => $expiry->schedule(null));
+            $expiry->schedule($expiresAt);
         }
 
         $replayTopics = $cursor === null ? [] : array_values(array_diff($topics, $fresh));
         $snapshot = $this->replay($connection, $cursor, $replayTopics);
 
-        $this->loop->futureTick(function () use ($connection, $snapshot, $endStream, $fresh): void {
+        $this->loop->futureTick(function () use ($connection, $snapshot, $endStream, $fresh, $control): void {
             if ($connection->isClosed()) {
                 return;
             }
@@ -200,7 +201,7 @@ class SseHandler
                 return;
             }
 
-            $connection->sendImmediately(Frame::connected($connection->id));
+            $connection->sendImmediately(Frame::connected($connection->id, $control));
 
             if ($connection->isClosed()) {
                 return;
@@ -226,69 +227,6 @@ class SseHandler
             'X-Accel-Buffering' => 'no',
             'Connection' => 'close',
         ], $stream);
-    }
-
-    /**
-     * End the stream as expired once the grant's deadline has passed on the wall clock.
-     *
-     * A timer that fires early is rearmed for the remaining time. Closing the
-     * connection cancels the pending timer.
-     */
-    protected function scheduleExpiry(Connection $connection, ConnectionInterface $client, int $expiresAt, float $delay): void
-    {
-        $timer = $this->loop->addTimer(max(0.0, $delay), function (TimerInterface $fired) use ($connection, $client, $expiresAt, &$timer): void {
-            if ($timer !== $fired) {
-                return;
-            }
-
-            $remaining = $expiresAt - microtime(true);
-
-            if ($remaining > 0.0) {
-                $timer = $this->loop->addTimer(max(0.001, $remaining), $fired->getCallback());
-
-                return;
-            }
-
-            $timer = null;
-            $this->endStream($connection, $client, 'expired');
-        });
-
-        $connection->onClose(function () use (&$timer): void {
-            if ($timer !== null) {
-                $this->loop->cancelTimer($timer);
-                $timer = null;
-            }
-        });
-    }
-
-    /**
-     * Find when one of the requested private topics will no longer be covered.
-     *
-     * @param  array<int, string>  $topics
-     * @param  list<Grant>  $grants
-     * @return int|false|null Unix expiry, false for missing coverage, or null for public-only subscriptions.
-     */
-    protected function authorizationExpiry(array $topics, array $grants): int|false|null
-    {
-        $expiresAt = null;
-
-        foreach ($topics as $topic) {
-            $topicExpiry = null;
-
-            foreach ($grants as $grant) {
-                if ($grant->allows($topic)) {
-                    $topicExpiry = max($topicExpiry ?? $grant->expiresAt, $grant->expiresAt);
-                }
-            }
-
-            if ($topicExpiry === null) {
-                return false;
-            }
-
-            $expiresAt = min($expiresAt ?? $topicExpiry, $topicExpiry);
-        }
-
-        return $expiresAt;
     }
 
     /**

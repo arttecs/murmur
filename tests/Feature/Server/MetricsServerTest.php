@@ -52,9 +52,10 @@ it('tracks events, connections, output bytes and gauges for a listening server',
     expect($initial['murmur_memory_peak_bytes'])->toBeGreaterThanOrEqual($initial['murmur_memory_bytes']);
 
     $id = str_repeat('a', 32);
-    $connected = "event: murmur.connected\ndata: {\"connection_id\":\"{$id}\",\"protocol\":1,\"capabilities\":[\"post\"]}\n\n";
     $reader = SseReader::open($h->url('/sse?topics=news,weather&connection='.$id));
-    expect($reader->start()['retry'])->toBe('3000');
+    expect($reader->next()['retry'])->toBe('3000');
+    $connected = $reader->nextRaw()."\n\n";
+    $reader->attached();
     $open = serverMetricValues($h);
     expect($open)->toMatchArray([
         'murmur_connections_opened_total' => 1,
@@ -120,9 +121,10 @@ it('counts the bytes in a heartbeat without treating it as an event', function (
     $log = new MemoryEventLog(ids: new EventIdGenerator(fn (): int => 1000));
     $h = ServerHarness::start(['heartbeatSeconds' => 0.1], $log);
     $id = str_repeat('a', 32);
-    $connected = "event: murmur.connected\ndata: {\"connection_id\":\"{$id}\",\"protocol\":1,\"capabilities\":[\"post\"]}\n\n";
     $reader = SseReader::open($h->url('/sse?topics=news&connection='.$id));
-    expect($reader->start()['retry'])->toBe('3000');
+    expect($reader->next()['retry'])->toBe('3000');
+    $connected = $reader->nextRaw()."\n\n";
+    $reader->attached();
 
     $heartbeat = ': ping';
 
@@ -145,10 +147,10 @@ it('counts replayed events and gap frames at the time they are written', functio
     $h = ServerHarness::start(log: $log);
     $event = $log->append(new Event('news', 'retained'));
     $id = str_repeat('a', 32);
-    $connected = "event: murmur.connected\ndata: {\"connection_id\":\"{$id}\",\"protocol\":1,\"capabilities\":[\"post\"]}\n\n";
     $reader = SseReader::open($h->url('/sse?topics=news&connection='.$id), ['Last-Event-ID' => '1-0']);
 
-    expect($reader->start(replaying: true)['retry'])->toBe('3000');
+    expect($reader->next()['retry'])->toBe('3000');
+    $connected = $reader->nextRaw()."\n\n";
     expect($reader->next()['event'])->toBe('murmur.gap');
     expect($reader->next()['event'])->toBe('retained');
     expect($reader->attached()['id'])->toBe((string) $event->id);

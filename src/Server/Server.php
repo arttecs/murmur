@@ -8,6 +8,7 @@ use Arttecs\Murmur\Server\Auth\JwtSubscriptionAuthorizer;
 use Arttecs\Murmur\Server\Http\Cors;
 use Arttecs\Murmur\Server\Http\PublishHandler;
 use Arttecs\Murmur\Server\Http\SseHandler;
+use Arttecs\Murmur\Server\Http\SubscriptionChangeHandler;
 use Arttecs\Murmur\Server\Log\MemoryEventLog;
 use Arttecs\Murmur\Server\Sse\Frame;
 use Closure;
@@ -220,20 +221,28 @@ class Server
      */
     protected function bind(): void
     {
+        $registry = $this->config->liveSubscriptions
+            ? new SubscriptionRegistry($this->config, $this->hub, $this->loop, $this->metrics)
+            : null;
+        $accepting = fn (): bool => $this->shutdown === null;
+        $change = $registry === null
+            ? null
+            : new SubscriptionChangeHandler($this->config, $registry, $this->authorizer, $accepting, $this->metrics);
         $sse = new SseHandler(
             $this->config,
             $this->log,
             $this->hub,
             $this->loop,
             $this->authorizer,
-            fn (): bool => $this->shutdown === null,
+            $accepting,
             $this->metrics,
+            $registry,
         );
         $publish = $this->config->publishEnabled && $this->log instanceof MemoryEventLog
             ? new PublishHandler($this->config, $this->log)
             : null;
 
-        $http = new HttpServer($this->loop, new StreamingRequestMiddleware, function (ServerRequestInterface $request) use ($sse, $publish): ResponseInterface|PromiseInterface {
+        $http = new HttpServer($this->loop, new StreamingRequestMiddleware, function (ServerRequestInterface $request) use ($sse, $publish, $change): ResponseInterface|PromiseInterface {
             $route = $request->getMethod().' '.$request->getUri()->getPath();
             $client = $this->clientFor($request);
 
@@ -242,7 +251,9 @@ class Server
                     'POST /publish' => $publish === null ? new Response(404) : $publish($request),
                     'GET /sse' => $this->shutdown === null ? $sse($request, $client) : new Response(503),
                     'POST /sse' => $sse($request, $client),
-                    'OPTIONS /sse', 'OPTIONS /sse/subscriptions' => Cors::preflight($request, $this->config),
+                    'OPTIONS /sse' => Cors::preflight($request, $this->config),
+                    'OPTIONS /sse/subscriptions' => $change === null ? new Response(404) : Cors::preflight($request, $this->config),
+                    'POST /sse/subscriptions' => $change === null ? new Response(404) : $change($request),
                     'GET /ready' => $this->readinessResponse(),
                     'GET /health' => new Response(200, ['Content-Type' => 'application/json'], json_encode([
                         'status' => 'ok',
@@ -387,11 +398,11 @@ class Server
             $this->metrics->increment('murmur_connections_rejected_total', labels: ['status' => (string) $status]);
         }
 
-        if (in_array($route, ['GET /sse', 'POST /sse', 'GET /health', 'GET /ready'], true)) {
+        if (in_array($route, ['GET /sse', 'POST /sse', 'POST /sse/subscriptions', 'GET /health', 'GET /ready'], true)) {
             $response = $response->withHeader('X-Murmur-Protocol', (string) static::PROTOCOL);
         }
 
-        if (in_array($route, ['GET /sse', 'POST /sse'], true) && $response->hasHeader('Access-Control-Allow-Origin')) {
+        if (in_array($route, ['GET /sse', 'POST /sse', 'POST /sse/subscriptions'], true) && $response->hasHeader('Access-Control-Allow-Origin')) {
             $response = $response->withHeader('Access-Control-Expose-Headers', 'Retry-After, X-Murmur-Protocol');
         }
 

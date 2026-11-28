@@ -2,6 +2,7 @@
 
 use Arttecs\Murmur\Events\ConnectionClosed;
 use Arttecs\Murmur\Events\ConnectionOpened;
+use Arttecs\Murmur\Events\SubscriptionsChanged;
 use Arttecs\Murmur\Facades\Murmur;
 use Arttecs\Murmur\MurmurManager;
 use Arttecs\Murmur\MurmurServiceProvider;
@@ -17,6 +18,7 @@ use Arttecs\Murmur\Stream;
 it('marks every type outside the public API as internal', function () {
     $public = [
         ConnectionOpened::class,
+        SubscriptionsChanged::class,
         ConnectionClosed::class,
         Murmur::class,
         MurmurManager::class,

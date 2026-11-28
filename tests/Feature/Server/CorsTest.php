@@ -77,3 +77,10 @@ it('keeps CORS headers and counts rejected POST subscriptions', function (int $s
     [401, '{"topics":["private-news"]}'],
     [413, str_repeat('x', 65537)],
 ]);
+
+it('disables the subscription change route and its preflight together', function (string $method) {
+    $h = ServerHarness::start(['liveSubscriptions' => false]);
+    $response = await((new Browser)->withRejectErrorResponse(false)->request($method, $h->url('/sse/subscriptions')));
+
+    expect($response->getStatusCode())->toBe(404);
+})->with(['OPTIONS', 'POST']);

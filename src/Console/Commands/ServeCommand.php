@@ -292,6 +292,9 @@ class ServeCommand extends Command
             maxTopicsPerPublish: (int) config('murmur.server.max_topics_per_publish'),
             publicOrigin: $this->publicOrigin((string) config('murmur.public_url')),
             maxSubscriptionBytes: (int) config('murmur.server.max_subscription_bytes'),
+            liveSubscriptions: (bool) config('murmur.server.live_subscriptions'),
+            subscriptionChangesPerMinute: (int) config('murmur.server.subscription_changes_per_minute'),
+            relayTimeoutSeconds: (float) config('murmur.server.relay_timeout'),
         );
     }
 

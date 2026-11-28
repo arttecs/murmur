@@ -1,10 +1,17 @@
 <?php
 
+use Arttecs\Murmur\Console\Commands\WorkerCommand;
+use Arttecs\Murmur\Events\ConnectionClosed;
+use Arttecs\Murmur\Events\SubscriptionsChanged;
 use Arttecs\Murmur\Server\Auth\TokenIssuer;
+use Arttecs\Murmur\Server\Connection;
+use Arttecs\Murmur\Server\Hub;
+use Arttecs\Murmur\Server\LifecycleRecorder;
 use Arttecs\Murmur\Tests\Support\ServerHarness;
 use Arttecs\Murmur\Tests\Support\SseReader;
 use React\Http\Browser;
 use React\Socket\SocketServer;
+use React\Stream\ThroughStream;
 
 use function React\Async\await;
 use function React\Async\delay;
@@ -419,3 +426,32 @@ it('uses the lifecycle deadline independently of the metrics timeout', function 
         assertServingProcessExit($process);
     }
 })->with(['without metrics' => [''], 'with metrics' => ['fake']]);
+
+it('records only changed topic sets and closes with the final topics', function () {
+    $recorder = new LifecycleRecorder(10);
+    $hub = new Hub(lifecycle: $recorder);
+    $connection = new Connection(new ThroughStream, 1024);
+
+    $hub->attach($connection, ['news', 'weather']);
+    $hub->attach($connection, ['news', 'sports']);
+    $hub->attach($connection, ['news', 'sports']);
+    $connection->close();
+
+    [$batch, $count] = $recorder->batch('node', 10, 4096);
+    $events = [];
+    app('events')->listen([SubscriptionsChanged::class, ConnectionClosed::class], function (object $event) use (&$events): void {
+        $events[] = $event;
+    });
+    $dispatch = new ReflectionMethod(WorkerCommand::class, 'dispatchBatch');
+
+    expect($count)->toBe(3)
+        ->and($dispatch->invoke(new WorkerCommand, app('events'), json_decode($batch), 10))->toBeTrue()
+        ->and($events)->toHaveCount(2)
+        ->and($events[0])->toBeInstanceOf(SubscriptionsChanged::class)
+        ->and($events[0]->connectionId)->toBe($connection->id)
+        ->and($events[0]->node)->toBe('node')
+        ->and($events[0]->added)->toBe(['sports'])
+        ->and($events[0]->removed)->toBe(['weather'])
+        ->and($events[1])->toBeInstanceOf(ConnectionClosed::class)
+        ->and($events[1]->topics)->toBe(['news', 'sports']);
+});
