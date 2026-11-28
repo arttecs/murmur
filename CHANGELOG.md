@@ -9,11 +9,9 @@ All notable changes to this project are documented in this file. The format is b
 - Publish one event to multiple topics with `Murmur::publishToTopics()` or a signed HTTP request containing `topics`. Configure the HTTP batch limit with `MURMUR_MAX_TOPICS_PER_PUBLISH` (default 100).
 - Schedule PHP cycle collection with `MURMUR_GC_INTERVAL` and report collected cycles in `murmur_gc_collected_cycles_total`.
 - Configure the listen backlog with `MURMUR_BACKLOG` (default 4096) to handle bursts of connections.
-- Open SSE streams with JSON subscriptions and tokens via `POST /sse`. The JavaScript client uses fetch when available and falls back to EventSource for older servers.
+- Open SSE streams with JSON subscriptions and tokens via `POST /sse`, so tokens stay out of the URL and the topic list is no longer bound by its length.
 - Change topics and renew tokens on an open stream via `POST /sse/subscriptions`. Configure the endpoint with `MURMUR_LIVE_SUBSCRIPTIONS`, the per-stream rate with `MURMUR_SUBSCRIPTION_CHANGES_PER_MINUTE`, and the body size with `MURMUR_MAX_SUBSCRIPTION_BYTES`.
-- The Redis driver relays live subscription changes to the node holding the stream. Configure reply deadlines with `MURMUR_RELAY_TIMEOUT` and channel namespacing with `MURMUR_REDIS_RELAY_PREFIX`. Track relay health and timeouts with `murmur_relay_healthy` and `murmur_relay_timeouts_total`.
-- Bound outbound subscription relay traffic on each node with `MURMUR_RELAY_SENDS_PER_MINUTE` (default 6000).
-- Authenticate inter-node subscription relay requests and replies using the shared server secret.
+- The Redis driver relays live subscription changes to the node holding the stream, in messages authenticated with the shared server secret. Configure reply deadlines with `MURMUR_RELAY_TIMEOUT`, channel namespacing with `MURMUR_REDIS_RELAY_PREFIX`, and the outbound budget of each node with `MURMUR_RELAY_SENDS_PER_MINUTE` (default 6000). Track relay health and timeouts with `murmur_relay_healthy` and `murmur_relay_timeouts_total`.
 - Register a custom `SubscriptionRelay` through `Murmur::relayUsing()`. The package provides a PHPUnit conformance test case.
 - The `murmur.connected` frame announces `capabilities` and includes a `control` credential when live changes are enabled.
 - Call the configured `SubscriptionAuthorizer` for live changes. For tokenless changes, the authorizer receives `null` and only the requested public topics, when present.
@@ -25,6 +23,8 @@ All notable changes to this project are documented in this file. The format is b
 - Batch Laravel broadcasts across distinct channels in one HTTP request or Redis command. A channel listed twice in one broadcast is published once. HTTP publishers split a batch that exceeds the server's topic or payload limit and fall back to individual requests when an older server rejects the batch. Redis publishers need permission for `EVAL` in addition to `XADD`.
 - Spread SSE heartbeat writes across the configured heartbeat interval to reduce event-loop stalls.
 - In-memory replay uses a topic index to find matching events after a reconnect cursor.
+- The JavaScript client opens streams with `POST /sse` over fetch by default and joins, leaves and renews tokens on the open stream. It falls back to EventSource for older servers and when the `EventSource` option is set; choose explicitly with the `transport` option.
+- `GET /sse` accepts an `Origin` equal to the origin of `MURMUR_PUBLIC_URL` and answers a refused origin with a JSON `origin_not_allowed` body. The status stays 403.
 
 ## 0.1.3 - 2026-11-27
 
