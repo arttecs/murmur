@@ -68,7 +68,5 @@ it('announces the post capability in murmur.connected', function () {
     $r = ServerHarness::start()->postStream(json_encode(['topics' => ['news'], 'connection' => $id]));
     expect($r->status())->toBe(200);
     $r->next();
-    $connected = $r->next();
-    expect($connected['event'])->toBe('murmur.connected')
-        ->and(json_decode($connected['data'], true))->toMatchArray(['connection_id' => $id, 'protocol' => 1, 'capabilities' => ['post']]);
+    expect($r->nextRaw())->toMatch('/\Aevent: murmur\.connected\ndata: \{"connection_id":"'.$id.'","protocol":1,"capabilities":\["post"\],"control":"v1\.[0-9a-f]{16}\.[0-9a-f]{32}\.[A-Za-z0-9_-]{43}"\}\z/');
 });

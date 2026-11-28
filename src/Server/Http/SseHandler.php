@@ -42,6 +42,7 @@ class SseHandler
      * Create an SSE handler that shares the server's hub, log, and loop.
      *
      * @param  Closure(): bool  $accepting
+     * @param  ?SubscriptionRegistry  $registry  Registry for streams that allow live changes.
      */
     public function __construct(
         protected ServerConfig $config,
@@ -51,7 +52,6 @@ class SseHandler
         protected SubscriptionAuthorizer $authorizer,
         protected Closure $accepting,
         protected ?Metrics $metrics = null,
-        /** Registry for streams that allow live changes. */
         protected ?SubscriptionRegistry $registry = null,
     ) {}
 

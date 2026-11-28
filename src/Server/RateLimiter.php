@@ -9,21 +9,28 @@ namespace Arttecs\Murmur\Server;
  */
 class RateLimiter
 {
-    /** Bucket balance and update time for each key. */
+    /**
+     * Bucket balance and update time for each key.
+     *
+     * @var array<string, array{float, float}>
+     */
     protected array $buckets = [];
 
     /**
      * Configure the burst and refill rate and maximum tracked keys.
+     *
+     * @param  int  $perMinute  Tokens refilled per minute and maximum burst size.
+     * @param  int  $capacity  Maximum tracked keys.
      */
     public function __construct(
-        /** Tokens refilled per minute and maximum burst size. */
         protected int $perMinute,
-        /** Maximum tracked keys. */
         protected int $capacity = 10000,
     ) {}
 
     /**
      * Consume a token or return the delay in whole seconds.
+     *
+     * A backwards timestamp resets the refill baseline without earning tokens.
      */
     public function attempt(string $key, float $now): ?int
     {
@@ -32,7 +39,7 @@ class RateLimiter
         $tokens = min($this->perMinute, $tokens + max(0, $now - $updated) * $rate);
         $allowed = $tokens >= 1;
         unset($this->buckets[$key]);
-        $this->buckets[$key] = [$allowed ? $tokens - 1 : $tokens, max($updated, $now)];
+        $this->buckets[$key] = [$allowed ? $tokens - 1 : $tokens, $now];
 
         if (count($this->buckets) > $this->capacity) {
             unset($this->buckets[array_key_first($this->buckets)]);

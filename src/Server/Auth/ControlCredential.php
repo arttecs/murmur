@@ -27,7 +27,7 @@ class ControlCredential
      *
      * @return array{node: string, handle: string}|null
      */
-    public static function verify(#[SensitiveParameter] string $secret, string $credential): ?array
+    public static function verify(#[SensitiveParameter] string $secret, #[SensitiveParameter] string $credential): ?array
     {
         if (! preg_match('/\Av1\.([0-9a-f]{16})\.([0-9a-f]{32})\.[A-Za-z0-9_-]{43}\z/', $credential, $parts)) {
             return null;

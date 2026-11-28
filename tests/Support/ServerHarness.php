@@ -6,6 +6,7 @@ use Arttecs\Murmur\Contracts\EventLog;
 use Arttecs\Murmur\Contracts\SubscriptionAuthorizer;
 use Arttecs\Murmur\Server\Auth\Signature;
 use Arttecs\Murmur\Server\Auth\TokenIssuer;
+use Arttecs\Murmur\Server\LifecycleRecorder;
 use Arttecs\Murmur\Server\Log\MemoryEventLog;
 use Arttecs\Murmur\Server\Metrics;
 use Arttecs\Murmur\Server\Server;
@@ -47,7 +48,7 @@ class ServerHarness
      *
      * @param  array<string, mixed>  $overrides
      */
-    public static function start(array $overrides = [], ?EventLog $log = null, ?SubscriptionAuthorizer $authorizer = null): ServerHarness
+    public static function start(array $overrides = [], ?EventLog $log = null, ?SubscriptionAuthorizer $authorizer = null, ?LifecycleRecorder $lifecycle = null): ServerHarness
     {
         $config = new ServerConfig(...$overrides + [
             'secret' => 'test-secret-with-at-least-32-bytes',
@@ -56,7 +57,7 @@ class ServerHarness
         ]);
 
         $log ??= new MemoryEventLog;
-        $server = new Server($config, $log, authorizer: $authorizer);
+        $server = new Server($config, $log, authorizer: $authorizer, lifecycle: $lifecycle);
         await($server->listen());
 
         return self::$running[] = new self($server, $config, $log);

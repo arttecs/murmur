@@ -253,7 +253,7 @@ class Server
                     'POST /sse' => $sse($request, $client),
                     'OPTIONS /sse' => Cors::preflight($request, $this->config),
                     'OPTIONS /sse/subscriptions' => $change === null ? new Response(404) : Cors::preflight($request, $this->config),
-                    'POST /sse/subscriptions' => $change === null ? new Response(404) : $change($request),
+                    'POST /sse/subscriptions' => $change === null ? new Response(404) : $change($request, $client),
                     'GET /ready' => $this->readinessResponse(),
                     'GET /health' => new Response(200, ['Content-Type' => 'application/json'], json_encode([
                         'status' => 'ok',

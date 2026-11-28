@@ -28,6 +28,10 @@ readonly class ServerConfig
      * Create the server configuration and validate its settings.
      *
      * @param  list<string>  $allowedOrigins
+     * @param  int  $maxSubscriptionBytes  Maximum bytes accepted in a subscription request body.
+     * @param  bool  $liveSubscriptions  Whether open streams can change their subscriptions.
+     * @param  int  $subscriptionChangesPerMinute  Maximum burst and refill per minute for a connection.
+     * @param  float  $relayTimeoutSeconds  Maximum time to wait for a relay reply, in seconds.
      *
      * @throws InvalidArgumentException
      */
@@ -53,13 +57,9 @@ readonly class ServerConfig
         public int $backlog = 4096,
         public int $maxTopicsPerPublish = 100,
         ?string $publicOrigin = null,
-        /** Maximum bytes accepted in a subscription request body. */
         public int $maxSubscriptionBytes = 32768,
-        /** Whether open streams can change their subscriptions. */
         public bool $liveSubscriptions = true,
-        /** Maximum burst and refill per minute for a connection. */
         public int $subscriptionChangesPerMinute = 120,
-        /** Maximum time to wait for a relay reply, in seconds. */
         public float $relayTimeoutSeconds = 2.0,
     ) {
         Secret::assertValid($secret);

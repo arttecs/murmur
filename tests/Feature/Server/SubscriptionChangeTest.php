@@ -3,6 +3,7 @@
 use Arttecs\Murmur\Exceptions\InvalidToken;
 use Arttecs\Murmur\Server\Auth\Grant;
 use Arttecs\Murmur\Server\Event;
+use Arttecs\Murmur\Server\LifecycleRecorder;
 use Arttecs\Murmur\Server\Log\MemoryEventLog;
 use Arttecs\Murmur\Tests\Support\CallbackSubscriptionAuthorizer;
 use Arttecs\Murmur\Tests\Support\LifecycleReplayLog;
@@ -15,10 +16,16 @@ use function React\Async\await;
 use function React\Promise\resolve;
 
 it('applies a declarative change and exposes the retry delay across origins', function () {
+    $calls = 0;
+    $authorizer = new CallbackSubscriptionAuthorizer(function () use (&$calls) {
+        $calls++;
+
+        return resolve(new Grant([], PHP_INT_MAX));
+    });
     $h = ServerHarness::start([
         'allowedOrigins' => ['https://app.test'],
         'subscriptionChangesPerMinute' => 1,
-    ]);
+    ], authorizer: $authorizer);
     $reader = SseReader::open($h->url('/sse?topics=news'));
     $reader->next();
     $connected = json_decode($reader->next()['data'], true);
@@ -36,6 +43,7 @@ it('applies a declarative change and exposes the retry delay across origins', fu
     $response = await($browser->post($url, $headers, '{"rev":1,"topics":["sports","private-orders"]}'));
 
     expect($response->getStatusCode())->toBe(200)
+        ->and($response->getHeaderLine('Access-Control-Allow-Origin'))->toBe('https://app.test')
         ->and(json_decode((string) $response->getBody(), true))->toBe([
             'rev' => 1,
             'topics' => ['sports'],
@@ -48,7 +56,10 @@ it('applies a declarative change and exposes the retry delay across origins', fu
 
     expect($response->getStatusCode())->toBe(429)
         ->and((int) $response->getHeaderLine('Retry-After'))->toBeGreaterThan(0)
-        ->and($response->getHeaderLine('Access-Control-Expose-Headers'))->toContain('Retry-After');
+        ->and($response->getHeaderLine('Access-Control-Expose-Headers'))->toContain('Retry-After')
+        ->and($calls)->toBe(2);
+
+    expect(fn () => $reader->nextRaw(0.05))->toThrow(RuntimeException::class, 'Timed out waiting for an SSE frame.');
 });
 
 it('cancels pending authorization when the subscription change socket disconnects', function () {
@@ -82,7 +93,8 @@ it('cancels pending authorization when the subscription change socket disconnect
         $client->close();
         await(\React\Promise\Timer\timeout($cancelled->promise(), 1.0));
 
-        expect($h->metrics()->value('murmur_connections'))->toBe(1);
+        expect($h->metrics()->value('murmur_connections'))->toBe(1)
+            ->and($h->metrics()->value('murmur_subscription_changes_total', ['status' => '503']))->toBeNull();
     } finally {
         $client->close();
     }
@@ -139,12 +151,15 @@ it('rejects invalid subscription change requests with CORS headers', function (i
 
     $response = await((new Browser)->withRejectErrorResponse(false)->post($h->url('/sse/subscriptions'), $headers, $body));
     expect($response->getStatusCode())->toBe($status)
-        ->and($response->getHeaderLine('Access-Control-Allow-Origin'))->toBe('https://app.test');
+        ->and($response->getHeaderLine('Access-Control-Allow-Origin'))->toBe('https://app.test')
+        ->and($response->getHeaderLine('WWW-Authenticate'))->toBe($status === 401 ? 'Bearer' : '');
 })->with([
     'missing credential' => [401, null, '{}'],
     'malformed credential' => [401, 'bad', '{}'],
     'forged credential' => [401, 'forged', '{}'],
     'oversized body' => [413, 'valid', str_repeat(' ', 65)],
+    'unsafe revision' => [400, 'valid', '{"rev":9007199254740992,"topics":["news"]}'],
+    'unrelated fields' => [200, 'valid', '{"rev":9007199254740991,"topics":["news"],"connection":{}}'],
     'zero revision' => [400, 'valid', '{"rev":0,"topics":["news"]}'],
     'fractional revision' => [400, 'valid', '{"rev":1.5,"topics":["news"]}'],
     'empty topics' => [400, 'valid', '{"rev":1,"topics":[]}'],
@@ -193,6 +208,11 @@ it('authorizes distinct tokens against the full set and tokenless changes agains
             [null, ['sports']],
             [null, ['blocked']],
         ]);
+
+    $stale = await($browser->post($url, $headers, '{"rev":3,"topics":["sports"]}'));
+    expect(json_decode((string) $stale->getBody(), true))->toBe([
+        'error' => 'stale_revision', 'rev' => 3, 'topics' => ['private-news'],
+    ])->and(await($browser->post($url, $headers, '{"rev":4,"topics":["sports"]}'))->getStatusCode())->toBe(200);
 });
 
 it('omits the control credential when live subscription changes are disabled', function () {
@@ -227,8 +247,14 @@ it('reschedules private expiry after a grant renewal', function () {
 });
 
 it('reports stale revisions and rejects credentials for absent streams or other nodes', function () {
+    $calls = 0;
+    $authorizer = new CallbackSubscriptionAuthorizer(function () use (&$calls) {
+        $calls++;
+
+        return resolve(new Grant([], PHP_INT_MAX));
+    });
     $secret = str_repeat('x', 32);
-    $h = ServerHarness::start(['secret' => $secret]);
+    $h = ServerHarness::start(['secret' => $secret], authorizer: $authorizer);
     $other = ServerHarness::start(['secret' => $secret]);
     $reader = SseReader::open($h->url('/sse?topics=news'));
     $reader->next();
@@ -256,15 +282,25 @@ it('reports stale revisions and rejects credentials for absent streams or other 
     expect($response->getStatusCode())->toBe(403)
         ->and((string) $response->getBody())->toBe('{"error":"origin_not_allowed"}');
 
+    expect($calls)->toBe(2);
+
     $reader->close();
     $h->pollHealth(0);
+    $calls = 0;
     $response = await($browser->post($h->url($path), $headers, $body));
     expect($response->getStatusCode())->toBe(404)
-        ->and((string) $response->getBody())->toBe('{"error":"connection_not_found"}');
+        ->and((string) $response->getBody())->toBe('{"error":"connection_not_found"}')
+        ->and($calls)->toBe(0);
 });
 
 it('reports not attached while the stream is still replaying', function () {
-    $h = ServerHarness::start(log: new LifecycleReplayLog('slow_consumer'));
+    $calls = [];
+    $authorizer = new CallbackSubscriptionAuthorizer(function ($token, $topics) use (&$calls) {
+        $calls[] = $topics;
+
+        return resolve(new Grant([], PHP_INT_MAX));
+    });
+    $h = ServerHarness::start(log: new LifecycleReplayLog('slow_consumer'), authorizer: $authorizer);
     $reader = SseReader::open($h->url('/sse?topics=news'), ['Last-Event-ID' => '1-0']);
     $reader->next();
     $control = json_decode($reader->next()['data'], true)['control'];
@@ -276,7 +312,8 @@ it('reports not attached while the stream is still replaying', function () {
     ));
 
     expect($response->getStatusCode())->toBe(409)
-        ->and((string) $response->getBody())->toBe('{"error":"not_attached"}');
+        ->and((string) $response->getBody())->toBe('{"error":"not_attached"}')
+        ->and($calls)->toBe([['news']]);
 });
 
 it('rejects a pending change if shutdown starts during authorization', function () {
@@ -309,3 +346,77 @@ it('rejects a pending change if shutdown starts during authorization', function 
 
     expect(await($request)->getStatusCode())->toBe(503);
 });
+
+it('rechecks the revision after asynchronous authorization', function () {
+    $started = new Deferred;
+    $slow = new Deferred;
+    $authorizer = new CallbackSubscriptionAuthorizer(function (?string $token) use ($started, $slow) {
+        if ($token === 'slow') {
+            $started->resolve(null);
+
+            return $slow->promise();
+        }
+
+        return resolve(new Grant([], PHP_INT_MAX));
+    });
+    $h = ServerHarness::start(authorizer: $authorizer);
+    $reader = SseReader::open($h->url('/sse?topics=news'));
+    $reader->next();
+    $control = json_decode($reader->next()['data'], true)['control'];
+    $reader->attached();
+    $browser = (new Browser)->withRejectErrorResponse(false);
+    $headers = ['Authorization' => 'Bearer '.$control];
+    $url = $h->url('/sse/subscriptions');
+
+    $older = $browser->post($url, $headers, '{"rev":1,"topics":["news"],"tokens":["slow"]}');
+    await(\React\Promise\Timer\timeout($started->promise(), 1.0));
+    expect(await($browser->post($url, $headers, '{"rev":2,"topics":["sports"]}'))->getStatusCode())->toBe(200);
+
+    $slow->resolve(new Grant([], PHP_INT_MAX));
+    $response = await($older);
+    expect($response->getStatusCode())->toBe(409)
+        ->and(json_decode((string) $response->getBody(), true))->toBe([
+            'error' => 'stale_revision', 'rev' => 2, 'topics' => ['sports'],
+        ]);
+});
+
+it('applies live expiry when joining, shortening or leaving private coverage', function (string $change) {
+    $early = time() + 2;
+    $later = $early + 20;
+    $authorizer = new CallbackSubscriptionAuthorizer(fn (?string $token) => resolve(match ($token) {
+        'early' => new Grant(['private-early'], $early),
+        'later' => new Grant(['private-later'], $later),
+        'expired' => new Grant(['private-early'], time() - 1),
+        default => new Grant([], PHP_INT_MAX),
+    }));
+    $lifecycle = new LifecycleRecorder(10);
+    $h = ServerHarness::start(authorizer: $authorizer, lifecycle: $lifecycle);
+    $query = match ($change) {
+        'shorten' => 'private-later&token=later',
+        'leave' => 'private-early&token=early',
+        default => 'news',
+    };
+    $reader = SseReader::open($h->url('/sse?topics='.$query));
+    $reader->next();
+    $control = json_decode($reader->next()['data'], true)['control'];
+    $reader->attached();
+    $browser = (new Browser)->withRejectErrorResponse(false);
+    $headers = ['Authorization' => 'Bearer '.$control];
+    $url = $h->url('/sse/subscriptions');
+
+    $expired = await($browser->post($url, $headers, '{"rev":1,"topics":["news","private-early"],"tokens":["expired"]}'));
+    expect($expired->getStatusCode())->toBe(422)
+        ->and((string) $expired->getBody())->toBe('{"error":"invalid_token"}');
+
+    $body = $change === 'leave' ? '{"rev":1,"topics":["news"]}' : '{"rev":1,"topics":["private-early"],"tokens":["early"]}';
+    $response = await($browser->post($url, $headers, $body));
+    expect($response->getStatusCode())->toBe(200)
+        ->and(json_decode((string) $response->getBody(), true)['expires_at'])->toBe($change === 'leave' ? null : $early);
+
+    \React\Async\delay(max(0, $early - microtime(true)) + 0.05);
+    $h->pollHealth($change === 'leave' ? 1 : 0);
+
+    [$batch] = $lifecycle->batch('test', 10, 4096);
+    $records = json_decode($batch, true)['records'];
+    expect(array_column($records, 'reason'))->toBe($change === 'leave' ? [] : ['expired']);
+})->with(['join', 'shorten', 'leave']);

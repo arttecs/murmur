@@ -78,6 +78,19 @@ class ConfigTest extends TestCase
         $this->assertSame(2.0, config('murmur.server.relay_timeout'));
     }
 
+    public function test_rejects_invalid_live_subscription_setting(): void
+    {
+        $previous = getenv('MURMUR_LIVE_SUBSCRIPTIONS');
+        putenv('MURMUR_LIVE_SUBSCRIPTIONS=disabled');
+
+        try {
+            $this->expectExceptionMessage('MURMUR_LIVE_SUBSCRIPTIONS');
+            require __DIR__.'/../../config/murmur.php';
+        } finally {
+            putenv($previous === false ? 'MURMUR_LIVE_SUBSCRIPTIONS' : 'MURMUR_LIVE_SUBSCRIPTIONS='.$previous);
+        }
+    }
+
     public static function settings(): array
     {
         return [
@@ -110,6 +123,14 @@ class ConfigTest extends TestCase
             ['MURMUR_MAX_TOPICS_PER_PUBLISH', '25', 'server.max_topics_per_publish', 25],
             ['MURMUR_MAX_SUBSCRIPTION_BYTES', '4096', 'server.max_subscription_bytes', 4096],
             ['MURMUR_LIVE_SUBSCRIPTIONS', 'false', 'server.live_subscriptions', false],
+            ['MURMUR_LIVE_SUBSCRIPTIONS', 'off', 'server.live_subscriptions', false],
+            ['MURMUR_LIVE_SUBSCRIPTIONS', 'no', 'server.live_subscriptions', false],
+            ['MURMUR_LIVE_SUBSCRIPTIONS', '0', 'server.live_subscriptions', false],
+            ['MURMUR_LIVE_SUBSCRIPTIONS', 'on', 'server.live_subscriptions', true],
+            ['MURMUR_LIVE_SUBSCRIPTIONS', 'yes', 'server.live_subscriptions', true],
+            ['MURMUR_LIVE_SUBSCRIPTIONS', 'true', 'server.live_subscriptions', true],
+            ['MURMUR_LIVE_SUBSCRIPTIONS', '1', 'server.live_subscriptions', true],
+            ['MURMUR_LIVE_SUBSCRIPTIONS', '', 'server.live_subscriptions', true],
             ['MURMUR_SUBSCRIPTION_CHANGES_PER_MINUTE', '30', 'server.subscription_changes_per_minute', 30],
             ['MURMUR_RELAY_TIMEOUT', '0.5', 'server.relay_timeout', 0.5],
             ['MURMUR_MAX_PAYLOAD_BYTES', '32000', 'server.max_payload_bytes', 32000],

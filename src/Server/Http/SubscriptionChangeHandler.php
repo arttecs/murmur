@@ -18,6 +18,7 @@ use Psr\Http\Message\ServerRequestInterface;
 use React\Http\Message\Response;
 use React\Promise\Deferred;
 use React\Promise\PromiseInterface;
+use React\Socket\ConnectionInterface;
 use stdClass;
 use Throwable;
 
@@ -34,29 +35,30 @@ class SubscriptionChangeHandler
     /**
      * Share the server's configuration, authorizer and registry.
      *
-     * @param  Closure(): bool  $accepting
+     * @param  Closure(): bool  $accepting  Whether the server accepts requests.
+     * @param  ServerConfig  $config  Server limits and signing secret.
+     * @param  SubscriptionRegistry  $registry  Locally owned streams.
+     * @param  SubscriptionAuthorizer  $authorizer  Authorizer for requested changes.
+     * @param  ?Metrics  $metrics  Counters for response statuses.
      */
     public function __construct(
-        /** Server limits and signing secret. */
         protected ServerConfig $config,
-        /** Locally owned streams. */
         protected SubscriptionRegistry $registry,
-        /** Authorizer for requested changes. */
         protected SubscriptionAuthorizer $authorizer,
-        /** Whether the server accepts requests. */
         protected Closure $accepting,
-        /** Counters for response statuses. */
         protected ?Metrics $metrics = null,
     ) {}
 
     /**
      * Validate the request before starting authorization.
      */
-    public function __invoke(ServerRequestInterface $request): ResponseInterface|PromiseInterface
+    public function __invoke(ServerRequestInterface $request, ConnectionInterface $client): ResponseInterface|PromiseInterface
     {
         $response = $this->handle($request);
-        $count = function (ResponseInterface $response): ResponseInterface {
-            $this->metrics?->increment('murmur_subscription_changes_total', labels: ['status' => (string) $response->getStatusCode()]);
+        $count = function (ResponseInterface $response) use ($client): ResponseInterface {
+            if ($client->isWritable()) {
+                $this->metrics?->increment('murmur_subscription_changes_total', labels: ['status' => (string) $response->getStatusCode()]);
+            }
 
             return $response;
         };
@@ -80,7 +82,7 @@ class SubscriptionChangeHandler
             : null;
 
         if ($credential === null) {
-            return new Response(401, $headers);
+            return new Response(401, $headers + ['WWW-Authenticate' => 'Bearer']);
         }
 
         if (! ($this->accepting)()) {
@@ -95,11 +97,11 @@ class SubscriptionChangeHandler
             $input = $body === null ? null : json_decode($body);
             $rev = $input instanceof stdClass ? ($input->rev ?? null) : null;
 
-            if (! is_int($rev) || $rev < 1) {
+            if (! is_int($rev) || $rev < 1 || $rev > 9_007_199_254_740_991) {
                 return new Response(400, $headers);
             }
 
-            $subscription = SubscriptionRequest::fromBody($body, $request, $this->config);
+            $subscription = SubscriptionRequest::fromChange($input, $request, $this->config);
             if ($subscription === null) {
                 return new Response(400, $headers);
             }
@@ -108,7 +110,10 @@ class SubscriptionChangeHandler
                 return (new ChangeResult(404, ['error' => 'connection_not_found']))->response($headers);
             }
 
-            return $this->authorize($credential['handle'], $rev, $subscription, $headers);
+            $handle = $credential['handle'];
+            $rejection = $this->registry->admit($handle, $rev, hrtime(true) / 1e9);
+
+            return $rejection?->response($headers) ?? $this->authorize($handle, $rev, $subscription, $headers);
         });
     }
 

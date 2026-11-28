@@ -269,6 +269,14 @@ class ServeCommand extends Command
      */
     public function makeConfig(): ServerConfig
     {
+        $liveSubscriptions = config('murmur.server.live_subscriptions', true);
+        if (is_string($liveSubscriptions) && trim($liveSubscriptions) === '') {
+            $liveSubscriptions = true;
+        }
+
+        $liveSubscriptions = filter_var($liveSubscriptions, FILTER_VALIDATE_BOOL, FILTER_NULL_ON_FAILURE)
+            ?? throw new InvalidArgumentException('The murmur.server.live_subscriptions setting must be a boolean.');
+
         return new ServerConfig(
             secret: (string) config('murmur.secret'),
             host: (string) ($this->option('host') ?? config('murmur.server.host')),
@@ -292,7 +300,7 @@ class ServeCommand extends Command
             maxTopicsPerPublish: (int) config('murmur.server.max_topics_per_publish'),
             publicOrigin: $this->publicOrigin((string) config('murmur.public_url')),
             maxSubscriptionBytes: (int) config('murmur.server.max_subscription_bytes'),
-            liveSubscriptions: (bool) config('murmur.server.live_subscriptions'),
+            liveSubscriptions: $liveSubscriptions,
             subscriptionChangesPerMinute: (int) config('murmur.server.subscription_changes_per_minute'),
             relayTimeoutSeconds: (float) config('murmur.server.relay_timeout'),
         );
