@@ -7,8 +7,10 @@ use Arttecs\Murmur\Server\Presence\MemoryPresenceStore;
 use Arttecs\Murmur\Server\Presence\PresenceFailure;
 use Arttecs\Murmur\Server\Presence\RedisPresenceKeys;
 use Arttecs\Murmur\Server\Presence\RedisPresenceStore;
+use Clue\React\Redis\Client;
 use Clue\React\Redis\Factory;
 use Clue\Redis\Protocol\Model\ErrorReply;
+use Evenement\EventEmitter;
 
 use function React\Async\await;
 
@@ -92,7 +94,7 @@ it('reaps dead entries exactly once and signals an unknown returning node', func
     $new = new RedisPresenceStore($url, $stream, 'new', 100, 2);
     $reaper = new RedisPresenceStore($url, $stream, 'reaper', 100, 2);
     try {
-        expect(await($old->heartbeat()))->toBeFalse();
+        $generation = await($old->heartbeat());
         await($old->join('presence-room', 'old.a', new Member('a', 'original')));
         $before = await($old->join('presence-room', 'old.b', new Member('b')));
         await($redis->zadd($prefix.'nodes', 0, 'old'));
@@ -103,8 +105,9 @@ it('reaps dead entries exactly once and signals an unknown returning node', func
         $after = await($new->join('presence-room', 'new.a', new Member('a')));
         expect(array_column($after->members, 'id'))->toBe(['a']);
         expect($after->members[0]->info)->toBe('original');
-        expect(await($old->heartbeat()))->toBeFalse();
-        expect(await($old->heartbeat()))->toBeTrue();
+        $newGeneration = await($old->heartbeat());
+        expect($newGeneration)->not->toBe($generation);
+        expect(await($old->heartbeat()))->toBe($newGeneration);
 
         $entries = await($redis->xrange($stream, '-', '+'));
         expect(array_map(fn (array $entry) => $entry[1][3], $entries))
@@ -160,13 +163,14 @@ it('rejects a delayed join from a superseded Redis write generation', function (
     $store = new RedisPresenceStore($url, $stream, 'node', 100, 10);
 
     try {
-        await($redis->hset($prefix.'epochs', 'node', 1));
+        await($redis->hset($prefix.'node:node', 'epoch', 1));
         expect(fn () => await($store->join('presence-room', 'node.entry', new Member('stale'))))
             ->toThrow(ErrorReply::class, 'stale presence operation');
         expect(await($redis->xlen($stream)))->toBe(0);
 
         $snapshot = await($store->join('presence-room', 'node.entry', new Member('retried')));
         expect(array_column($snapshot->members, 'id'))->toBe(['retried']);
+        expect(await($redis->hget($prefix.'node:node', 'epoch')))->toBe('1');
     } finally {
         await($store->close());
         $keys = await($redis->keys($prefix.'*'));
@@ -215,5 +219,103 @@ it('serializes concurrent joins and leaves of the same member across Redis nodes
         $keys = await($redis->keys(RedisPresenceKeys::namespace($stream).'*'));
         await($redis->del($stream, ...$keys));
         $redis->close();
+    }
+});
+
+it('indexes a node topic until its final entry and reloads flushed scripts', function () {
+    [$redis, $stream, $url] = redisStream();
+    $prefix = RedisPresenceKeys::namespace($stream);
+    $store = new RedisPresenceStore($url, $stream, 'node', 100, 10);
+    $topic = 'presence-room';
+    try {
+        $a = new Member('a');
+        await($store->join($topic, 'node.a', $a));
+        await($store->join($topic, 'node.b', $a));
+        await($redis->script('FLUSH'));
+        await($store->leave($topic, 'node.a'));
+        expect(await($redis->smembers($prefix.'n:node')))->toBe([$topic]);
+        await($redis->del($stream));
+        expect(await($store->join($topic, 'node.b', $a))->position)->toBeNull();
+        await($store->leave($topic, 'node.b'));
+        expect(await($redis->smembers($prefix.'n:node')))->toBe([]);
+    } finally {
+        await($store->close());
+        $keys = await($redis->keys($prefix.'*'));
+        await($redis->del($stream, ...$keys));
+    }
+});
+
+it('bounds a reap pass, retains the fence, and detects a return after partial reaping', function () {
+    [$redis, $stream, $url] = redisStream();
+    $prefix = RedisPresenceKeys::namespace($stream);
+    $old = new RedisPresenceStore($url, $stream, 'old', 200, 10);
+    $reaper = new RedisPresenceStore($url, $stream, 'reaper', 200, 10);
+
+    try {
+        $before = await($old->heartbeat());
+        for ($i = 1; $i <= 21; $i++) {
+            await($old->join('presence-'.$i, 'old.entry', new Member('old')));
+        }
+        expect(await($redis->hget($prefix.'node:old', 'epoch')))->toBe('0');
+        await($redis->zadd($prefix.'nodes', 0, 'old'));
+        expect(await($reaper->reap()))->toBeTrue();
+        expect(await($redis->scard($prefix.'n:old')))->toBe(1);
+        $returned = await($old->heartbeat());
+        expect($returned)->not->toBe($before);
+        expect(await($reaper->reap()))->toBeFalse();
+        expect(await($redis->scard($prefix.'n:old')))->toBe(1);
+
+        await($redis->zadd($prefix.'nodes', 0, 'old'));
+        expect(await($reaper->reap()))->toBeFalse();
+        expect(await($redis->hget($prefix.'node:old', 'epoch')))->toBe('0');
+        await($old->join('presence-1', 'old.entry', new Member('old')));
+        $rejoined = await($old->heartbeat());
+        expect($rejoined)->not->toBe($returned);
+        expect(await($old->heartbeat()))->toBe($rejoined);
+    } finally {
+        await($old->close());
+        await($reaper->close());
+        $keys = await($redis->keys($prefix.'*'));
+        await($redis->del($stream, ...$keys));
+    }
+});
+
+it('rechecks the lease after obtaining a reap candidate', function () {
+    [$redis, $stream, $url] = redisStream();
+    $prefix = RedisPresenceKeys::namespace($stream);
+    $old = new RedisPresenceStore($url, $stream, 'old', 100, 10);
+    $client = new class((new Factory)->createLazyClient($url), $old) extends EventEmitter implements Client
+    {
+        public function __construct(private Client $client, private RedisPresenceStore $old) {}
+
+        public function __call($command, $args)
+        {
+            return $command === 'srandmember'
+                ? $this->old->heartbeat()->then(fn () => $this->client->{$command}(...$args))
+                : $this->client->{$command}(...$args);
+        }
+
+        public function end()
+        {
+            $this->client->end();
+        }
+
+        public function close()
+        {
+            $this->client->close();
+        }
+    };
+    $reaper = new RedisPresenceStore($url, $stream, 'reaper', 100, 10, connect: fn () => $client);
+    try {
+        await($old->join('presence-room', 'old.entry', new Member('retained')));
+        await($redis->zadd($prefix.'nodes', 0, 'old'));
+        expect(await($reaper->reap()))->toBeFalse();
+        expect(await($redis->xlen($stream)))->toBe(1);
+        expect(await($redis->smembers($prefix.'n:old')))->toBe(['presence-room']);
+    } finally {
+        await($old->close());
+        await($reaper->close());
+        $keys = await($redis->keys($prefix.'*'));
+        await($redis->del($stream, ...$keys));
     }
 });

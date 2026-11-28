@@ -72,12 +72,12 @@ class MemoryPresenceStore implements PresenceStore
 
     public function heartbeat(): PromiseInterface
     {
-        return resolve(true);
+        return resolve('memory');
     }
 
     public function reap(): PromiseInterface
     {
-        return resolve(null);
+        return resolve(false);
     }
 
     public function close(): PromiseInterface

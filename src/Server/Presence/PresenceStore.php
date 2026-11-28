@@ -18,10 +18,10 @@ interface PresenceStore
     /** @return PromiseInterface<void> */
     public function leave(string $topic, string $entry): PromiseInterface;
 
-    /** @return PromiseInterface<bool> */
+    /** @return PromiseInterface<string> */
     public function heartbeat(): PromiseInterface;
 
-    /** @return PromiseInterface<void> */
+    /** @return PromiseInterface<bool> Whether more expired work remains. */
     public function reap(): PromiseInterface;
 
     /** @return PromiseInterface<void> */

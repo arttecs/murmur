@@ -4,6 +4,7 @@ namespace Arttecs\Murmur\Server\Presence;
 
 use Arttecs\Murmur\Server\Auth\Member;
 use Arttecs\Murmur\Server\EventId;
+use Closure;
 use Clue\React\Redis\Client;
 use Clue\React\Redis\Factory;
 use React\EventLoop\Loop;
@@ -22,26 +23,26 @@ use function React\Promise\Timer\timeout;
 class RedisPresenceStore implements PresenceStore
 {
     private const FENCE = <<<'LUA'
-local function fence(nodes, recovering, epochs, node, epoch)
-    local known = redis.call('HGET', epochs, node)
+local function fence(nodes, metadata, node, epoch)
+    local known = redis.call('HGET', metadata, 'epoch')
     if known and tonumber(known) > tonumber(epoch) then
         return false
     end
     if known ~= epoch then
-        redis.call('HSET', epochs, node, epoch)
+        redis.call('HSET', metadata, 'epoch', epoch)
     end
+    redis.call('EXPIRE', metadata, 86400)
     local now = redis.call('TIME')
-    if redis.call('ZADD', nodes, 'NX', now[1] * 1000 + math.floor(now[2] / 1000), node) == 1 then
-        redis.call('SADD', recovering, node)
-    end
+    redis.call('ZADD', nodes, 'NX', now[1] * 1000 + math.floor(now[2] / 1000), node)
     return true
 end
 LUA;
 
+    /** Update entry indexes in O(1), then return the sorted member snapshot. */
     private const JOIN = <<<'LUA'
-local stream, entries, members, counts, topics, nodes, recovering, epochs = unpack(KEYS)
+local stream, entries, members, counts, topics, nodes, metadata, localEntries = unpack(KEYS)
 local topic, entry, id, member, cap, logSize, node, epoch = unpack(ARGV)
-if not fence(nodes, recovering, epochs, node, epoch) then
+if not fence(nodes, metadata, node, epoch) then
     return redis.error_reply('ERR stale presence operation')
 end
 if not redis.call('HGET', entries, entry) then
@@ -55,6 +56,7 @@ if not redis.call('HGET', entries, entry) then
     end
     redis.call('HINCRBY', counts, id, 1)
     redis.call('HSET', entries, entry, id)
+    redis.call('HSET', localEntries, entry, id)
     redis.call('SADD', topics, topic)
 end
 local tail = redis.call('XREVRANGE', stream, '+', '-', 'COUNT', 1)
@@ -70,7 +72,7 @@ LUA;
     private const REMOVE = <<<'LUA'
 local stream, entries, members, counts, topics = unpack(KEYS)
 local topic, entry, node, logSize = unpack(ARGV)
-local prefix = node .. '.'
+local localEntries = KEYS[8]
 local function remove(field, id)
     local count = tonumber(redis.call('HGET', counts, id))
     if count == 1 then
@@ -82,31 +84,31 @@ local function remove(field, id)
         redis.call('HINCRBY', counts, id, -1)
     end
     redis.call('HDEL', entries, field)
+    redis.call('HDEL', localEntries, field)
 end
 LUA;
 
+    /** Remove and unindex one entry in O(1). */
     private const LEAVE = <<<'LUA'
-if not fence(KEYS[6], KEYS[7], KEYS[8], node, ARGV[5]) then
+if not fence(KEYS[6], KEYS[7], node, ARGV[5]) then
     return redis.error_reply('ERR stale presence operation')
 end
-local id = redis.call('HGET', entries, entry)
+local id = redis.call('HGET', localEntries, entry)
 if id then
     remove(entry, id)
 end
-for _, field in ipairs(redis.call('HKEYS', entries)) do
-    if string.sub(field, 1, #prefix) == prefix then
-        return 1
-    end
+if redis.call('HLEN', localEntries) == 0 then
+    redis.call('SREM', topics, topic)
 end
-redis.call('SREM', topics, topic)
 return 1
 LUA;
 
     private const HEARTBEAT = <<<'LUA'
 local now = redis.call('TIME')
-local isNew = redis.call('ZADD', KEYS[1], now[1] * 1000 + math.floor(now[2] / 1000), ARGV[1])
-local interruptedReap = redis.call('SREM', KEYS[2], ARGV[1])
-return isNew == 0 and interruptedReap == 0 and 1 or 0
+redis.call('ZADD', KEYS[1], now[1] * 1000 + math.floor(now[2] / 1000), ARGV[1])
+redis.call('HSETNX', KEYS[2], 'generation', now[1] .. string.format('%06d', tonumber(now[2])))
+redis.call('EXPIRE', KEYS[2], 86400)
+return redis.call('HGET', KEYS[2], 'generation')
 LUA;
 
     private const CANDIDATES = <<<'LUA'
@@ -114,37 +116,41 @@ local now = redis.call('TIME')
 return redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', '(' .. (now[1] * 1000 + math.floor(now[2] / 1000) - 15000), 'LIMIT', 0, 20)
 LUA;
 
+    /** Reap one node-topic in O(entries of that node in that topic). */
     private const REAP = <<<'LUA'
-local nodes, recovering = KEYS[6], KEYS[7]
+local nodes, metadata = KEYS[6], KEYS[7]
 local now = redis.call('TIME')
 local score = redis.call('ZSCORE', nodes, node)
 if not score or tonumber(score) >= now[1] * 1000 + math.floor(now[2] / 1000) - 15000 then
     return 0
 end
-local fields = redis.call('HGETALL', entries)
+local fields = redis.call('HGETALL', localEntries)
 for index = 1, #fields, 2 do
-    if string.sub(fields[index], 1, #prefix) == prefix then
-        remove(fields[index], fields[index + 1])
-    end
+    remove(fields[index], fields[index + 1])
+end
+if #fields > 0 then
+    redis.call('HSETNX', metadata, 'generation', now[1] .. string.format('%06d', tonumber(now[2])))
+    redis.call('HINCRBY', metadata, 'generation', 1)
+    redis.call('EXPIRE', metadata, 86400)
 end
 redis.call('SREM', topics, topic)
 if redis.call('SCARD', topics) == 0 then
     redis.call('ZREM', nodes, node)
-    redis.call('SREM', recovering, node)
-    redis.call('HDEL', KEYS[8], node)
-else
-    redis.call('SADD', recovering, node)
 end
 return 1
 LUA;
 
-    private Client $client;
+    private ?Client $client = null;
+
+    private Closure $connect;
 
     private LoopInterface $loop;
 
     private string $prefix;
 
     private int $epoch = 0;
+
+    private bool $closed = false;
 
     public function __construct(
         string $url,
@@ -154,17 +160,19 @@ LUA;
         private int $maxMembers,
         private int $maxMemberBytes = Member::DEFAULT_MAX_BYTES,
         ?LoopInterface $loop = null,
+        private float $queryTimeout = 2.0,
+        ?Closure $connect = null,
     ) {
         $this->prefix = RedisPresenceKeys::namespace($stream);
         $this->loop = $loop ?? Loop::get();
-        $this->client = (new Factory($this->loop))->createLazyClient($url);
+        $this->connect = $connect ?? fn (): Client => (new Factory($this->loop))->createLazyClient($url);
     }
 
     public function join(string $topic, string $entry, Member $member): PromiseInterface
     {
         return resolve(null)->then(fn () => $this->write(
             self::JOIN,
-            [...$this->keys($topic, $this->node), $this->prefix.'nodes', $this->prefix.'recovering'],
+            $this->keys($topic, $this->node),
             [$topic, $entry, $member->id, json_encode($member->claim($this->maxMemberBytes), JSON_THROW_ON_ERROR), $this->maxMembers, $this->logSize, $this->node],
         ))->then(function (?array $result): PresenceSnapshot|PresenceFailure {
             if ($result === null) {
@@ -174,7 +182,7 @@ LUA;
             [$position, $members] = $result;
 
             return new PresenceSnapshot(array_map(
-                fn (string $member) => Member::fromClaim(json_decode($member, flags: JSON_THROW_ON_ERROR), $this->maxMemberBytes),
+                fn (string $member) => Member::fromJson($member, PHP_INT_MAX),
                 $members,
             ), $position === null ? null : EventId::tryParse($position));
         });
@@ -184,7 +192,7 @@ LUA;
     {
         return $this->write(
             self::REMOVE."\n".self::LEAVE,
-            [...$this->keys($topic, $this->node), $this->prefix.'nodes', $this->prefix.'recovering'],
+            $this->keys($topic, $this->node),
             [$topic, $entry, $this->node, $this->logSize],
         )
             ->then(fn () => null);
@@ -192,7 +200,7 @@ LUA;
 
     public function heartbeat(): PromiseInterface
     {
-        return $this->script(self::HEARTBEAT, [$this->prefix.'nodes', $this->prefix.'recovering'], [$this->node])->then(fn (int $known): bool => $known === 1);
+        return $this->script(self::HEARTBEAT, [$this->prefix.'nodes', $this->prefix.'node:'.$this->node], [$this->node]);
     }
 
     public function reap(): PromiseInterface
@@ -200,14 +208,16 @@ LUA;
         return $this->script(self::CANDIDATES, [$this->prefix.'nodes'])->then(function (array $dead): PromiseInterface {
             $remaining = 20;
 
-            return $this->reapNodes($dead, $remaining);
+            return $this->reapNodes($dead, $remaining)->then(fn () => $dead === [] ? false : $this->script(self::CANDIDATES, [$this->prefix.'nodes'])->then(fn (array $more): bool => $more !== []));
         });
     }
 
     public function close(): PromiseInterface
     {
         return resolve(null)->then(function (): void {
-            $this->client->close();
+            $this->closed = true;
+            $this->client?->close();
+            $this->client = null;
         });
     }
 
@@ -225,7 +235,7 @@ LUA;
                 $pending = resolve(null);
                 foreach ($topics as $topic) {
                     $pending = $pending->then(fn () => $this->script(self::REMOVE."\n".self::REAP,
-                        [...$this->keys($topic, $node), $this->prefix.'nodes', $this->prefix.'recovering', $this->prefix.'epochs'],
+                        $this->keys($topic, $node),
                         [$topic, '', $node, $this->logSize],
                     ));
                 }
@@ -242,6 +252,9 @@ LUA;
             $this->prefix.'m:'.$topic,
             $this->prefix.'c:'.$topic,
             $this->prefix.'n:'.$node,
+            $this->prefix.'nodes',
+            $this->prefix.'node:'.$node,
+            $this->prefix.'entries:'.$node.':'.$topic,
         ];
     }
 
@@ -252,7 +265,7 @@ LUA;
     {
         $epoch = $this->epoch;
 
-        return $this->script(self::FENCE."\n".$script, [...$keys, $this->prefix.'epochs'], [...$args, $epoch])
+        return $this->script(self::FENCE."\n".$script, $keys, [...$args, $epoch])
             ->catch(function (Throwable $error) use ($epoch): never {
                 $this->epoch = max($this->epoch, $epoch + 1);
 
@@ -274,6 +287,22 @@ LUA;
 
     private function query(string $command, string|int ...$args): PromiseInterface
     {
-        return resolve(null)->then(fn () => timeout($this->client->{$command}(...$args), 2, $this->loop));
+        return resolve(null)->then(function () use ($command, $args): PromiseInterface {
+            if ($this->closed) {
+                throw new \RuntimeException('The Redis presence store is closed.');
+            }
+
+            $client = $this->client ??= ($this->connect)();
+
+            return timeout($client->{$command}(...$args), $this->queryTimeout, $this->loop)
+                ->catch(function (Throwable $error) use ($client): never {
+                    if ($this->client === $client && ! str_contains($error->getMessage(), 'NOSCRIPT')) {
+                        $this->client = null;
+                        $client->close();
+                    }
+
+                    throw $error;
+                });
+        });
     }
 }
