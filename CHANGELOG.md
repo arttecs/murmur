@@ -7,9 +7,8 @@ All notable changes to this project are documented in this file. The format is b
 ### Added
 
 - Advertise the heartbeat interval in seconds as `heartbeat` on `murmur.connected`.
-- Reconnect silent JavaScript streams with a heartbeat watchdog and report shared reconnections in `stats().staleReconnects`.
-- Resume the shared JavaScript connection on network recovery and page lifecycle events, including back/forward cache restores and optional suspension while hidden.
-
+- Reconnect silent JavaScript streams with a heartbeat watchdog. Configure it with `heartbeatTimeoutMs` and track shared reconnections in `stats().staleReconnects`.
+- Resume the shared JavaScript connection on network recovery and page lifecycle events, including back/forward cache restores. Set `closeWhenHiddenMs` to suspend while hidden or `lifecycle: false` to disable these signals.
 - Publish one event to multiple topics with `Murmur::publishToTopics()` or a signed HTTP request containing `topics`. Configure the HTTP batch limit with `MURMUR_MAX_TOPICS_PER_PUBLISH` (default 100).
 - Schedule PHP cycle collection with `MURMUR_GC_INTERVAL` and report collected cycles in `murmur_gc_collected_cycles_total`.
 - Configure the listen backlog with `MURMUR_BACKLOG` (default 4096) to handle bursts of connections.
@@ -23,6 +22,8 @@ All notable changes to this project are documented in this file. The format is b
 - Dispatch a `SubscriptionsChanged` event when an active stream changes topics and lifecycle events are enabled.
 
 ### Changed
+
+- Send unnumbered `murmur.heartbeat` events in place of SSE comments before the first event and whenever a heartbeat cannot advance the cursor.
 
 - Batch Laravel broadcasts across distinct channels in one HTTP request or Redis command. A channel listed twice in one broadcast is published once. HTTP publishers split a batch that exceeds the server's topic or payload limit and fall back to individual requests when an older server rejects the batch. Redis publishers need permission for `EVAL` in addition to `XADD`.
 - Spread SSE heartbeat writes across the configured heartbeat interval to reduce event-loop stalls.

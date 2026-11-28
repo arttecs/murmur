@@ -38,13 +38,13 @@ When the server advertises live subscriptions, joins, leaves, and private token 
 
 ## Liveness
 
-Murmur resumes from the last replay cursor when an open stream goes quiet. The watchdog uses twice the server's advertised heartbeat interval plus five seconds. Older servers require an explicit timeout. Heartbeats and other delivered stream events refresh the deadline, including on independent streams opened with `client.stream(url)`. The shared connection reports inactivity retries in `stats().staleReconnects`.
+Murmur resumes from the last replay cursor when an open stream goes quiet. Automatic watchdog timing requires a server that advertises `heartbeat`. The timeout is twice that interval plus five seconds. A numeric `heartbeatTimeoutMs` also enables the watchdog against older servers. Their idle heartbeats are SSE comments, so the client will reconnect idle streams when the timeout elapses. Heartbeats and other delivered stream events refresh the deadline, including on independent streams opened with `client.stream(url)`. The shared connection reports inactivity retries in `stats().staleReconnects`.
 
-When browser lifecycle events are available, the shared connection can retry immediately on network recovery or when the page becomes active. It suspends when the page enters the back/forward cache and resumes on restore, retaining subscriptions and the replay cursor.
+When browser lifecycle events are available, the shared connection can skip the client's retry delay on network recovery or when the page becomes active. Server `Retry-After` delays still apply. It suspends when the page enters the back/forward cache and resumes on restore, retaining subscriptions and the replay cursor.
 
 | Option | Default | Behavior |
 | --- | --- | --- |
-| `heartbeatTimeoutMs` | Derived from the server heartbeat | Set a positive timeout in milliseconds or use `false` to disable the watchdog. |
+| `heartbeatTimeoutMs` | Derived from the server heartbeat | Set a positive timeout in milliseconds or use `false` to disable all staleness-based reconnects. |
 | `closeWhenHiddenMs` | `false` | Set a positive delay in milliseconds to suspend the shared connection while hidden and resume when visible. |
 | `lifecycle` | Enabled | Set to `false` to disable browser network and page lifecycle handling. |
 
