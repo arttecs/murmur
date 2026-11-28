@@ -119,3 +119,23 @@ it('reaps dead entries exactly once and signals an unknown returning node', func
         $redis->close();
     }
 });
+
+it('uses the same Redis Cluster slot as the stream', function () {
+    $url = getenv('MURMUR_TEST_REDIS_URL') ?: 'redis://127.0.0.1:6379';
+    $redis = (new Factory)->createLazyClient($url);
+    try {
+        foreach (['murmur:events', 'app:{murmur}:events', 'x{a}{b}', 'app_murmur:events'] as $stream) {
+            $slot = await(\React\Promise\Timer\timeout($redis->cluster('KEYSLOT', $stream), 2));
+            $presenceSlot = await($redis->cluster('KEYSLOT', RedisPresenceKeys::namespace($stream).'nodes'));
+            expect($presenceSlot)->toBe($slot);
+        }
+    } catch (Throwable $error) {
+        if (! str_contains($error->getMessage(), 'cluster support disabled') && ! str_contains($error->getMessage(), 'unknown command') && getenv('CI') !== false) {
+            throw $error;
+        }
+
+        $this->markTestSkipped('Redis Cluster KEYSLOT is unavailable.');
+    } finally {
+        $redis->close();
+    }
+});

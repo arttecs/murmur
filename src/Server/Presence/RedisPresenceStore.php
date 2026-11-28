@@ -22,7 +22,7 @@ use function React\Promise\Timer\timeout;
 class RedisPresenceStore implements PresenceStore
 {
     private const JOIN = <<<'LUA'
-local stream, entries, members, counts, topics, nodes = unpack(KEYS)
+local stream, entries, members, counts, topics, nodes, recovering = unpack(KEYS)
 local topic, entry, id, member, cap, logSize, node = unpack(ARGV)
 if not redis.call('HGET', entries, entry) then
     local count = redis.call('HGET', counts, id)
@@ -37,7 +37,9 @@ if not redis.call('HGET', entries, entry) then
     redis.call('HSET', entries, entry, id)
     redis.call('SADD', topics, topic)
     local now = redis.call('TIME')
-    redis.call('ZADD', nodes, 'NX', now[1] * 1000 + math.floor(now[2] / 1000), node)
+    if redis.call('ZADD', nodes, 'NX', now[1] * 1000 + math.floor(now[2] / 1000), node) == 1 then
+        redis.call('SADD', recovering, node)
+    end
 end
 local tail = redis.call('XREVRANGE', stream, '+', '-', 'COUNT', 1)
 local snapshot = redis.call('HVALS', members)
@@ -140,7 +142,7 @@ LUA;
     {
         return resolve(null)->then(fn () => $this->script(
             self::JOIN,
-            [...$this->keys($topic, $this->node), $this->prefix.'nodes'],
+            [...$this->keys($topic, $this->node), $this->prefix.'nodes', $this->prefix.'recovering'],
             [$topic, $entry, $member->id, json_encode($member->claim($this->maxMemberBytes), JSON_THROW_ON_ERROR), $this->maxMembers, $this->logSize, $this->node],
         ))->then(function (?array $result): PresenceSnapshot|PresenceFailure {
             if ($result === null) {

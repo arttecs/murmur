@@ -28,6 +28,7 @@ class MemoryPresenceStore implements PresenceStore
     {
         return resolve(null)->then(function () use ($topic, $entry, $member): PresenceSnapshot|PresenceFailure {
             if (! isset($this->entries[$topic][$entry])) {
+                $claim = $member->claim($this->maxMemberBytes);
                 $id = $member->id;
                 $isNew = ! isset($this->members[$topic][$id]);
 
@@ -35,7 +36,7 @@ class MemoryPresenceStore implements PresenceStore
                     return PresenceFailure::Full;
                 }
 
-                $event = $isNew ? new Event($topic, 'murmur.presence.joined', $member->claim($this->maxMemberBytes)) : null;
+                $event = $isNew ? new Event($topic, 'murmur.presence.joined', $claim) : null;
                 $this->entries[$topic][$entry] = $id;
                 $this->members[$topic][$id] ??= ['member' => $member, 'count' => 0];
                 $this->members[$topic][$id]['count']++;
