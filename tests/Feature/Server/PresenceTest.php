@@ -138,7 +138,7 @@ it('adds and removes presence through a live change and sends a snapshot only to
     expect($observer->next()['event'])->toBe('murmur.presence.left');
 });
 
-it('removes an entry when its pending join resolves after the stream closed', function () {
+it('removes an entry when its pending join resolves after the topic was dropped', function (bool $close) {
     $log = new MemoryEventLog;
     $ready = new Deferred;
     $store = new class($log, $ready) extends MemoryPresenceStore
@@ -159,14 +159,29 @@ it('removes an entry when its pending join resolves after the stream closed', fu
     $observer = openPresence($h, 'observer');
     presenceFrame($observer, 'members');
     presenceFrame($observer, 'joined');
-    $pending = openPresence($h, 'pending');
-    $pending->close();
-    $h->pollHealth(1);
+    $token = (new TokenIssuer('test-secret-with-at-least-32-bytes'))->issue(['presence-room'], 60, ['id' => 'pending']);
+    $pending = SseReader::open($h->url("/sse?topics=news,presence-room&token={$token}"));
+    $pending->next();
+    $control = json_decode($pending->next()['data'], true)['control'];
+    $pending->attached();
+
+    if ($close) {
+        $pending->close();
+        $h->pollHealth(1);
+    } else {
+        $response = await((new Browser)->post(
+            $h->url('/sse/subscriptions'),
+            ['Authorization' => 'Bearer '.$control],
+            '{"rev":1,"topics":["news"]}',
+        ));
+        expect($response->getStatusCode())->toBe(200);
+    }
+
     $ready->resolve(null);
 
     expect($observer->next()['event'])->toBe('murmur.presence.joined')
         ->and($observer->next()['event'])->toBe('murmur.presence.left');
-});
+})->with(['closed stream' => [true], 'live change' => [false]]);
 
 it('sends an unavailable frame and retries to a fresh snapshot', function () {
     $log = new MemoryEventLog;

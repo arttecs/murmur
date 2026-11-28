@@ -6,6 +6,7 @@ use Arttecs\Murmur\Contracts\EventLog;
 use Arttecs\Murmur\Server\ErrorReporter;
 use Arttecs\Murmur\Server\Event;
 use Arttecs\Murmur\Server\EventId;
+use Arttecs\Murmur\Server\Presence\RedisPresenceStore;
 use Arttecs\Murmur\Server\Replay;
 use Arttecs\Murmur\Server\Topic;
 use Clue\React\Redis\Client;
@@ -135,6 +136,14 @@ class RedisEventLog implements EventLog
         $factory = new Factory($this->loop);
         $this->reader = $factory->createLazyClient($redisUrl);
         $this->replay = $factory->createLazyClient($redisUrl);
+    }
+
+    /**
+     * Make the write-side presence store for this stream on a dedicated client.
+     */
+    public function presenceStore(string $node, int $maxMembers, int $maxMemberBytes): RedisPresenceStore
+    {
+        return new RedisPresenceStore($this->redisUrl, $this->streamKey, $node, $this->maxLength, $maxMembers, $maxMemberBytes, $this->loop);
     }
 
     /**
