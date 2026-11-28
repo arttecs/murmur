@@ -689,3 +689,24 @@ it('keeps server coverage for an existing private topic during tokenless changes
   await vi.waitFor(() => expect(delivered).toHaveBeenCalledExactlyOnceWith('covered'), waitOptions)
   expect(m.stats().connections).toBe(1)
 })
+
+it('reconnects a silent real-server stream and replays from its cursor', async () => {
+  const streamFetch = vi.fn<typeof fetch>((input, init) => fetch(input, init))
+  const m = new Murmur({
+    url: murmur.address + '/sse',
+    transport: 'fetch',
+    streamFetch,
+    heartbeatTimeoutMs: 500,
+    retryMs: 10,
+    retryJitter: 0,
+  })
+  clients.push(m)
+  const received = vi.fn()
+  m.channel('watchdog').listen('.news', received)
+  await vi.waitFor(() => expect(m.stats().connected).toBe(true), waitOptions)
+  const id = await publish(murmur.address, 'watchdog', 'news', { value: 1 })
+  await vi.waitFor(() => expect(m.stats().lastEventId).toBe(id), waitOptions)
+  await vi.waitFor(() => expect(m.stats()).toMatchObject({ connections: 2, staleReconnects: 1 }), waitOptions)
+  expect(new Headers(streamFetch.mock.calls[1]![1]?.headers).get('Last-Event-ID')).toBe(id)
+  expect(received).toHaveBeenCalledOnce()
+})

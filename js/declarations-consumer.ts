@@ -9,3 +9,11 @@ export function verifyLiveSubscriptionTypes(options: Murmur.MurmurOptions, clien
   const { subscriptionChanges, subscriptionFallbacks } = client.stats()
   return subscriptionChanges + subscriptionFallbacks
 }
+
+/** Uses the liveness configuration and counter through the published declarations. */
+export function verifyLivenessTypes(options: Echo.MurmurConnectorOptions, client: Murmur.Murmur): number {
+  options.heartbeatTimeoutMs = 15_000
+  options.closeWhenHiddenMs = false
+  options.lifecycle = false
+  return client.stats().staleReconnects
+}

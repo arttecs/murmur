@@ -39,6 +39,10 @@ type Connection = {
   source: StreamSource
   /** Whether the source has opened. */
   opened: boolean
+  /** The wall-clock time of the last received activity. */
+  lastActivity: number
+  /** The advertised heartbeat interval, in milliseconds. */
+  heartbeatMs?: number
   /** Whether the server has acknowledged attachment. */
   attached: boolean
   /** Whether an event advanced the cursor before attachment. */
@@ -124,6 +128,9 @@ export class Transport {
   /** The time scheduled for the next attempt. */
   protected retryTimer?: ReturnType<typeof setTimeout>
 
+  /** The active stream's inactivity deadline. */
+  protected watchdog?: ReturnType<typeof setTimeout>
+
   /** The number of failures since the last attach marker. */
   protected failures = 0
 
@@ -143,6 +150,8 @@ export class Transport {
       url: string, status: number | undefined, code: string | undefined, kind: StreamKind, openingThrew: boolean,
     ) => void | 'switch' | 'stop',
     protected readonly initialCursor?: string,
+    protected readonly heartbeatTimeoutMs?: number | false,
+    protected readonly onStale?: () => void,
   ) {}
 
   /** Reports whether the active source has opened. */
@@ -159,6 +168,20 @@ export class Transport {
   public connect(): void {
     this.close()
     void this.open()
+  }
+
+  /** Checks elapsed time and bypasses backoff when connectivity may have returned. */
+  public wake(online: boolean): void {
+    const connection = this.connection
+    if (connection?.opened) {
+      const timeout = online ? this.onlineTimeout(connection) : this.watchdogTimeout(connection)
+      if (timeout !== undefined && Date.now() - connection.lastActivity >= timeout) {
+        this.failStale()
+      }
+    }
+    if (this.retryTimer !== undefined) {
+      this.connect()
+    }
   }
 
   /** Updates named listeners on the active connection and future attempts. */
@@ -197,6 +220,8 @@ export class Transport {
   /** Stops the active connection and removes its listeners. */
   public close(): void {
     this.cancelPending()
+    clearTimeout(this.watchdog)
+    this.watchdog = undefined
     const connection = this.connection
     if (!connection) {
       return
@@ -247,11 +272,13 @@ export class Transport {
     const connection: Connection = {
       source,
       opened: false,
+      lastActivity: 0,
       attached: false,
       replayed: false,
       open: event => {
         if (this.connection === connection && !isMessage(event)) {
           connection.opened = true
+          this.recordActivity(connection)
           this.onStatus('connected', connection.attached || connection.replayed, kind)
         }
       },
@@ -327,8 +354,68 @@ export class Transport {
     this.onStatus('disconnected', madeProgress)
   }
 
+  /** Reads the optional heartbeat interval from the server announcement. */
+  protected readHeartbeat(data: string): number | undefined {
+    try {
+      const announcement = JSON.parse(data)
+      const interval = announcement?.heartbeat
+      if (typeof interval === 'number' && interval > 0 && Number.isFinite(interval * 2000)) {
+        return interval * 1000
+      }
+    } catch {
+      return undefined
+    }
+    return undefined
+  }
+
+  /** Allows one advertised interval plus five seconds on network recovery. */
+  protected onlineTimeout(connection: Connection): number | undefined {
+    return connection.heartbeatMs === undefined ? undefined : connection.heartbeatMs + 5000
+  }
+
+  /** Resolves the inactivity timeout for the current stream. */
+  protected watchdogTimeout(connection: Connection): number | undefined {
+    if (this.heartbeatTimeoutMs !== undefined) {
+      return this.heartbeatTimeoutMs === false ? undefined : this.heartbeatTimeoutMs
+    }
+    return connection.heartbeatMs === undefined ? undefined : connection.heartbeatMs * 2 + 5000
+  }
+
+  /** Refreshes the inactivity deadline for an open stream. */
+  protected recordActivity(connection: Connection): void {
+    connection.lastActivity = Date.now()
+    clearTimeout(this.watchdog)
+    this.watchdog = undefined
+    const timeout = this.watchdogTimeout(connection)
+    if (connection.opened && timeout !== undefined) {
+      this.scheduleWatchdog(connection.lastActivity + timeout, timeout)
+    }
+  }
+
+  /** Rechecks the deadline when the platform timer wakes. */
+  protected scheduleWatchdog(deadline: number, delay: number): void {
+    this.watchdog = setTimeout(() => {
+      const remaining = deadline - Date.now()
+      if (remaining > 0) {
+        this.scheduleWatchdog(deadline, remaining)
+      } else {
+        this.failStale()
+      }
+    }, Math.min(delay, 2_147_483_647))
+  }
+
+  /** Treats inactivity as an ordinary retryable stream failure. */
+  protected failStale(): void {
+    this.onStale?.()
+    this.handleFailure()
+  }
+
   /** Captures the resume cursor and dispatches named stream data. */
   protected receive(connection: Connection, event: string, data: string, lastEventId: unknown): void {
+    if (event === 'murmur.connected') {
+      connection.heartbeatMs = this.readHeartbeat(data)
+    }
+    this.recordActivity(connection)
     const id = typeof lastEventId === 'string' && eventIdPattern.test(lastEventId) ? lastEventId : undefined
     if (event === 'murmur.heartbeat') {
       if (connection.attached && id !== undefined) {

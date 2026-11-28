@@ -67,6 +67,15 @@ export interface MurmurOptions extends Partial<RetryOptions> {
   /** The EventSource constructor used for streaming. */
   EventSource?: typeof EventSource
 
+  /** Overrides the inactivity timeout in milliseconds, or disables the watchdog. */
+  heartbeatTimeoutMs?: number | false
+
+  /** Suspends the shared connection after this many milliseconds hidden. */
+  closeWhenHiddenMs?: number | false
+
+  /** Disables browser network and page lifecycle handling. */
+  lifecycle?: false
+
   /** Sends browser credentials on channel and stream connections. */
   withCredentials?: boolean
 }
@@ -81,6 +90,9 @@ export interface MurmurStats {
 
   /** The number of failed shared connection attempts and unexpected drops. */
   disconnections: number
+
+  /** The number of shared reconnects triggered by inactivity. */
+  staleReconnects: number
 
   /** The number of data events passed to the shared channel dispatch. */
   events: number
@@ -226,6 +238,7 @@ export class Murmur {
   protected readonly counts = {
     connections: 0,
     disconnections: 0,
+    staleReconnects: 0,
     events: 0,
     gaps: 0,
     tokenRequests: 0,
@@ -271,6 +284,15 @@ export class Murmur {
 
   /** Whether a channel change has queued a connection update. */
   protected connectionQueued = false
+
+  /** Removes browser listeners installed for this client. */
+  protected removeLifecycleListeners?: () => void
+
+  /** The pending suspension after the document became hidden. */
+  protected hiddenTimer?: ReturnType<typeof setTimeout>
+
+  /** Whether the shared stream is suspended by the page lifecycle. */
+  protected suspended?: 'hidden' | 'cached'
 
   /** Whether the client has been permanently closed. */
   protected closed = false
@@ -360,6 +382,12 @@ export class Murmur {
       retryJitter: options.retryJitter ?? 0.25,
     }
     validateRetryOptions(this.retryOptions)
+    for (const name of ['heartbeatTimeoutMs', 'closeWhenHiddenMs'] as const) {
+      const value = options[name]
+      if (value !== undefined && value !== false && (!Number.isFinite(value) || value <= 0)) {
+        throw new RangeError(name + ' must be finite and greater than zero')
+      }
+    }
 
     this.tokenRefreshMarginSeconds = options.tokenRefreshMarginSeconds ?? 30
     if (!Number.isFinite(this.tokenRefreshMarginSeconds) || this.tokenRefreshMarginSeconds < 0) {
@@ -399,7 +427,13 @@ export class Murmur {
         this.emit(event)
       },
       (url, status, code, kind, openingThrew) => this.handlePreOpenError(url, status, code, kind, openingThrew),
+      undefined,
+      options.heartbeatTimeoutMs,
+      () => { this.counts.staleReconnects++ },
     )
+    if (options.lifecycle !== false) {
+      this.listenForLifecycle()
+    }
   }
 
   /** Joins a public channel. */
@@ -431,6 +465,7 @@ export class Murmur {
       retryOptions,
       maxFailures,
       closed => { this.streams.delete(closed) },
+      this.options.heartbeatTimeoutMs,
     )
     if (this.closed) {
       stream.close()
@@ -537,6 +572,10 @@ export class Murmur {
   /** Closes channels and streams and cancels outstanding connection attempts. */
   public close(): void {
     this.closed = true
+    this.removeLifecycleListeners?.()
+    this.removeLifecycleListeners = undefined
+    clearTimeout(this.hiddenTimer)
+    this.hiddenTimer = undefined
     this.resetLiveSession()
     this.transport.close()
     for (const stream of this.streams) {
@@ -599,11 +638,94 @@ export class Murmur {
     this.connectionQueued = true
     queueMicrotask(() => {
       this.connectionQueued = false
-      if (!this.closed && this.channels.size > 0) {
+      if (!this.closed && !this.suspended && this.channels.size > 0) {
         this.transport.connect()
         this.reportPreparation('connecting')
       }
     })
+  }
+
+  /** Installs browser signals where their event targets are available. */
+  protected listenForLifecycle(): void {
+    const document = globalThis.document
+    const removals: (() => void)[] = []
+    const listen = (target: Pick<EventTarget, 'addEventListener' | 'removeEventListener'> | undefined,
+      event: string, handler: EventListener): void => {
+      if (typeof target?.addEventListener === 'function' && typeof target.removeEventListener === 'function') {
+        target.addEventListener(event, handler)
+        removals.push(() => target.removeEventListener(event, handler))
+      }
+    }
+    const wake = (online = false) => {
+      if (!this.suspended) {
+        this.transport.wake(online)
+      }
+    }
+    listen(globalThis, 'online', () => wake(true))
+    listen(globalThis, 'pagehide', event => {
+      if ('persisted' in event && event.persisted === true) {
+        this.suspendConnection('cached')
+      }
+    })
+    listen(globalThis, 'pageshow', event => {
+      if (this.suspended === 'cached' && 'persisted' in event && event.persisted === true) {
+        this.resumeConnection()
+      }
+      wake()
+    })
+    listen(document, 'resume', () => wake())
+    listen(document, 'visibilitychange', () => {
+      clearTimeout(this.hiddenTimer)
+      this.hiddenTimer = undefined
+      if (document.visibilityState === 'visible') {
+        if (this.suspended === 'hidden') {
+          this.resumeConnection()
+        }
+        wake()
+      } else if (document.visibilityState === 'hidden' && typeof this.options.closeWhenHiddenMs === 'number') {
+        this.scheduleHiddenClose(Date.now() + this.options.closeWhenHiddenMs)
+      }
+    })
+    this.removeLifecycleListeners = () => {
+      for (const remove of removals) {
+        remove()
+      }
+    }
+  }
+
+  /** Suspends the connection after the document's hidden deadline. */
+  protected scheduleHiddenClose(deadline: number): void {
+    this.hiddenTimer = setTimeout(() => {
+      this.hiddenTimer = undefined
+      if (Date.now() < deadline) {
+        this.scheduleHiddenClose(deadline)
+      } else if (!this.suspended) {
+        this.suspendConnection('hidden')
+      }
+    }, Math.min(deadline - Date.now(), 2_147_483_647))
+  }
+
+  /** Stops the active attempt while retaining subscriptions and its replay cursor. */
+  protected suspendConnection(reason: 'hidden' | 'cached'): void {
+    const wasConnected = this.transport.connected
+    this.suspended = reason
+    clearTimeout(this.hiddenTimer)
+    this.hiddenTimer = undefined
+    this.transport.close()
+    this.resetLiveSession()
+    this.capabilities.clear()
+    this.openTransport = undefined
+    this.attemptSubscriptions = []
+    if (wasConnected) {
+      this.emit('disconnected')
+    }
+    this.reportPreparation('disconnected')
+  }
+
+  /** Reopens the shared connection when the page resumes. */
+  protected resumeConnection(): void {
+    this.suspended = undefined
+    this.scheduleConnection()
   }
 
   /** Invalidates control work before the stream is replaced or closed. */

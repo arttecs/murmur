@@ -34,6 +34,7 @@ export class MurmurStream {
     retryOptions: RetryOptions,
     maxFailures: number,
     onClose: (stream: MurmurStream) => void,
+    heartbeatTimeoutMs?: number | false,
   ) {
     this.onClose = onClose
     let stalledAttempts = 0
@@ -51,6 +52,7 @@ export class MurmurStream {
       },
       undefined,
       readRequestedCursor(url),
+      heartbeatTimeoutMs,
     )
     this.transport.setEvents(new Set(['murmur.end']))
     this.transport.connect()
