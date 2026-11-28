@@ -9,7 +9,7 @@ All notable changes to this project are documented in this file. The format is b
 - Advertise the heartbeat interval in seconds as `heartbeat` on `murmur.connected`.
 - Reconnect silent JavaScript streams with a heartbeat watchdog. Configure it with `heartbeatTimeoutMs` and track shared reconnections in `stats().staleReconnects`.
 - Resume the shared JavaScript connection on network recovery and page lifecycle events, including back/forward cache restores. Set `closeWhenHiddenMs` to suspend while hidden or `lifecycle: false` to disable these signals.
-- Run multiple SSE server processes on one port with `murmur:serve --workers=N` or `MURMUR_WORKERS` (default 1). Multiple workers require a shared event log, and server limits apply per process.
+- Run multiple SSE server processes on one port with `murmur:serve --workers=N` or `MURMUR_WORKERS` (default 1). Multiple workers require a shared event log, and server limits apply per process. The supervisor reserves the listening address, restarts failed workers, and exits with an error if none becomes ready within 60 seconds of an outage.
 - Publish one event to multiple topics with `Murmur::publishToTopics()` or a signed HTTP request containing `topics`. Configure the HTTP batch limit with `MURMUR_MAX_TOPICS_PER_PUBLISH` (default 100).
 - Schedule PHP cycle collection with `MURMUR_GC_INTERVAL` and report collected cycles in `murmur_gc_collected_cycles_total`.
 - Configure the listen backlog with `MURMUR_BACKLOG` (default 4096) to handle bursts of connections.

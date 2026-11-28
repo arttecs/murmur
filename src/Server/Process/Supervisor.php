@@ -7,46 +7,109 @@ use Closure;
 use React\ChildProcess\Process;
 use React\EventLoop\LoopInterface;
 use React\EventLoop\TimerInterface;
+use React\Socket\SocketServer;
 use RuntimeException;
+use Throwable;
 
 /**
  * Manage the server processes sharing the listening address.
  *
  * @internal
  */
-final class Supervisor
+class Supervisor
 {
+    /** Seconds allowed for each new child to become ready. */
+    protected const READY_TIMEOUT = 30;
+
+    /** Seconds without a ready worker before the supervisor fails. */
+    protected const OUTAGE_TIMEOUT = 60;
+
+    /** @var array<int, TimerInterface> Readiness timers keyed by worker index. */
+    protected array $readiness = [];
+
+    /** @var array<int, string> Exit reasons reaped directly by the supervisor, keyed by PID. */
+    protected array $reaped = [];
+
+    /** The deadline for an uninterrupted period without any ready workers. */
+    protected ?TimerInterface $outage = null;
+
     /** @var array<int, Process> */
-    private array $children = [];
+    protected array $children = [];
 
     /** @var array<int, TimerInterface> */
-    private array $restarts = [];
+    protected array $restarts = [];
 
     /** @var array<int, int> */
-    private array $backoff = [];
+    protected array $backoff = [];
 
-    /** @var array<int, true> */
-    private array $ready = [];
+    /** @var array<int, int> Monotonic readiness timestamps keyed by worker index. */
+    protected array $ready = [];
 
-    private bool $started = false;
+    /** Whether all workers have become ready together. */
+    protected bool $started = false;
 
-    private bool $stopping = false;
+    /** Whether shutdown has started. */
+    protected bool $stopping = false;
 
-    private bool $failed = false;
+    /** Whether the supervisor must exit with a failure status. */
+    protected bool $failed = false;
 
-    private ?TimerInterface $deadline = null;
+    /** The deadline for graceful shutdown. */
+    protected ?TimerInterface $deadline = null;
 
+    /** Configure the worker group, callbacks, and supervision deadlines. */
     public function __construct(
-        private LoopInterface $loop,
-        private int $count,
-        private float $grace,
-        private string $command,
-        private Closure $listening,
-        private Closure $reportRestart,
-        private Closure $reportFailure,
+        protected LoopInterface $loop,
+        protected int $count,
+        protected float $grace,
+        protected string $command,
+        protected Closure $listening,
+        protected Closure $reportRestart,
+        protected Closure $reportFailure,
+        protected string $address,
+        protected float $readyTimeout = self::READY_TIMEOUT,
+        protected float $outageTimeout = self::OUTAGE_TIMEOUT,
+        protected ?Closure $notice = null,
     ) {}
 
+    /** Reserve the address and supervise its worker processes. */
     public function run(): int
+    {
+        $lock = @fopen(sys_get_temp_dir().'/murmur-'.hash('sha256', $this->address).'.lock', 'ce');
+        if ($lock === false) {
+            $this->report($this->reportFailure, "Murmur could not open the supervisor lock for {$this->address}.");
+
+            return 1;
+        }
+
+        try {
+            if (! flock($lock, LOCK_EX | LOCK_NB)) {
+                $this->report($this->reportFailure, "Another Murmur supervisor holds the lock for {$this->address}.");
+
+                return 1;
+            }
+
+            try {
+                $probe = new SocketServer($this->address, ['tcp' => ['so_reuseport' => false]], $this->loop);
+                $probe->close();
+            } catch (RuntimeException $error) {
+                $this->report($this->reportFailure, $error->getMessage());
+
+                return 1;
+            }
+
+            if ($this->notice !== null) {
+                $this->report($this->notice);
+            }
+
+            return $this->supervise();
+        } finally {
+            fclose($lock);
+        }
+    }
+
+    /** Run the monitor and clean up all children and timers when it stops. */
+    protected function supervise(): int
     {
         $stop = fn () => $this->loop->futureTick($this->shutdown(...));
 
@@ -68,6 +131,7 @@ final class Supervisor
             }
         } finally {
             $monitor->cancel();
+            $this->cancelOutage();
 
             foreach ([SIGTERM, SIGINT] as $signal) {
                 $this->loop->removeSignal($signal, $stop);
@@ -77,7 +141,7 @@ final class Supervisor
                 $this->loop->cancelTimer($this->deadline);
             }
 
-            foreach ($this->restarts as $timer) {
+            foreach (array_merge($this->restarts, $this->readiness) as $timer) {
                 $this->loop->cancelTimer($timer);
             }
 
@@ -94,7 +158,8 @@ final class Supervisor
         return $this->failed ? 1 : 0;
     }
 
-    private function launch(int $index): bool
+    /** Launch a worker and monitor its readiness and exit. */
+    protected function launch(int $index): bool
     {
         try {
             $process = new Process('exec '.$this->command.' --internal-worker='.$index, null, null, [
@@ -114,23 +179,34 @@ final class Supervisor
         }
 
         $this->children[$index] = $process;
-        $startedAt = hrtime(true);
+        $pid = $process->getPid();
+        $failure = null;
+        $kill = static function (string $reason) use ($process, &$failure): void {
+            $failure ??= $reason;
+            $process->terminate(SIGKILL);
+        };
+        $this->readiness[$index] = $this->loop->addTimer($this->readyTimeout, fn () => $kill('readiness deadline expired'));
         $channel = new Channel($process->pipes[Channel::OUTPUT], $process->pipes[Channel::INPUT]);
-        $channel->receive(function (array $message) use ($index): void {
-            if ($this->stopping || $this->started || ($message['type'] ?? null) !== 'ready'
+        $channel->receive(function (array $message) use ($index, &$failure): void {
+            if ($this->stopping || $failure !== null || isset($this->ready[$index]) || ($message['type'] ?? null) !== 'ready'
                 || ! is_string($message['address'] ?? null)) {
                 return;
             }
 
-            $this->ready[$index] = true;
-            if (count($this->ready) === $this->count) {
+            $this->cancelReadiness($index);
+            $this->ready[$index] = hrtime(true);
+            $this->cancelOutage();
+            if (! $this->started && count($this->ready) === $this->count) {
                 $this->started = true;
-                ($this->listening)($message['address'], $this->count);
+                $this->report($this->listening, $message['address'], $this->count);
             }
-        });
+        }, fn () => $kill('oversized channel message'));
 
-        $process->on('exit', function (?int $code, ?int $signal) use ($index, $startedAt): void {
-            unset($this->children[$index], $this->ready[$index]);
+        $process->on('exit', function (?int $code, ?int $signal) use ($index, $pid, &$failure): void {
+            $readyAt = $this->ready[$index] ?? null;
+            $status = $failure ?? $this->reaped[$pid] ?? ($signal === null ? 'exit code '.($code ?? 'unknown') : "signal {$signal}");
+            unset($this->children[$index], $this->ready[$index], $this->reaped[$pid]);
+            $this->cancelReadiness($index);
 
             if ($this->stopping) {
                 if ($this->children === []) {
@@ -140,15 +216,20 @@ final class Supervisor
                 return;
             }
 
-            $status = $signal === null ? 'exit code '.($code ?? 'unknown') : "signal {$signal}";
             if (! $this->started) {
                 $this->fail($index, $status);
 
                 return;
             }
 
-            if (hrtime(true) - $startedAt >= 60_000_000_000) {
-                unset($this->backoff[$index]);
+            $this->resetBackoff($index, $readyAt);
+            if ($this->ready === [] && $this->outage === null) {
+                $this->outage = $this->loop->addTimer($this->outageTimeout, function (): void {
+                    $this->outage = null;
+                    $this->failed = true;
+                    $this->report($this->reportFailure, "No Murmur server worker has been ready for {$this->outageTimeout} seconds.");
+                    $this->shutdown();
+                });
             }
 
             $this->restart($index, $status);
@@ -160,8 +241,12 @@ final class Supervisor
     /**
      * Reap exited processes even when a descendant inherited the output pipe.
      */
-    private function pollExitedChildren(): void
+    protected function pollExitedChildren(): void
     {
+        if (getmypid() === 1) {
+            $this->reapChildren();
+        }
+
         foreach ($this->children as $process) {
             if (! $process->isRunning()) {
                 $this->loop->futureTick($process->pipes[Channel::OUTPUT]->close(...));
@@ -169,18 +254,73 @@ final class Supervisor
         }
     }
 
-    private function fail(int $index, string $reason): void
+    /** Reap adopted children as PID 1 and retain statuses for tracked workers. */
+    protected function reapChildren(): void
+    {
+        $pids = array_map(static fn (Process $process) => $process->getPid(), $this->children);
+        while (($pid = pcntl_waitpid(-1, $status, WNOHANG)) > 0) {
+            if (in_array($pid, $pids, true)) {
+                $this->reaped[$pid] = pcntl_wifsignaled($status)
+                    ? 'signal '.pcntl_wtermsig($status)
+                    : 'exit code '.pcntl_wexitstatus($status);
+            }
+        }
+    }
+
+    /** Cancel the deadline for a particular launch. */
+    protected function cancelReadiness(int $index): void
+    {
+        if (isset($this->readiness[$index])) {
+            $this->loop->cancelTimer($this->readiness[$index]);
+            unset($this->readiness[$index]);
+        }
+    }
+
+    /** Cancel the outage deadline when readiness returns or shutdown starts. */
+    protected function cancelOutage(): void
+    {
+        if ($this->outage !== null) {
+            $this->loop->cancelTimer($this->outage);
+            $this->outage = null;
+        }
+    }
+
+    /** Forget previous crashes after a worker has served for a minute. */
+    protected function resetBackoff(int $index, ?int $readyAt): void
+    {
+        if ($readyAt !== null && hrtime(true) - $readyAt >= 60_000_000_000) {
+            unset($this->backoff[$index]);
+        }
+    }
+
+    /** Run an output callback without letting a failing handler stop supervision. */
+    protected function report(Closure $callback, mixed ...$arguments): void
+    {
+        try {
+            $callback(...$arguments);
+        } catch (Throwable $error) {
+            error_log($arguments[0] ?? $error->getMessage());
+        }
+    }
+
+    /** Report an initial worker failure and stop its siblings. */
+    protected function fail(int $index, string $reason): void
     {
         $this->failed = true;
-        ($this->reportFailure)("Murmur server worker {$index} exited during startup ({$reason}).");
+        $this->report($this->reportFailure, "Murmur server worker {$index} exited during startup ({$reason}).");
         $this->shutdown();
     }
 
-    private function restart(int $index, string $reason): void
+    /** Schedule a replacement with exponential backoff. */
+    protected function restart(int $index, string $reason): void
     {
+        if ($this->stopping) {
+            return;
+        }
+
         $delay = $this->backoff[$index] ?? 1;
         $this->backoff[$index] = min(30, 2 * $delay);
-        ($this->reportRestart)("Murmur server worker {$index} stopped ({$reason}). Restarting in {$delay}s.");
+        $this->report($this->reportRestart, "Murmur server worker {$index} stopped ({$reason}). Restarting in {$delay}s.");
         $this->restarts[$index] = $this->loop->addTimer($delay, function () use ($index): void {
             unset($this->restarts[$index]);
 
@@ -190,13 +330,19 @@ final class Supervisor
         });
     }
 
-    private function shutdown(): void
+    /** Stop launching workers and allow existing workers to drain. */
+    protected function shutdown(): void
     {
         if ($this->stopping) {
             return;
         }
 
         $this->stopping = true;
+        $this->cancelOutage();
+        foreach (array_keys($this->readiness) as $index) {
+            $this->cancelReadiness($index);
+        }
+
         foreach ($this->restarts as $timer) {
             $this->loop->cancelTimer($timer);
         }

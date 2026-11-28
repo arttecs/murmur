@@ -44,6 +44,8 @@ Start the server from your Laravel application directory.
 php artisan murmur:serve
 ```
 
+For supervised servers started with `murmur:serve --workers=N`, set worker PHP options in `php.ini`. Command-line `php -d` overrides apply only to the supervisor.
+
 Open a public subscription in a separate terminal.
 
 ```sh

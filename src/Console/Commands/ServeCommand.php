@@ -8,7 +8,6 @@ use Arttecs\Murmur\MurmurManager;
 use Arttecs\Murmur\Server\Http\Origin;
 use Arttecs\Murmur\Server\LifecycleRecorder;
 use Arttecs\Murmur\Server\Log\MemoryEventLog;
-use Arttecs\Murmur\Server\Log\RedisEventLog;
 use Arttecs\Murmur\Server\LoopBackend;
 use Arttecs\Murmur\Server\PeriodicTimer;
 use Arttecs\Murmur\Server\Process\Channel;
@@ -21,6 +20,7 @@ use Illuminate\Console\Command;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\ProcessUtils;
 use InvalidArgumentException;
+use React\ChildProcess\Process;
 use React\EventLoop\Loop;
 use React\EventLoop\LoopInterface;
 use React\Promise\Deferred;
@@ -33,7 +33,6 @@ use Throwable;
 
 use function Illuminate\Support\artisan_binary;
 use function React\Promise\all;
-use function React\Promise\Timer\timeout;
 
 /**
  * Start the Murmur SSE server from a Laravel application.
@@ -52,6 +51,7 @@ class ServeCommand extends Command
      */
     protected $description = 'Start the Murmur SSE server';
 
+    /** Register the public worker count option. */
     public function __construct()
     {
         parent::__construct();
@@ -109,42 +109,36 @@ class ServeCommand extends Command
             $gcInterval = (float) $gcInterval;
             $backend->validate($config->maxSockets);
             $relay = $config->liveSubscriptions ? $manager->subscriptionRelay() : null;
-            if ($count > 1) {
-                return $this->supervise($loop, $manager, $config, $relay !== null, $count, $this->logChannel());
-            }
-
-            $control = $index === null ? null : Channel::inherited($loop);
-            $metrics = $manager->metricsConfiguration();
-            $lifecycle = LifecycleConfig::from(config());
+            $channel = $this->logChannel();
+            $supervisor = $count > 1
+                ? $this->makeSupervisor($loop, $manager, $config, $relay !== null, $count, $channel)
+                : null;
+            $metrics = $supervisor === null ? $manager->metricsConfiguration() : null;
+            $lifecycle = $supervisor === null ? LifecycleConfig::from(config()) : null;
             $recorder = $lifecycle === null ? null : new LifecycleRecorder($lifecycle->buffer);
             $worker = $metrics === null && $lifecycle === null ? null : new Worker(
                 $loop,
                 $metrics,
                 $index === null ? $this->workerNode($config->port) : $this->indexedWorkerNode($config->port, $index),
-                $this->workerCommand().($control === null ? '' : ' '.Channel::OUTPUT.'>&-'),
+                $this->metricsWorkerCommand($index),
                 $lifecycle,
                 $recorder,
             );
-            $channel = $this->logChannel();
         } catch (InvalidArgumentException|RuntimeException $exception) {
             $this->error($exception->getMessage());
 
             return self::FAILURE;
         }
 
-        try {
-            $worker?->launch();
-        } catch (RuntimeException $exception) {
-            $control?->close();
-            $this->error($exception->getMessage());
-
-            return self::FAILURE;
+        if ($supervisor !== null) {
+            return $supervisor->run();
         }
 
-        if ($control === null && ($notice = $backend->notice()) !== null) {
+        if ($index === null && ($notice = $backend->notice()) !== null) {
             $this->info($notice);
         }
 
+        $control = null;
         $server = null;
         $signals = [];
         $deferShutdown = null;
@@ -155,8 +149,10 @@ class ServeCommand extends Command
 
         try {
             try {
+                $worker?->launch();
+                $control = $index === null ? null : Channel::inherited($loop);
                 $log = $this->makeLog();
-            } catch (InvalidArgumentException $exception) {
+            } catch (InvalidArgumentException|RuntimeException $exception) {
                 $this->error($exception->getMessage());
 
                 return self::FAILURE;
@@ -200,13 +196,9 @@ class ServeCommand extends Command
             }
 
             $control?->onClose($deferShutdown);
+            $control?->receive(static function (array $message): void {});
 
-            $listening = $server->listen();
-            if ($control !== null && $log instanceof RedisEventLog) {
-                $listening = timeout($listening, (float) config('murmur.redis.query_timeout'), $loop);
-            }
-
-            $listening->then(function () use ($server, $worker, $control, &$shuttingDown): void {
+            $server->listen()->then(function () use ($server, $worker, $control, &$shuttingDown): void {
                 if ($shuttingDown) {
                     return;
                 }
@@ -262,7 +254,8 @@ class ServeCommand extends Command
         return $exitCode;
     }
 
-    private function logChannel(): ?string
+    /** Resolve the configured server log channel. */
+    protected function logChannel(): ?string
     {
         $channel = config('murmur.server.log_channel');
         if ($channel !== null && config("logging.channels.{$channel}") === null) {
@@ -272,20 +265,27 @@ class ServeCommand extends Command
         return $channel;
     }
 
-    private function listenPort(): int
+    /** Resolve the listening port from the option or configuration. */
+    protected function listenPort(): int
     {
         return (int) ($this->option('port') ?? config('murmur.server.port'));
     }
 
-    private function internalWorkerIndex(): ?int
+    /** Read the supervisor-assigned worker index. */
+    protected function internalWorkerIndex(): ?int
     {
         return $this->input->hasOption('internal-worker')
             ? $this->workerCount($this->option('internal-worker'))
             : null;
     }
 
-    private function workerCount(mixed $value): int
+    /** Validate and normalize the configured worker count. */
+    protected function workerCount(mixed $value): int
     {
+        if (is_string($value) && trim($value) === '') {
+            return 1;
+        }
+
         if ((! is_int($value) && (! is_string($value) || preg_match('/\A[0-9]+\z/', $value) !== 1))
             || (int) $value < 1 || (int) $value > 64) {
             throw new InvalidArgumentException('The workers setting must be an integer from 1 to 64.');
@@ -294,8 +294,13 @@ class ServeCommand extends Command
         return (int) $value;
     }
 
-    private function supervise(LoopInterface $loop, MurmurManager $manager, ServerConfig $config, bool $hasRelay, int $count, ?string $channel): int
+    /** Validate the multi-worker configuration and construct the supervisor. */
+    protected function makeSupervisor(LoopInterface $loop, MurmurManager $manager, ServerConfig $config, bool $hasRelay, int $count, ?string $channel): Supervisor
     {
+        if (Process::isSigchildEnabled()) {
+            throw new InvalidArgumentException('Murmur supervisor requires PHP built without --enable-sigchild.');
+        }
+
         $driver = config('murmur.driver');
         if ($driver === 'http') {
             throw new InvalidArgumentException('Several Murmur workers require a shared event log. The http driver uses an in-memory event log.');
@@ -316,15 +321,21 @@ class ServeCommand extends Command
             }
         }
 
-        $this->indexedWorkerNode($config->port, $count);
+        if ($manager->metricsConfiguration() !== null || LifecycleConfig::from(config()) !== null) {
+            $this->indexedWorkerNode($config->port, $count);
+        }
         $command = $this->artisanCommand().' murmur:serve --host='.ProcessUtils::escapeArgument($config->host).' --port='.$config->port;
+        if ($this->input instanceof ArgvInput && $this->input->hasParameterOption('--env', true)) {
+            $command .= ' --env='.ProcessUtils::escapeArgument((string) $this->input->getParameterOption('--env', '', true));
+        }
+
         $logger = $channel === null ? null : Log::channel($channel);
 
         if (PHP_OS_FAMILY !== 'Linux') {
             $this->info('This operating system does not balance connections between Murmur workers.');
         }
 
-        return (new Supervisor(
+        return new Supervisor(
             $loop,
             $count,
             $config->shutdownGraceSeconds,
@@ -332,10 +343,17 @@ class ServeCommand extends Command
             fn (string $address, int $workers) => $this->info("Murmur is listening on {$address} ({$workers} workers)"),
             $logger === null ? $this->warn(...) : $logger->warning(...),
             $this->error(...),
-        ))->run();
+            $config->host.':'.$config->port,
+            notice: function () use ($loop): void {
+                if (($notice = (new LoopBackend($loop::class))->notice()) !== null) {
+                    $this->info($notice);
+                }
+            },
+        );
     }
 
-    private function indexedWorkerNode(int $port, int $index): string
+    /** Build and validate a distinct node name for a serving worker. */
+    protected function indexedWorkerNode(int $port, int $index): string
     {
         $node = $this->workerNode($port).':'.$index;
         if (! Snapshot::validNode($node)) {
@@ -377,7 +395,19 @@ class ServeCommand extends Command
         return $this->artisanCommand().' murmur:worker';
     }
 
-    private function artisanCommand(): string
+    /**
+     * Keep the supervisor pipes out of the metrics worker.
+     *
+     * Worker::launch replaces descriptor 3 with its acknowledgement pipe and
+     * prepends exec. Close descriptor 4 in that exec before invoking PHP.
+     */
+    protected function metricsWorkerCommand(?int $index): string
+    {
+        return ($index === null ? '' : Channel::OUTPUT.'>&-; exec ').$this->workerCommand();
+    }
+
+    /** Build the command prefix for the current Artisan entry point. */
+    protected function artisanCommand(): string
     {
         $artisan = artisan_binary();
 
