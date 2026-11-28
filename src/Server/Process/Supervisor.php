@@ -185,7 +185,12 @@ class Supervisor
             $failure ??= $reason;
             $process->terminate(SIGKILL);
         };
-        $this->readiness[$index] = $this->loop->addTimer($this->readyTimeout, fn () => $kill('readiness deadline expired'));
+        $this->readiness[$index] = $this->loop->addTimer($this->readyTimeout, function (TimerInterface $timer) use ($index, $kill): void {
+            if (($this->readiness[$index] ?? null) === $timer) {
+                unset($this->readiness[$index]);
+                $kill('readiness deadline expired');
+            }
+        });
         $channel = new Channel($process->pipes[Channel::OUTPUT], $process->pipes[Channel::INPUT]);
         $channel->receive(function (array $message) use ($index, &$failure): void {
             if ($this->stopping || $failure !== null || isset($this->ready[$index]) || ($message['type'] ?? null) !== 'ready'
@@ -224,7 +229,11 @@ class Supervisor
 
             $this->resetBackoff($index, $readyAt);
             if ($this->ready === [] && $this->outage === null) {
-                $this->outage = $this->loop->addTimer($this->outageTimeout, function (): void {
+                $this->outage = $this->loop->addTimer($this->outageTimeout, function (TimerInterface $timer): void {
+                    if ($this->outage !== $timer) {
+                        return;
+                    }
+
                     $this->outage = null;
                     $this->failed = true;
                     $this->report($this->reportFailure, "No Murmur server worker has been ready for {$this->outageTimeout} seconds.");
