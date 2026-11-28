@@ -650,3 +650,17 @@ it('keeps Echo connected while a live join is confirmed', async () => {
   expect(instance.connectionStatus()).toBe('connected')
   expect(status.mock.calls).toEqual([['connecting'], ['connected']])
 })
+
+it('reports reconnecting and connected across a watchdog retry', async () => {
+  const instance = echo({ heartbeatTimeoutMs: 25, retryJitter: 0 })
+  instance.channel('news')
+  const first = await connection()
+  first.dispatchEvent(new Event('open'))
+  expect(instance.connectionStatus()).toBe('connected')
+  await wait(25)
+  expect(instance.connectionStatus()).toBe('reconnecting')
+  await wait(10)
+  const second = await connection(1)
+  second.dispatchEvent(new Event('open'))
+  expect(instance.connectionStatus()).toBe('connected')
+})
