@@ -8,6 +8,7 @@ use Arttecs\Murmur\Facades\Murmur;
 use Arttecs\Murmur\MurmurManager;
 use Arttecs\Murmur\MurmurServiceProvider;
 use Arttecs\Murmur\Server\Auth\Grant;
+use Arttecs\Murmur\Server\Auth\Member;
 use Arttecs\Murmur\Server\Event;
 use Arttecs\Murmur\Server\EventId;
 use Arttecs\Murmur\Server\Metrics;
@@ -29,6 +30,7 @@ it('marks every type outside the public API as internal', function () {
         ServerConfig::class,
         Metrics::class,
         Grant::class,
+        Member::class,
         Event::class,
         EventId::class,
         Replay::class,
