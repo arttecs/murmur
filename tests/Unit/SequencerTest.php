@@ -187,3 +187,24 @@ it('queues locally backpressured relay calls and leaves a busy result pending un
     $loop->run();
     expect($results)->toBe([['rev' => 2], null]);
 });
+
+it('orders a live publish received while a replacement is still catching up', function () {
+    $sequencer = new Sequencer(new BatchLog(4), 2, 8192);
+    [$origin, $originPipe] = sequencerTestWorker($sequencer);
+    $sequencer->receive($origin, sequencerTestPublish(1));
+    $sequencer->receive($origin, sequencerTestPublish(2));
+    $originPipe->flush();
+
+    $replacement = new SequencerTestPipe;
+    $sequencer->attach(new Channel(new ThroughStream, $replacement), fn () => throw new LogicException('Unexpected kill'));
+    $replacement->emit('drain');
+    expect(array_column($replacement->frames, 'type'))->toBe(['reset', 'batch']);
+
+    $sequencer->receive($origin, sequencerTestPublish(3));
+    $originPipe->flush();
+    $replacement->flush();
+    expect(array_column($replacement->frames, 'type'))->toBe(['reset', 'batch', 'batch', 'batch', 'caught_up'])
+        ->and(array_column($replacement->frames, 'ids'))->toBe(array_column(array_filter(
+            $originPipe->frames, fn (array $frame): bool => $frame['type'] === 'batch',
+        ), 'ids'));
+});

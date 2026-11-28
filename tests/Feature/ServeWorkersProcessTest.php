@@ -584,7 +584,7 @@ it('restarts a worker that stops draining its channel', function () {
     $reader->attached();
 })->skip(! extension_loaded('pcntl') || ! extension_loaded('posix'));
 
-it('catches up a backpressured replacement with publishes queued before and during recovery without loss or duplicates', function () {
+it('replays retained and recovery publishes on a backpressured replacement without loss or duplicates', function () {
     fclose($this->listener);
     [$this->supervisor, $second] = startMemoryServeWorkers($this->directory, $this->port);
     waitForServeWorkers(fn () => str_contains($this->supervisor->getOutput(), '(2 workers)'), $this->supervisor);

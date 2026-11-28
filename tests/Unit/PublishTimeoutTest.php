@@ -39,11 +39,16 @@ it('sets both forwarded publish windows from a valid hint and keeps defaults for
 
     expect($wire['deadline'] - $start)->toBeGreaterThanOrEqual($acceptMs * 1_000_000)
         ->toBeLessThan(($acceptMs + 100) * 1_000_000);
+    $requests = (new ReflectionProperty($bus, 'requests'))->getValue($bus);
+    $pending = (new ReflectionProperty($requests, 'pending'))->getValue($requests);
+    $interval = $pending[$wire['request']][1]->getInterval();
     if ($answerMs !== null) {
+        expect($interval)->toBeGreaterThan(0)->toBeLessThanOrEqual($answerMs / 1000);
         $loop->addTimer($answerMs / 1000 + 0.12, $loop->stop(...));
         $loop->run();
         expect($result)->toBe(504);
     } else {
+        expect($interval)->toBe(5.0);
         $input->write(Channel::encode(['type' => 'rejected', 'request' => $wire['request']]));
         expect($result)->toBe(503);
     }
