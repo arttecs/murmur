@@ -27,7 +27,7 @@ class TokenIssuer
      *
      * @throws InvalidArgumentException
      */
-    public function __construct(#[SensitiveParameter] protected string $secret, ?callable $clock = null)
+    public function __construct(#[SensitiveParameter] protected string $secret, ?callable $clock = null, protected int $presenceMaxMemberBytes = Member::DEFAULT_MAX_BYTES)
     {
         Secret::assertValid($secret);
 
@@ -41,7 +41,7 @@ class TokenIssuer
      *
      * @throws InvalidArgumentException
      */
-    public function issue(array $topics, int $ttlSeconds): string
+    public function issue(array $topics, int $ttlSeconds, ?array $member = null): string
     {
         if (array_filter($topics, fn (mixed $topic): bool => is_string($topic) && Topic::isValid($topic)) !== $topics) {
             throw new InvalidArgumentException('A subscription token must contain valid topic names.');
@@ -49,9 +49,14 @@ class TokenIssuer
 
         $now = ($this->clock)();
 
-        return JWT::encode([
+        $claims = [
             'topics' => array_values($topics),
             'exp' => $now + $ttlSeconds,
-        ], $this->secret, 'HS256');
+        ];
+        if ($member !== null) {
+            $claims['member'] = Member::fromClaim((object) $member, $this->presenceMaxMemberBytes)->claim($this->presenceMaxMemberBytes);
+        }
+
+        return JWT::encode($claims, $this->secret, 'HS256');
     }
 }

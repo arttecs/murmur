@@ -80,3 +80,40 @@ it('accepts a fresh token when the issuer clock is thirty seconds ahead', functi
     expect($grant->expiresAt)->toBe(1930);
     expect(fn () => (new TokenVerifier($secret, fn () => 1930))->verify($jwt))->toThrow(InvalidToken::class);
 });
+
+it('round-trips a signed presence member', function () {
+    $secret = str_repeat('k', 64);
+    $token = (new TokenIssuer($secret))->issue(['presence-room'], 60, ['id' => '42', 'info' => ['name' => 'Ada']]);
+    $member = (new TokenVerifier($secret))->verify($token)->member;
+
+    expect($member->id)->toBe('42')->and($member->info->name)->toBe('Ada');
+});
+
+it('keeps the member optional', function () {
+    $secret = str_repeat('k', 64);
+    $token = (new TokenIssuer($secret))->issue(['private-room'], 60);
+
+    expect((new TokenVerifier($secret))->verify($token)->member)->toBeNull();
+});
+
+it('rejects invalid signed member claims', function (mixed $member) {
+    $secret = str_repeat('k', 64);
+    $token = JWT::encode(['topics' => ['presence-room'], 'exp' => time() + 60, 'member' => $member], $secret, 'HS256');
+
+    expect(fn () => (new TokenVerifier($secret))->verify($token))->toThrow(InvalidToken::class);
+})->with([
+    'null' => [null],
+    'list' => [[]],
+    'numeric id' => [['id' => 42]],
+    'empty id' => [['id' => '']],
+    'control character' => [['id' => "x\n"]],
+    'long id' => [['id' => str_repeat('a', 129)]],
+    'large info' => [['id' => '42', 'info' => str_repeat('a', 2048)]],
+]);
+
+it('refuses to issue an oversized member claim', function () {
+    $issuer = new TokenIssuer(str_repeat('k', 64));
+
+    expect(fn () => $issuer->issue(['presence-room'], 60, ['id' => '42', 'info' => str_repeat('a', 2048)]))
+        ->toThrow(InvalidArgumentException::class);
+});

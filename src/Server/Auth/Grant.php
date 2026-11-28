@@ -17,7 +17,7 @@ readonly class Grant
      *
      * @throws InvalidArgumentException
      */
-    public function __construct(public array $topics, public int $expiresAt)
+    public function __construct(public array $topics, public int $expiresAt, public ?Member $member = null)
     {
         if (! array_is_list($topics) || array_filter($topics, fn (mixed $topic): bool => is_string($topic) && Topic::isValid($topic)) !== $topics) {
             throw new InvalidArgumentException('A subscription grant must contain a list of valid topic names.');
