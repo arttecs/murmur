@@ -128,6 +128,9 @@ export class Transport {
   /** The time scheduled for the next attempt. */
   protected retryTimer?: ReturnType<typeof setTimeout>
 
+  /** The earliest retry allowed by the server. */
+  protected retryNotBefore = 0
+
   /** The active stream's inactivity deadline. */
   protected watchdog?: ReturnType<typeof setTimeout>
 
@@ -167,13 +170,17 @@ export class Transport {
   /** Replaces the active connection with a new attempt. */
   public connect(): void {
     this.close()
-    void this.open()
+    if (Date.now() < this.retryNotBefore) {
+      this.scheduleRetry(this.retryNotBefore)
+    } else {
+      void this.open()
+    }
   }
 
   /** Checks elapsed time and bypasses backoff when connectivity may have returned. */
   public wake(online: boolean): void {
     const connection = this.connection
-    if (connection?.opened) {
+    if (connection?.opened && this.heartbeatTimeoutMs !== false) {
       const timeout = online ? this.onlineTimeout(connection) : this.watchdogTimeout(connection)
       if (timeout !== undefined && Date.now() - connection.lastActivity >= timeout) {
         this.failStale()
@@ -239,6 +246,7 @@ export class Transport {
 
   /** Opens a stream, allowing at most one immediate transport switch per retry cycle. */
   protected async open(allowSwitch = true): Promise<void> {
+    this.retryNotBefore = 0
     const attempt = new AbortController()
     this.pending = attempt
     try {
@@ -338,10 +346,21 @@ export class Transport {
     if (retryJitter !== 0) {
       delay += delay * retryJitter * Math.random()
     }
+    const now = Date.now()
+    this.retryNotBefore = now + minimumDelay
+    this.scheduleRetry(Math.max(now + delay, this.retryNotBefore))
+  }
+
+  /** Rechecks the retry deadline when the platform timer wakes. */
+  protected scheduleRetry(deadline: number): void {
     this.retryTimer = setTimeout(() => {
       this.retryTimer = undefined
-      void this.open()
-    }, Math.max(delay, Math.min(minimumDelay, maxRetryMs)))
+      if (Date.now() < deadline) {
+        this.scheduleRetry(deadline)
+      } else {
+        void this.open()
+      }
+    }, Math.min(deadline - Date.now(), 2_147_483_647))
   }
 
   /** Closes the failed connection, schedules a retry, and reports the failure. */
@@ -384,20 +403,23 @@ export class Transport {
   /** Refreshes the inactivity deadline for an open stream. */
   protected recordActivity(connection: Connection): void {
     connection.lastActivity = Date.now()
-    clearTimeout(this.watchdog)
-    this.watchdog = undefined
-    const timeout = this.watchdogTimeout(connection)
-    if (connection.opened && timeout !== undefined) {
-      this.scheduleWatchdog(connection.lastActivity + timeout, timeout)
+    if (connection.opened && this.watchdog === undefined) {
+      const timeout = this.watchdogTimeout(connection)
+      if (timeout !== undefined) {
+        this.scheduleWatchdog(connection, timeout)
+      }
     }
   }
 
   /** Rechecks the deadline when the platform timer wakes. */
-  protected scheduleWatchdog(deadline: number, delay: number): void {
+  protected scheduleWatchdog(connection: Connection, delay: number): void {
     this.watchdog = setTimeout(() => {
-      const remaining = deadline - Date.now()
+      this.watchdog = undefined
+      const timeout = this.watchdogTimeout(connection)
+      if (timeout === undefined) return
+      const remaining = timeout - (Date.now() - connection.lastActivity)
       if (remaining > 0) {
-        this.scheduleWatchdog(deadline, remaining)
+        this.scheduleWatchdog(connection, remaining)
       } else {
         this.failStale()
       }

@@ -291,6 +291,9 @@ export class Murmur {
   /** The pending suspension after the document became hidden. */
   protected hiddenTimer?: ReturnType<typeof setTimeout>
 
+  /** Whether the last stream preparation reached a terminal failure. */
+  protected preparationFailed = false
+
   /** Whether the shared stream is suspended by the page lifecycle. */
   protected suspended?: 'hidden' | 'cached'
 
@@ -674,18 +677,20 @@ export class Murmur {
       wake()
     })
     listen(document, 'resume', () => wake())
-    listen(document, 'visibilitychange', () => {
+    const visibilityChanged = () => {
       clearTimeout(this.hiddenTimer)
       this.hiddenTimer = undefined
-      if (document.visibilityState === 'visible') {
+      if (document?.visibilityState === 'visible') {
         if (this.suspended === 'hidden') {
           this.resumeConnection()
         }
         wake()
       } else if (document.visibilityState === 'hidden' && typeof this.options.closeWhenHiddenMs === 'number') {
-        this.scheduleHiddenClose(Date.now() + this.options.closeWhenHiddenMs)
+        this.scheduleHiddenClose(document, Date.now() + this.options.closeWhenHiddenMs)
       }
-    })
+    }
+    listen(document, 'visibilitychange', visibilityChanged)
+    if (document?.visibilityState === 'hidden') visibilityChanged()
     this.removeLifecycleListeners = () => {
       for (const remove of removals) {
         remove()
@@ -694,12 +699,13 @@ export class Murmur {
   }
 
   /** Suspends the connection after the document's hidden deadline. */
-  protected scheduleHiddenClose(deadline: number): void {
+  protected scheduleHiddenClose(document: Document, deadline: number): void {
     this.hiddenTimer = setTimeout(() => {
       this.hiddenTimer = undefined
+      if (document.visibilityState !== 'hidden' || this.suspended) return
       if (Date.now() < deadline) {
-        this.scheduleHiddenClose(deadline)
-      } else if (!this.suspended) {
+        this.scheduleHiddenClose(document, deadline)
+      } else {
         this.suspendConnection('hidden')
       }
     }, Math.min(deadline - Date.now(), 2_147_483_647))
@@ -707,6 +713,7 @@ export class Murmur {
 
   /** Stops the active attempt while retaining subscriptions and its replay cursor. */
   protected suspendConnection(reason: 'hidden' | 'cached'): void {
+    if (this.preparationFailed || this.suspended === reason) return
     const wasConnected = this.transport.connected
     this.suspended = reason
     clearTimeout(this.hiddenTimer)
@@ -1102,6 +1109,7 @@ export class Murmur {
 
   /** Reports a shared connection preparation state to the connector. */
   protected reportPreparation(state: ConnectionPreparation): void {
+    this.preparationFailed = state === 'failed'
     for (const listener of this.preparationListeners) {
       invokeListener(listener, state)
     }

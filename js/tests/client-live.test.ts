@@ -52,6 +52,12 @@ it.each(['10-0', null])('confirms a live join at position %s', async position =>
     if (position !== null) {
       h.frame('murmur.heartbeat', {}, '9-99')
       await vi.waitFor(() => expect(h.client.stats().lastEventId).toBe('9-99'))
+      h.frame('murmur.heartbeat', {})
+      const delivered = vi.fn()
+      h.client.on('gap', delivered)
+      h.frame('murmur.gap', {})
+      await vi.waitFor(() => expect(delivered).toHaveBeenCalledOnce())
+      expect(h.client.stats().lastEventId).toBe('9-99')
       expect(subscribed).not.toHaveBeenCalled()
       h.frame('murmur.heartbeat', {}, position)
     }
@@ -620,5 +626,25 @@ it('drops a pending confirmation if the server subsequently denies the topic', a
   } finally {
     h.client.close()
     vi.useRealTimers()
+  }
+})
+
+it('aborts a live subscription change when the page enters the back/forward cache', async () => {
+  const page = new EventTarget()
+  vi.stubGlobal('addEventListener', page.addEventListener.bind(page))
+  vi.stubGlobal('removeEventListener', page.removeEventListener.bind(page))
+  const h = harness(() => new Promise<Response>(() => {}))
+  try {
+    await vi.waitFor(() => expect(h.ready).toHaveBeenCalledOnce())
+    h.client.channel('other')
+    await vi.waitFor(() => expect(h.change).toHaveBeenCalledOnce())
+    page.dispatchEvent(Object.assign(new Event('pagehide'), { persisted: true }))
+    expect(h.changeSignals[0]?.aborted).toBe(true)
+    page.dispatchEvent(Object.assign(new Event('pageshow'), { persisted: true }))
+    await vi.waitFor(() => expect(h.opens).toHaveBeenCalledTimes(2))
+    expect(h.opens).toHaveBeenLastCalledWith(expect.objectContaining({ topics: ['news', 'other'] }))
+  } finally {
+    h.client.close()
+    vi.unstubAllGlobals()
   }
 })
