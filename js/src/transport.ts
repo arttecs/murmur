@@ -170,11 +170,7 @@ export class Transport {
   /** Replaces the active connection with a new attempt. */
   public connect(): void {
     this.close()
-    if (Date.now() < this.retryNotBefore) {
-      this.scheduleRetry(this.retryNotBefore)
-    } else {
-      void this.open()
-    }
+    void this.open()
   }
 
   /** Checks elapsed time and bypasses backoff when connectivity may have returned. */
@@ -187,7 +183,13 @@ export class Transport {
       }
     }
     if (this.retryTimer !== undefined) {
-      this.connect()
+      const notBefore = this.retryNotBefore
+      this.close()
+      if (Date.now() < notBefore) {
+        this.scheduleRetry(notBefore)
+      } else {
+        void this.open()
+      }
     }
   }
 
@@ -387,9 +389,13 @@ export class Transport {
     return undefined
   }
 
-  /** Allows one advertised interval plus five seconds on network recovery. */
+  /** Allows one advertised interval plus five seconds on network recovery, or a longer configured timeout. */
   protected onlineTimeout(connection: Connection): number | undefined {
-    return connection.heartbeatMs === undefined ? undefined : connection.heartbeatMs + 5000
+    if (connection.heartbeatMs === undefined) {
+      return undefined
+    }
+    const timeout = connection.heartbeatMs + 5000
+    return typeof this.heartbeatTimeoutMs === 'number' ? Math.max(timeout, this.heartbeatTimeoutMs) : timeout
   }
 
   /** Resolves the inactivity timeout for the current stream. */
