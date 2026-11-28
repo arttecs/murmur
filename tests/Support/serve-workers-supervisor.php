@@ -19,5 +19,5 @@ exit((new Supervisor(
     $report,
     '127.0.0.1:'.$port,
     readyTimeout: 1.5,
-    outageTimeout: 3,
+    outageTimeout: (float) ($argv[2] ?? 5),
 ))->run());
