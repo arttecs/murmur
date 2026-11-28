@@ -69,6 +69,15 @@ return [
         /** Allow clients to update subscriptions on an open stream. */
         'live_subscriptions' => filter_var($setting('MURMUR_LIVE_SUBSCRIPTIONS', true), FILTER_VALIDATE_BOOL, FILTER_NULL_ON_FAILURE)
             ?? throw new InvalidArgumentException('The MURMUR_LIVE_SUBSCRIPTIONS setting must be a boolean.'),
+        /** Enable presence channels. A member's info is fixed when the member joins a channel and updates only after the member has fully left. */
+        'presence' => filter_var($setting('MURMUR_PRESENCE', true), FILTER_VALIDATE_BOOL, FILTER_NULL_ON_FAILURE)
+            ?? throw new InvalidArgumentException('The MURMUR_PRESENCE setting must be a boolean.'),
+        /** Maximum distinct members in one presence channel. */
+        'presence_max_members' => $setting('MURMUR_PRESENCE_MAX_MEMBERS', 100),
+        /** Maximum encoded bytes in a signed presence member. */
+        'presence_max_member_bytes' => $setting('MURMUR_PRESENCE_MAX_MEMBER_BYTES', 2048),
+        /** Seconds to retain an entry after the connection leaves. */
+        'presence_leave_grace' => $setting('MURMUR_PRESENCE_LEAVE_GRACE', 5),
         /** Changes allowed per connection per minute. */
         'subscription_changes_per_minute' => (int) env('MURMUR_SUBSCRIPTION_CHANGES_PER_MINUTE', 120),
         /** Maximum wait for a relay reply in seconds. */
@@ -147,7 +156,7 @@ return [
         'url' => (string) env('MURMUR_REDIS_URL', 'redis://127.0.0.1:6379'),
         /** Pub/Sub channel prefix for relaying subscription changes. */
         'relay_prefix' => (string) $setting('MURMUR_REDIS_RELAY_PREFIX', 'murmur:relay'),
-        /** Stream name before Laravel's Redis key prefix. Set this to isolate applications in one database. */
+        /** Stream name before Laravel's Redis key prefix. With presence enabled, the full prefixed key must have a non-empty hash tag or no braces. */
         'stream' => (string) env('MURMUR_REDIS_STREAM', 'murmur:events'),
         /** Seconds allowed for a Redis query outside the blocking live read. Increase this for slower Redis round trips. */
         'query_timeout' => (float) env('MURMUR_REDIS_QUERY_TIMEOUT', 5.0),

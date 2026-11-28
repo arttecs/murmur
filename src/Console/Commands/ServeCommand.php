@@ -5,6 +5,7 @@ namespace Arttecs\Murmur\Console\Commands;
 use Arttecs\Murmur\Contracts\EventLog;
 use Arttecs\Murmur\Metrics\Snapshot;
 use Arttecs\Murmur\MurmurManager;
+use Arttecs\Murmur\MurmurServiceProvider;
 use Arttecs\Murmur\Server\Http\Origin;
 use Arttecs\Murmur\Server\LifecycleRecorder;
 use Arttecs\Murmur\Server\Log\MemoryEventLog;
@@ -12,6 +13,7 @@ use Arttecs\Murmur\Server\LoopBackend;
 use Arttecs\Murmur\Server\PeriodicTimer;
 use Arttecs\Murmur\Server\Process\Channel;
 use Arttecs\Murmur\Server\Process\Supervisor;
+use Arttecs\Murmur\Server\Presence\RedisPresenceKeys;
 use Arttecs\Murmur\Server\Server;
 use Arttecs\Murmur\Server\ServerConfig;
 use Arttecs\Murmur\Worker\LifecycleConfig;
@@ -459,6 +461,26 @@ class ServeCommand extends Command
         $liveSubscriptions = filter_var($liveSubscriptions, FILTER_VALIDATE_BOOL, FILTER_NULL_ON_FAILURE)
             ?? throw new InvalidArgumentException('The murmur.server.live_subscriptions setting must be a boolean.');
 
+        $presence = config('murmur.server.presence', true);
+        if (is_string($presence) && trim($presence) === '') {
+            $presence = true;
+        }
+
+        $presence = filter_var($presence, FILTER_VALIDATE_BOOL, FILTER_NULL_ON_FAILURE)
+            ?? throw new InvalidArgumentException('The murmur.server.presence setting must be a boolean.');
+
+        if ($presence && config('murmur.driver') === 'redis') {
+            RedisPresenceKeys::prefix(MurmurServiceProvider::fullStreamKey());
+        }
+
+        $presenceMaxMembers = filter_var(config('murmur.server.presence_max_members', 100), FILTER_VALIDATE_INT);
+        $presenceMaxMemberBytes = filter_var(config('murmur.server.presence_max_member_bytes', 2048), FILTER_VALIDATE_INT);
+        $presenceLeaveGrace = config('murmur.server.presence_leave_grace', 5);
+
+        if ($presenceMaxMembers === false || $presenceMaxMemberBytes === false || ! is_numeric($presenceLeaveGrace)) {
+            throw new InvalidArgumentException('The murmur.server presence_max_members and presence_max_member_bytes settings must be integers, and presence_leave_grace must be numeric.');
+        }
+
         return new ServerConfig(
             secret: (string) config('murmur.secret'),
             host: (string) ($this->option('host') ?? config('murmur.server.host')),
@@ -487,6 +509,10 @@ class ServeCommand extends Command
             relayTimeoutSeconds: (float) config('murmur.server.relay_timeout'),
             relaySendsPerMinute: (int) config('murmur.server.relay_sends_per_minute', 6000),
             reusePort: $this->internalWorkerIndex() !== null,
+            presence: $presence,
+            presenceMaxMembers: $presenceMaxMembers,
+            presenceMaxMemberBytes: $presenceMaxMemberBytes,
+            presenceLeaveGraceSeconds: (float) $presenceLeaveGrace,
         );
     }
 

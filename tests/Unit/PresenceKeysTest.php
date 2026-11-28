@@ -15,3 +15,8 @@ it('rejects an unusable stream hash tag', function (string $stream) {
     expect(fn () => RedisPresenceKeys::prefix($stream))
         ->toThrow(InvalidArgumentException::class, 'murmur.redis.stream');
 })->with(['murmur:{}:events', 'a}b', '{a', '{}{x}']);
+
+it('isolates different streams that share a cluster slot', function () {
+    expect(RedisPresenceKeys::namespace('a:{shared}:events'))
+        ->not->toBe(RedisPresenceKeys::namespace('b:{shared}:events'));
+});
