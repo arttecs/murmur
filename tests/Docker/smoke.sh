@@ -4,16 +4,17 @@ image=murmur-smoke
 secret=smoke-secret-with-at-least-32-bytes
 container=
 failing=
+supervised=
 
 cleanup() {
-    for id in $container $failing; do
+    for id in $container $failing $supervised; do
         docker rm -f "$id" > /dev/null 2>&1 || true
     done
 }
 
 fail() {
     echo "smoke: $1" >&2
-    for id in $container $failing; do
+    for id in $container $failing $supervised; do
         docker logs "$id" >&2 || true
     done
     exit 1
@@ -112,5 +113,43 @@ done
 docker stop --time 10 "$failing" > /dev/null
 [ "$(docker inspect --format '{{.State.ExitCode}}' "$failing")" -eq 0 ] || fail 'the server with a failing store did not exit cleanly'
 docker logs "$failing" 2>&1 | grep -Ei 'TypeError|Fatal error|Uncaught' && fail 'the server with a failing store logged a PHP crash'
+
+supervised=$(docker run --detach \
+    --env MURMUR_SECRET="$secret" \
+    --env MURMUR_DRIVER=process-test \
+    --env MURMUR_LIVE_SUBSCRIPTIONS=false \
+    --env MURMUR_METRICS_STORE=fake \
+    --env MURMUR_METRICS_INTERVAL=1 \
+    --env MURMUR_TEST_WORKERS=/tmp \
+    --env MURMUR_TEST_METRICS_FILE=/tmp/metrics.jsonl \
+    "$image" php tests/Support/serve-workers-artisan.php murmur:serve --workers=2)
+
+docker exec "$supervised" sh -c "tr '\0' ' ' < /proc/1/cmdline" | grep -q -- '--workers=2' \
+    || fail 'the supervisor is not PID 1'
+
+attempts=0
+until docker logs "$supervised" 2>&1 | grep -q '(2 workers)' &&
+    [ "$(docker exec "$supervised" pgrep -f 'murmur:worker' | wc -l)" -eq 2 ]; do
+    attempts=$((attempts + 1))
+    [ "$attempts" -le 30 ] || fail 'two supervised workers did not start'
+    sleep 1
+done
+
+victim=$(docker exec "$supervised" cat /tmp/index-1)
+writer=$(docker exec "$supervised" cat "/proc/$victim/task/$victim/children" | tr -d ' ')
+[ -n "$writer" ] || fail 'worker 1 has no metrics writer'
+docker exec "$supervised" kill -KILL "$victim"
+
+attempts=0
+until docker logs "$supervised" 2>&1 | grep -q 'worker 1 stopped (signal 9)' &&
+    docker exec "$supervised" test ! -e "/proc/$writer" &&
+    [ "$(docker exec "$supervised" pgrep -f 'murmur:worker' | wc -l)" -eq 2 ]; do
+    attempts=$((attempts + 1))
+    [ "$attempts" -le 30 ] || fail 'PID 1 did not reap the old writer and replace the worker'
+    sleep 1
+done
+
+docker stop --time 10 "$supervised" > /dev/null
+[ "$(docker inspect --format '{{.State.ExitCode}}' "$supervised")" -eq 0 ] || fail 'the supervisor did not exit cleanly'
 
 echo 'smoke: ok'

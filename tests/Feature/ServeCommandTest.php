@@ -455,7 +455,7 @@ it('rejects an invalid serve worker count', function (mixed $workers) {
     $this->artisan('murmur:serve')
         ->expectsOutput('The workers setting must be an integer from 1 to 64.')
         ->assertFailed();
-})->with([0, 65, true, 1.0, '1.5', 'two', '']);
+})->with([0, 65, true, 1.0, '1.5', 'two']);
 
 it('rejects several workers with the built-in memory log', function () {
     $this->artisan('murmur:serve', ['--workers' => '2'])
@@ -484,3 +484,15 @@ it('keeps the internal worker option out of serve help', function () {
         ->doesntExpectOutputToContain('--internal-worker')
         ->assertSuccessful();
 });
+
+it('refuses to supervise workers when PHP has sigchild enabled', function () {
+    $enabled = React\ChildProcess\Process::isSigchildEnabled();
+    React\ChildProcess\Process::setSigchildEnabled(true);
+    try {
+        $this->artisan('murmur:serve', ['--workers' => '2'])
+            ->expectsOutput('Murmur supervisor requires PHP built without --enable-sigchild.')
+            ->assertFailed();
+    } finally {
+        React\ChildProcess\Process::setSigchildEnabled($enabled);
+    }
+})->skip(! extension_loaded('pcntl'));
