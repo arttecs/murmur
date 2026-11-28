@@ -31,6 +31,7 @@ it('dispatches accepted connections in order outside the server with the exact c
         'MURMUR_TEST_LIFECYCLE_FILE' => $file,
         'MURMUR_TEST_LIFECYCLE_MODE' => $reason,
         'MURMUR_NODE' => $node,
+        'MURMUR_PRESENCE' => $reason === 'slow_consumer' ? 'false' : 'true',
         'MURMUR_MAX_BUFFER_BYTES' => $reason === 'slow_consumer' ? '512' : '1048576',
         'MURMUR_SHUTDOWN_SPREAD' => '0',
     ]);

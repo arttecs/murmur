@@ -56,6 +56,10 @@ class ConfigTest extends TestCase
         $this->assertSame('app-events', config('murmur.redis.stream'));
         $this->assertSame(300.0, config('murmur.server.gc_interval'));
         $this->assertSame(100, config('murmur.server.max_topics_per_publish'));
+        $this->assertTrue(config('murmur.server.presence'));
+        $this->assertSame(100, config('murmur.server.presence_max_members'));
+        $this->assertSame(2048, config('murmur.server.presence_max_member_bytes'));
+        $this->assertSame(5.0, config('murmur.server.presence_leave_grace'));
         $this->assertSame(4096, config('murmur.server.backlog'));
         $this->assertSame(1, config('murmur.server.workers'));
         $this->assertSame(5.0, config('murmur.server.shutdown_grace'));
@@ -138,6 +142,10 @@ class ConfigTest extends TestCase
             ['MURMUR_RELAY_TIMEOUT', '0.5', 'server.relay_timeout', 0.5],
             ['MURMUR_RELAY_SENDS_PER_MINUTE', '42', 'server.relay_sends_per_minute', 42],
             ['MURMUR_MAX_PAYLOAD_BYTES', '32000', 'server.max_payload_bytes', 32000],
+            ['MURMUR_PRESENCE', 'false', 'server.presence', false],
+            ['MURMUR_PRESENCE_MAX_MEMBERS', '17', 'server.presence_max_members', 17],
+            ['MURMUR_PRESENCE_MAX_MEMBER_BYTES', '1024', 'server.presence_max_member_bytes', 1024],
+            ['MURMUR_PRESENCE_LEAVE_GRACE', '0.5', 'server.presence_leave_grace', 0.5],
             ['MURMUR_MAX_BUFFER_BYTES', '65536', 'server.max_buffer_bytes', 65536],
             ['MURMUR_ALLOWED_ORIGINS', 'https://a.test, https://b.test,,https://c.test', 'server.allowed_origins', ['https://a.test', 'https://b.test', 'https://c.test']],
             ['MURMUR_ALLOWED_ORIGINS', ' ', 'server.allowed_origins', []],

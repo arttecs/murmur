@@ -73,11 +73,14 @@ return [
         'presence' => filter_var($setting('MURMUR_PRESENCE', true), FILTER_VALIDATE_BOOL, FILTER_NULL_ON_FAILURE)
             ?? throw new InvalidArgumentException('The MURMUR_PRESENCE setting must be a boolean.'),
         /** Maximum distinct members in one presence channel. */
-        'presence_max_members' => $setting('MURMUR_PRESENCE_MAX_MEMBERS', 100),
+        'presence_max_members' => filter_var($setting('MURMUR_PRESENCE_MAX_MEMBERS', 100), FILTER_VALIDATE_INT, FILTER_NULL_ON_FAILURE)
+            ?? throw new InvalidArgumentException('The MURMUR_PRESENCE_MAX_MEMBERS setting must be an integer.'),
         /** Maximum encoded bytes in a signed presence member. */
-        'presence_max_member_bytes' => $setting('MURMUR_PRESENCE_MAX_MEMBER_BYTES', 2048),
+        'presence_max_member_bytes' => filter_var($setting('MURMUR_PRESENCE_MAX_MEMBER_BYTES', 2048), FILTER_VALIDATE_INT, FILTER_NULL_ON_FAILURE)
+            ?? throw new InvalidArgumentException('The MURMUR_PRESENCE_MAX_MEMBER_BYTES setting must be an integer.'),
         /** Seconds to retain an entry after the connection leaves. */
-        'presence_leave_grace' => $setting('MURMUR_PRESENCE_LEAVE_GRACE', 5),
+        'presence_leave_grace' => is_numeric($presenceGrace = $durationSetting('MURMUR_PRESENCE_LEAVE_GRACE', 5.0))
+            ? (float) $presenceGrace : throw new InvalidArgumentException('The MURMUR_PRESENCE_LEAVE_GRACE setting must be numeric.'),
         /** Changes allowed per connection per minute. */
         'subscription_changes_per_minute' => (int) env('MURMUR_SUBSCRIPTION_CHANGES_PER_MINUTE', 120),
         /** Maximum wait for a relay reply in seconds. */
