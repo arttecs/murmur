@@ -190,3 +190,15 @@ it('leaves an incompatible Redis key untouched when a batch fails', function () 
     expect(fn () => Murmur::publishToTopics(['news', 'updates'], 'updated'))->toThrow(PublishFailed::class);
     expect(await($client->get($key)))->toBe('not a stream');
 });
+
+it('prevents applications publishing presence log events directly to Redis', function () {
+    [$client, $key, $url] = redisStream();
+    config(['murmur.driver' => 'redis', 'murmur.redis.stream' => $key, 'database.redis.default' => ['url' => $url], 'database.redis.options.prefix' => '']);
+    $publisher = app(Publisher::class);
+
+    expect(fn () => $publisher->publish(new Event('presence-room', 'murmur.presence.joined')))
+        ->toThrow(PublishFailed::class);
+    expect(fn () => $publisher->publishToTopics(['presence-room'], 'murmur.presence.left'))
+        ->toThrow(PublishFailed::class);
+    expect(await($client->xlen($key)))->toBe(0);
+});
