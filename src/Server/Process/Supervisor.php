@@ -4,6 +4,7 @@ namespace Arttecs\Murmur\Server\Process;
 
 use Arttecs\Murmur\Server\PeriodicTimer;
 use Closure;
+use InvalidArgumentException;
 use React\ChildProcess\Process;
 use React\EventLoop\LoopInterface;
 use React\EventLoop\TimerInterface;
@@ -75,16 +76,19 @@ class Supervisor
     /** Reserve the address and supervise its worker processes. */
     public function run(): int
     {
-        $lock = @fopen(sys_get_temp_dir().'/murmur-'.hash('sha256', $this->address).'.lock', 'ce');
-        if ($lock === false) {
-            $this->report($this->reportFailure, "Murmur could not open the supervisor lock for {$this->address}.");
+        try {
+            $lock = $this->openLock();
+        } catch (RuntimeException $error) {
+            $this->report($this->reportFailure, $error->getMessage());
 
             return 1;
         }
 
         try {
-            if (! flock($lock, LOCK_EX | LOCK_NB)) {
-                $this->report($this->reportFailure, "Another Murmur supervisor holds the lock for {$this->address}.");
+            if (! flock($lock, LOCK_EX | LOCK_NB, $wouldBlock)) {
+                $this->report($this->reportFailure, $wouldBlock === 1
+                    ? "Another Murmur supervisor holds the lock for port {$this->port()}."
+                    : "Murmur could not lock the supervisor lock for port {$this->port()}.");
 
                 return 1;
             }
@@ -92,7 +96,7 @@ class Supervisor
             try {
                 $probe = new SocketServer($this->address, ['tcp' => ['so_reuseport' => false]], $this->loop);
                 $probe->close();
-            } catch (RuntimeException $error) {
+            } catch (InvalidArgumentException|RuntimeException $error) {
                 $this->report($this->reportFailure, $error->getMessage());
 
                 return 1;
@@ -106,6 +110,76 @@ class Supervisor
         } finally {
             fclose($lock);
         }
+    }
+
+    /** Get the port that keys the supervisor lock, whatever the spelling of the host. */
+    protected function port(): string
+    {
+        return substr((string) strrchr($this->address, ':'), 1);
+    }
+
+    /**
+     * Open the lock file in a directory only the current user can reach.
+     *
+     * @return resource
+     *
+     * @throws RuntimeException
+     */
+    protected function openLock(): mixed
+    {
+        $user = $this->currentUser();
+        $directory = $this->lockRoot().'/murmur-'.$user;
+        clearstatcache(true, $directory);
+
+        if (@lstat($directory) === false) {
+            @mkdir($directory, 0700);
+            clearstatcache(true, $directory);
+        }
+
+        $stat = @lstat($directory);
+
+        if ($stat === false || ($stat['mode'] & 0170000) !== 0040000 || $stat['uid'] !== $user || ($stat['mode'] & 0077) !== 0) {
+            throw new RuntimeException("Murmur requires [{$directory}] to be a directory owned by the current user with mode 0700.");
+        }
+
+        $lock = @fopen($directory.'/serve-'.$this->port().'.lock', 'ce');
+
+        if ($lock === false) {
+            throw new RuntimeException("Murmur could not open the supervisor lock for port {$this->port()}.");
+        }
+
+        return $lock;
+    }
+
+    /** Get the directory that holds the per-user lock directory. */
+    protected function lockRoot(): string
+    {
+        return rtrim(sys_get_temp_dir(), '/');
+    }
+
+    /**
+     * Get the effective user ID, read from a new file when ext-posix is missing.
+     *
+     * @throws RuntimeException
+     */
+    protected function currentUser(): int
+    {
+        if (function_exists('posix_geteuid')) {
+            return posix_geteuid();
+        }
+
+        $file = @tempnam($this->lockRoot(), 'murmur');
+        $owner = $file === false ? false : @fileowner($file);
+
+        if ($file !== false) {
+            @unlink($file);
+        }
+
+        if ($owner === false) {
+            throw new RuntimeException('Murmur could not determine the current user for the supervisor lock.');
+        }
+
+        return $owner;
     }
 
     /** Run the monitor and clean up all children and timers when it stops. */
@@ -308,7 +382,7 @@ class Supervisor
         try {
             $callback(...$arguments);
         } catch (Throwable $error) {
-            error_log($arguments[0] ?? $error->getMessage());
+            error_log(trim(implode(' ', array_filter($arguments, is_scalar(...))).' ('.$error->getMessage().')'));
         }
     }
 
