@@ -2,6 +2,7 @@
 
 use Arttecs\Murmur\Server\Event;
 use Arttecs\Murmur\Server\Log\RedisEventLog;
+use Arttecs\Murmur\Server\Relay\RedisSubscriptionRelay;
 use Clue\Redis\Protocol\Factory as ProtocolFactory;
 use React\Promise\Deferred;
 use React\Socket\ConnectionInterface;
@@ -162,5 +163,61 @@ it('reports trimmed history once across failed reader recoveries and again in a 
 
         ini_set('error_log', (string) $previous);
         unlink($errorLog);
+    }
+});
+
+it('replaces a stalled subscription relay and becomes healthy again', function () {
+    $socket = new SocketServer('127.0.0.1:0');
+    $relay = new RedisSubscriptionRelay(str_replace('tcp://', 'redis://', $socket->getAddress()));
+    $clients = [];
+    $firstClosed = new Deferred;
+    $subscribed = new Deferred;
+    $recovered = new Deferred;
+    $ping = false;
+
+    $socket->on('connection', function (ConnectionInterface $client) use (&$clients, &$ping, $firstClosed, $subscribed, $recovered): void {
+        $clients[] = $client;
+        $attempt = count($clients);
+        $protocol = new ProtocolFactory;
+        $parser = $protocol->createRequestParser();
+        $serializer = $protocol->createSerializer();
+        if ($attempt === 1) {
+            $client->once('close', fn () => $firstClosed->resolve(null));
+        }
+
+        $client->on('data', function (string $data) use ($client, $attempt, $parser, $serializer, &$ping, $subscribed, $recovered): void {
+            foreach ($parser->pushIncoming($data) as $message) {
+                $command = $message->getValueNative();
+                if (strtolower($command[0]) === 'subscribe') {
+                    $client->write($serializer->getReplyMessage(['subscribe', $command[1], 1]));
+                    ($attempt === 1 ? $subscribed : $recovered)->resolve(null);
+                } elseif (strtolower($command[0]) === 'ping') {
+                    $ping = true;
+                    if ($attempt > 1) {
+                        $client->write($serializer->getReplyMessage(['pong', '']));
+                    }
+                }
+            }
+        });
+    });
+
+    try {
+        expect($relay->healthy())->toBeFalse();
+        $relay->listen(str_repeat('a', 16), fn () => []);
+        await(timeout($subscribed->promise(), 1));
+        \React\Async\delay(0.01);
+        expect($relay->healthy())->toBeTrue();
+        await(timeout($firstClosed->promise(), 4));
+        expect($ping)->toBeTrue()->and($relay->healthy())->toBeFalse();
+        await(timeout($recovered->promise(), 1));
+        \React\Async\delay(0.01);
+        expect($relay->healthy())->toBeTrue()
+            ->and((new ReflectionProperty($relay, 'backoff'))->getValue($relay))->toBe(0.1);
+    } finally {
+        $relay->close();
+        $socket->close();
+        foreach ($clients as $client) {
+            $client->close();
+        }
     }
 });

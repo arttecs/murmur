@@ -93,3 +93,37 @@ it('provides a relay for Redis and supports an optional relay factory', function
     expect($manager->subscriptionRelay())->toBe($relay);
     $relay->close();
 });
+
+it('uses the configured Redis subscription relay address and bounds envelope size', function () {
+    config([
+        'murmur.driver' => 'redis',
+        'murmur.redis.url' => 'redis://127.0.0.1:6380',
+        'murmur.redis.relay_prefix' => 'custom:relay',
+        'murmur.server.max_topics_per_connection' => 2,
+    ]);
+    $relay = app(MurmurManager::class)->subscriptionRelay();
+    expect((new ReflectionProperty($relay, 'redisUrl'))->getValue($relay))->toBe('redis://127.0.0.1:6380')
+        ->and((new ReflectionMethod($relay, 'channel'))->invoke($relay, str_repeat('a', 16)))->toBe('custom:relay:'.str_repeat('a', 16));
+
+    $handler = new ReflectionProperty($relay, 'handler');
+    $calls = 0;
+    $handler->setValue($relay, function () use (&$calls): array {
+        $calls++;
+
+        return [];
+    });
+    $receive = new ReflectionMethod($relay, 'receive');
+    $receive->invoke($relay, json_encode([
+        'type' => 'request',
+        'id' => str_repeat('a', 32),
+        'from' => str_repeat('b', 16),
+        'payload' => ['padding' => str_repeat('x', 32_000)],
+    ], JSON_THROW_ON_ERROR));
+    expect($calls)->toBe(0);
+    $relay->close();
+});
+
+it('rejects an invalid Redis relay prefix', function (string $prefix) {
+    expect(fn () => new RedisSubscriptionRelay('redis://127.0.0.1:6379', $prefix))
+        ->toThrow(InvalidArgumentException::class, 'relay prefix');
+})->with(['', 'invalid prefix', "invalid\x7f"]);

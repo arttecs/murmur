@@ -229,12 +229,12 @@ class Server
     protected function bind(): void
     {
         $registry = $this->config->liveSubscriptions
-            ? new SubscriptionRegistry($this->config, $this->hub, $this->loop, $this->metrics)
+            ? new SubscriptionRegistry($this->config, $this->hub, $this->loop)
             : null;
         $accepting = fn (): bool => $this->shutdown === null;
         $change = $registry === null
             ? null
-            : new SubscriptionChangeHandler($this->config, $registry, $this->authorizer, $accepting, $this->metrics, $this->relay);
+            : new SubscriptionChangeHandler($this->config, $registry, $this->authorizer, $accepting, $this->metrics, $this->relay, loop: $this->loop);
         $sse = new SseHandler(
             $this->config,
             $this->log,

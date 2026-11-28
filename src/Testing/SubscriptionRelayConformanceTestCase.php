@@ -4,6 +4,8 @@ namespace Arttecs\Murmur\Testing;
 
 use Arttecs\Murmur\Contracts\SubscriptionRelay;
 use PHPUnit\Framework\TestCase;
+use React\Promise\Deferred;
+use RuntimeException;
 
 use function React\Promise\all;
 use function React\Promise\Timer\sleep;
@@ -13,7 +15,7 @@ abstract class SubscriptionRelayConformanceTestCase extends TestCase
 {
     use AwaitsPromises;
 
-    /** Relays to close before releasing the fixture loop. */
+    /** @var list<SubscriptionRelay> Relays to close before releasing the fixture loop. */
     protected array $relays = [];
 
     /** Create an endpoint sharing this test's transport and loop. */
@@ -32,6 +34,24 @@ abstract class SubscriptionRelayConformanceTestCase extends TestCase
         ])));
     }
 
+    /** Preserve JSON payload types and deliver to the addressed listener only. */
+    public function test_round_trips_json_types_without_delivering_to_another_node(): void
+    {
+        $sender = $this->endpoint('a');
+        $this->endpoint('b', fn (array $request): array => $request);
+        $unexpected = [];
+        $this->endpoint('c', function (array $request) use (&$unexpected): array {
+            $unexpected[] = $request;
+
+            return [];
+        });
+
+        $payload = ['number' => 42, 'nested' => [[null, 'Olá']]];
+        self::assertSame($payload, $this->await($sender->send(str_repeat('b', 16), $payload, 1)));
+        $this->await(sleep(0.01, $this->loop));
+        self::assertSame([], $unexpected);
+    }
+
     /** Verify that an absent listener resolves before the deadline. */
     public function test_resolves_immediately_for_an_absent_listener(): void
     {
@@ -45,7 +65,7 @@ abstract class SubscriptionRelayConformanceTestCase extends TestCase
     public function test_times_out_when_a_listener_cannot_reply(): void
     {
         $sender = $this->endpoint('a');
-        $this->endpoint('b', fn () => throw new \RuntimeException('No reply'));
+        $this->endpoint('b', fn () => throw new RuntimeException('No reply'));
         $start = hrtime(true);
         self::assertNull($this->await($sender->send(str_repeat('b', 16), [], 0.05)));
         self::assertGreaterThanOrEqual(0.045, (hrtime(true) - $start) / 1e9);
@@ -55,10 +75,19 @@ abstract class SubscriptionRelayConformanceTestCase extends TestCase
     public function test_close_settles_pending_requests_and_stops_delivery(): void
     {
         $sender = $this->endpoint('a');
-        $receiver = $this->endpoint('b');
+        $received = new Deferred;
+        $receiver = $this->endpoint('b', function () use ($received): never {
+            $received->resolve(null);
+
+            throw new RuntimeException('No reply');
+        });
         $pending = $sender->send(str_repeat('b', 16), [1], 2);
+        $this->await($received->promise());
+        $start = hrtime(true);
+        $sender->close();
         $sender->close();
         self::assertNull($this->await($pending));
+        self::assertLessThan(0.5, (hrtime(true) - $start) / 1e9);
         self::assertFalse($sender->healthy());
         self::assertNull($this->await($receiver->send(str_repeat('a', 16), [2], 1)));
         $receiver->close();

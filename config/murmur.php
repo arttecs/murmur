@@ -71,6 +71,9 @@ return [
         'subscription_changes_per_minute' => (int) env('MURMUR_SUBSCRIPTION_CHANGES_PER_MINUTE', 120),
         /** Maximum wait for a relay reply in seconds. */
         'relay_timeout' => (float) env('MURMUR_RELAY_TIMEOUT', 2.0),
+
+        /** Maximum burst and refill per minute for outbound subscription relay requests. */
+        'relay_sends_per_minute' => (int) env('MURMUR_RELAY_SENDS_PER_MINUTE', 6000),
         /** Maximum buffered bytes per SSE connection. Lower this to shed slow subscribers earlier. */
         'max_buffer_bytes' => (int) env('MURMUR_MAX_BUFFER_BYTES', 1048576),
         /**
@@ -141,7 +144,7 @@ return [
         /** Redis URL used by the server for live reading and replay. */
         'url' => (string) env('MURMUR_REDIS_URL', 'redis://127.0.0.1:6379'),
         /** Pub/Sub channel prefix for relaying subscription changes. */
-        'relay_prefix' => (string) env('MURMUR_REDIS_RELAY_PREFIX', 'murmur:relay'),
+        'relay_prefix' => (string) $setting('MURMUR_REDIS_RELAY_PREFIX', 'murmur:relay'),
         /** Stream name before Laravel's Redis key prefix. Set this to isolate applications in one database. */
         'stream' => (string) env('MURMUR_REDIS_STREAM', 'murmur:events'),
         /** Seconds allowed for a Redis query outside the blocking live read. Increase this for slower Redis round trips. */

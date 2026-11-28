@@ -63,6 +63,7 @@ class ServeCommand extends Command
 
             $gcInterval = (float) $gcInterval;
             $backend->validate($config->maxSockets);
+            $relay = $config->liveSubscriptions ? $manager->subscriptionRelay() : null;
             $metrics = $manager->metricsConfiguration();
             $lifecycle = LifecycleConfig::from(config());
             $recorder = $lifecycle === null ? null : new LifecycleRecorder($lifecycle->buffer);
@@ -73,7 +74,6 @@ class ServeCommand extends Command
                 $this->workerCommand(),
                 $lifecycle,
                 $recorder,
-                $config->liveSubscriptions ? $manager->subscriptionRelay() : null,
             );
         } catch (InvalidArgumentException $exception) {
             $this->error($exception->getMessage());
@@ -125,6 +125,7 @@ class ServeCommand extends Command
                 $channel === null ? null : Log::channel($channel),
                 $manager->subscriptionAuthorizer(),
                 $recorder,
+                $relay,
             );
             $manager->callServingCallbacks($server, $loop);
 
@@ -304,6 +305,7 @@ class ServeCommand extends Command
             liveSubscriptions: $liveSubscriptions,
             subscriptionChangesPerMinute: (int) config('murmur.server.subscription_changes_per_minute'),
             relayTimeoutSeconds: (float) config('murmur.server.relay_timeout'),
+            relaySendsPerMinute: (int) config('murmur.server.relay_sends_per_minute', 6000),
         );
     }
 
