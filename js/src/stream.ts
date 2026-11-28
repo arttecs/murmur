@@ -1,6 +1,6 @@
 import { parseEnvelope } from './envelope.js'
 import { invokeListener } from './invoke-listener.js'
-import { readRequestedCursor, Transport, type RetryOptions } from './transport.js'
+import { eventSourceAttempt, readRequestedCursor, Transport, type RetryOptions } from './transport.js'
 
 /** Overrides the client's retry settings for one stream. */
 export interface StreamOptions extends Partial<RetryOptions> {
@@ -38,10 +38,8 @@ export class MurmurStream {
     this.onClose = onClose
     let stalledAttempts = 0
     this.transport = new Transport(
-      eventSource,
-      withCredentials,
       retryOptions,
-      (_signal, lastEventId) => this.connectionUrl(lastEventId),
+      (_signal, lastEventId) => eventSourceAttempt(this.connectionUrl(lastEventId), eventSource, withCredentials),
       (event, data) => this.receive(event, data),
       (status, madeProgress) => {
         if (status === 'disconnected') {

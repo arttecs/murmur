@@ -1,7 +1,42 @@
+/** The source operations used by the transport. @internal */
+export interface StreamSource {
+  /** Registers a stream event listener. */
+  addEventListener(type: string, listener: (event: Event) => void): void
+  /** Removes a stream event listener. */
+  removeEventListener(type: string, listener: (event: Event) => void): void
+  /** Stops the stream. */
+  close(): void
+}
+
+/** The wire transport used by an attempt. @internal */
+export type StreamKind = 'fetch' | 'eventsource'
+
+/** A prepared connection attempt. @internal */
+export type StreamAttempt = {
+  /** The destination URL. */
+  url: string
+  /** The source kind. */
+  kind: StreamKind
+  /** Opens the prepared stream. */
+  open: () => StreamSource
+}
+
+/** Prepares a native or injected EventSource connection. @internal */
+export function eventSourceAttempt(url: string, source: typeof EventSource | undefined, withCredentials: boolean): StreamAttempt {
+  return {
+    url,
+    kind: 'eventsource',
+    open: () => {
+      const EventSource = source ?? globalThis.EventSource
+      return withCredentials ? new EventSource(url, { withCredentials: true }) : new EventSource(url)
+    },
+  }
+}
+
 /** The current source and the listeners registered on it. */
 type Connection = {
   /** The active event source. */
-  source: EventSource
+  source: StreamSource
   /** Whether the source has opened. */
   opened: boolean
   /** Whether the server has acknowledged attachment. */
@@ -100,13 +135,11 @@ export class Transport {
 
   /** Creates a transport that prepares a fresh URL for every attempt. */
   public constructor(
-    protected readonly eventSource: typeof EventSource | undefined,
-    protected readonly withCredentials: boolean,
     protected readonly retryOptions: RetryOptions,
-    protected readonly connectionUrl: (signal: AbortSignal, lastEventId: string | undefined) => string | undefined | Promise<string | undefined>,
+    protected readonly prepare: (signal: AbortSignal, lastEventId: string | undefined) => StreamAttempt | undefined | Promise<StreamAttempt | undefined>,
     protected readonly onMessage: (event: string, data: string) => void,
-    protected readonly onStatus: (event: 'connected' | 'disconnected', madeProgress: boolean) => void,
-    protected readonly onPreOpenError?: (url: string, status: number | undefined) => void,
+    protected readonly onStatus: (event: 'connected' | 'disconnected', madeProgress: boolean, kind?: StreamKind) => void,
+    protected readonly onPreOpenError?: (url: string, status: number | undefined, code: string | undefined, kind: StreamKind) => void,
     protected readonly initialCursor?: string,
   ) {}
 
@@ -182,14 +215,12 @@ export class Transport {
     const attempt = new AbortController()
     this.pending = attempt
     try {
-      const url = await this.connectionUrl(attempt.signal, this.lastEventId)
-      if (attempt.signal.aborted || url === undefined) {
+      const prepared = await this.prepare(attempt.signal, this.lastEventId)
+      if (attempt.signal.aborted || prepared === undefined) {
         return
       }
 
-      const EventSource = this.eventSource ?? globalThis.EventSource
-      const source = this.withCredentials ? new EventSource(url, { withCredentials: true }) : new EventSource(url)
-      this.attach(source, url)
+      this.attach(prepared.open(), prepared.url, prepared.kind)
     } catch (error) {
       if (!attempt.signal.aborted) {
         this.handleFailure(error instanceof RetryAfterError ? error.delayMs : undefined)
@@ -202,7 +233,7 @@ export class Transport {
   }
 
   /** Binds listeners to the active source, including polyfills without currentTarget. */
-  protected attach(source: EventSource, url: string): void {
+  protected attach(source: StreamSource, url: string, kind: StreamKind): void {
     const connection: Connection = {
       source,
       opened: false,
@@ -211,7 +242,7 @@ export class Transport {
       open: event => {
         if (this.connection === connection && !isMessage(event)) {
           connection.opened = true
-          this.onStatus('connected', connection.attached || connection.replayed)
+          this.onStatus('connected', connection.attached || connection.replayed, kind)
         }
       },
       error: event => {
@@ -220,9 +251,11 @@ export class Transport {
             const status = 'status' in event && typeof event.status === 'number' ? event.status
               : 'code' in event && typeof event.code === 'number' ? event.code
                 : undefined
-            this.onPreOpenError?.(url, status)
+            const code = 'code' in event && typeof event.code === 'string' ? event.code : undefined
+            this.onPreOpenError?.(url, status, code, kind)
           }
-          this.handleFailure()
+          const delay = 'retryAfterMs' in event && typeof event.retryAfterMs === 'number' ? event.retryAfterMs : undefined
+          this.handleFailure(delay)
         }
       },
       message: event => {

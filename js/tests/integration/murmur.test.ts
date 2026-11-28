@@ -6,10 +6,12 @@ import { MurmurConnector } from '../../src/echo'
 import { Murmur, type MurmurOptions } from '../../src/index'
 import { close, listen, publish, startMurmur, tokenFor } from './server'
 
-/** A request made by the real EventSource and the server's response status. */
+/** An observed stream request and response. */
 type Attempt = {
   /** The address the client requested. */
   url: URL
+  /** Subscription fields from either wire format. */
+  parameters: URLSearchParams
   /** The status returned by the server. */
   status?: number
   /** The cursor sent by the server's attach marker. */
@@ -17,6 +19,9 @@ type Attempt = {
   /** Aborts the HTTP response without affecting other SSE requests. */
   interrupt: () => void
 }
+
+/** The multiplexed transport under test. */
+let transport: 'fetch' | 'eventsource'
 
 /** The server shared by the integration cases. */
 let murmur: Awaited<ReturnType<typeof startMurmur>>
@@ -76,38 +81,55 @@ function client(
   attempts: Attempt[] = [],
   beforeReconnect?: () => Promise<void>,
 ): Murmur {
-  /** Observes SSE requests without changing the wire data or EventSource behavior. */
+  /** Records and forwards an SSE request with an independently interruptible signal. */
+  const observe: typeof fetch = async (input, request) => {
+    if (beforeReconnect && attempts.length > 0) {
+      await beforeReconnect()
+    }
+    const url = new URL(input instanceof Request ? input.url : input)
+    const parameters = new URLSearchParams(url.search)
+    if (request?.method === 'POST') {
+      const body = JSON.parse(String(request.body))
+      for (const field of ['topics', 'connection', 'fresh']) {
+        if (body[field] !== undefined) parameters.set(field, String(body[field]))
+      }
+      if (body.tokens !== undefined) parameters.set('token', String(body.tokens))
+      const cursor = new Headers(request.headers).get('Last-Event-ID')
+      if (cursor !== null) parameters.set('lastEventId', cursor)
+    }
+    const controller = new AbortController()
+    const attempt: Attempt = { url, parameters, interrupt: () => controller.abort(new Error('SSE connection interrupted')) }
+    attempts.push(attempt)
+    const signal = request?.signal
+      ? AbortSignal.any([request.signal, controller.signal])
+      : controller.signal
+    const response = await fetch(input, { ...request, signal })
+    attempt.status = response.status
+    return response
+  }
+
+  /** Observes signed GET streams and EventSource multiplexed connections. */
   class ObservedEventSource extends EventSource {
-    /** Opens the real EventSource and records its HTTP requests. */
+    /** Records the cursor announced by the server on attachment. */
     public constructor(url: string | URL, init?: EventSourceInit) {
       let current: Attempt | undefined
       super(url, {
         ...init,
         fetch: async (url, request) => {
-          if (beforeReconnect && attempts.length > 0) {
-            await beforeReconnect()
-          }
-          const controller = new AbortController()
-          const attempt: Attempt = { url: new URL(url), interrupt: () => controller.abort(new Error('SSE connection interrupted')) }
-          current = attempt
-          attempts.push(attempt)
-          const signal = request?.signal
-            ? AbortSignal.any([request.signal, controller.signal])
-            : controller.signal
-          const response = await fetch(url, { ...request, signal })
-          attempt.status = response.status
+          const response = await observe(url, request)
+          current = attempts.at(-1)
           return response
         },
       })
       this.addEventListener('murmur.attached', (event: MessageEvent) => {
-        if (current) {
-          current.attached = event.lastEventId
-        }
+        if (current) current.attached = event.lastEventId
       })
     }
   }
 
-  const m = new Murmur({ url: `${murmur.address}/sse`, EventSource: ObservedEventSource, ...options })
+  const m = new Murmur({
+    url: `${murmur.address}/sse`, EventSource: ObservedEventSource, streamFetch: observe, transport, ...options,
+  })
   clients.push(m)
   return m
 }
@@ -128,8 +150,9 @@ async function expectNoRetry(attempts: Attempt[], count: number, retryDelay: num
   expect(attempts).toHaveLength(count)
 }
 
-describe('Murmur client and PHP server', () => {
+describe.each(['fetch', 'eventsource'] as const)('Murmur client and PHP server (%s)', kind => {
   beforeAll(async () => {
+    transport = kind
     murmur = await startMurmur()
   }, 10_000)
 
@@ -222,8 +245,12 @@ describe('Murmur client and PHP server', () => {
       { channel_name: 'private-first' }, { channel_name: 'private-denied' }, { channel_name: 'private-second' },
     ]))
     expect(attempts).toHaveLength(1)
-    expect(attempts[0]?.url.searchParams.get('topics')).toBe('private-first,private-second')
-    expect(attempts[0]?.url.searchParams.get('token')?.split(',')).toHaveLength(2)
+    expect(attempts[0]?.parameters.get('topics')).toBe('private-first,private-second')
+    expect(attempts[0]?.parameters.get('token')?.split(',')).toHaveLength(2)
+    if (kind === 'fetch') {
+      expect(attempts[0]?.url.searchParams.has('token')).toBe(false)
+      expect(attempts[0]?.url.searchParams.has('topics')).toBe(false)
+    }
   })
 
   it('resolves namespaced and literal channel listeners from real event names', async () => {
@@ -283,8 +310,8 @@ describe('Murmur client and PHP server', () => {
     expect(disconnected).toHaveBeenCalledExactlyOnceWith()
     expect(requests).toEqual([{ channel_name: topic }, { channel_name: topic, socket_id: m.socketId() }])
     expect(attempts.map(attempt => attempt.status)).toEqual([200, 200])
-    expect(attempts[1]?.url.searchParams.get('token')).not.toBe(attempts[0]?.url.searchParams.get('token'))
-    expect(attempts[1]?.url.searchParams.get('lastEventId')).toBe(firstId)
+    expect(attempts[1]?.parameters.get('token')).not.toBe(attempts[0]?.parameters.get('token'))
+    expect(attempts[1]?.parameters.get('lastEventId')).toBe(firstId)
     expect(m.stats()).toMatchObject({ connections: 2, events: 3, lastEventId: lastId })
   })
 
@@ -303,7 +330,7 @@ describe('Murmur client and PHP server', () => {
     const beforeJoin = await publish(murmur.address, 'second-join', 'updated', 'before join')
     m.channel('second-join').listen('.updated', second)
     await vi.waitFor(() => expect(m.stats().lastEventId).toBe(beforeJoin), waitOptions)
-    expect(attempts[1]?.url.searchParams.get('fresh')).toBe('second-join')
+    expect(attempts[1]?.parameters.get('fresh')).toBe('second-join')
     expect(second).not.toHaveBeenCalled()
 
     attempts[1]?.interrupt()
@@ -313,8 +340,8 @@ describe('Murmur client and PHP server', () => {
 
     await vi.waitFor(() => expect(second).toHaveBeenCalledExactlyOnceWith('during outage'), waitOptions)
     expect(attempts).toHaveLength(3)
-    expect(attempts[2]?.url.searchParams.has('fresh')).toBe(false)
-    expect(attempts[2]?.url.searchParams.get('lastEventId')).toBe(beforeJoin)
+    expect(attempts[2]?.parameters.has('fresh')).toBe(false)
+    expect(attempts[2]?.parameters.get('lastEventId')).toBe(beforeJoin)
     expect(m.stats().lastEventId).toBe(duringOutage)
 
     await publish(murmur.address, 'second-join', 'updated', 'live again')
@@ -350,6 +377,15 @@ describe('Murmur client and PHP server', () => {
       url: `${murmur.address}/sse`,
       authEndpoint: endpoint,
       EventSource: InterruptibleEventSource,
+      transport: kind,
+      streamFetch: (url: RequestInfo | URL, request?: RequestInit) => {
+        const interrupt = new AbortController()
+        connections.push(interrupt)
+        const signal = request?.signal
+          ? AbortSignal.any([request.signal, interrupt.signal])
+          : interrupt.signal
+        return fetch(url, { ...request, signal })
+      },
       retryMs: 20,
     })
     const subscribed = vi.fn()
@@ -416,8 +452,8 @@ describe('Murmur client and PHP server', () => {
     }, waitOptions)
 
     expect(attempts).toHaveLength(2)
-    expect(attempts[1]?.url.searchParams.get('connection')).toBe(id)
-    expect(attempts[1]?.url.searchParams.get('lastEventId')).toBe(firstId)
+    expect(attempts[1]?.parameters.get('connection')).toBe(id)
+    expect(attempts[1]?.parameters.get('lastEventId')).toBe(firstId)
     expect(senderUpdates.mock.calls).toEqual([['first'], ['second']])
     expect(recipientUpdates.mock.calls).toEqual([
       ['excluded live'], ['first'], ['excluded during outage'], ['second'],
@@ -432,12 +468,12 @@ describe('Murmur client and PHP server', () => {
     const attempts: Attempt[] = []
     client({ retryMs: 25 }, attempts).stream(streamUrl(topic, ahead, 60)).on('entry', received)
     await vi.waitFor(() => expect(attempts[0]?.attached).toBe(tail), waitOptions)
-    expect(attempts[0]?.url.searchParams.get('lastEventId')).toBe(ahead)
+    expect(attempts[0]?.parameters.get('lastEventId')).toBe(ahead)
     expect(received).not.toHaveBeenCalled()
 
     attempts[0]?.interrupt()
     await vi.waitFor(() => expect(attempts[1]?.attached).toBe(tail), waitOptions)
-    expect(attempts[1]?.url.searchParams.get('lastEventId')).toBe(tail)
+    expect(attempts[1]?.parameters.get('lastEventId')).toBe(tail)
     expect(received).not.toHaveBeenCalled()
   })
 
