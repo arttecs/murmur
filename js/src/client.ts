@@ -1,8 +1,10 @@
+import { FetchSource } from './fetch-source.js'
+import { retryAfterDelay } from './retry-after.js'
 import { Channel, type ChannelListeners } from './channel.js'
 import { parseEnvelope } from './envelope.js'
 import { invokeListener } from './invoke-listener.js'
 import { MurmurStream, type StreamOptions } from './stream.js'
-import { RetryAfterError, Transport, validateRetryOptions, type RetryOptions } from './transport.js'
+import { eventSourceAttempt, RetryAfterError, Transport, type StreamAttempt, type StreamKind, validateRetryOptions, type RetryOptions } from './transport.js'
 
 /** Configures the built-in authorization request. */
 export interface AuthOptions {
@@ -48,6 +50,12 @@ export interface MurmurOptions extends Partial<RetryOptions> {
 
   /** The limit on consecutive independent stream attempts without attachment or replay progress. */
   streamMaxFailures?: number
+
+  /** Selects the transport for multiplexed streams. Defaults to auto. */
+  transport?: 'auto' | 'fetch' | 'eventsource'
+
+  /** The fetch implementation used for stream requests. */
+  streamFetch?: typeof fetch
 
   /** The fetch implementation used for authorization requests. */
   fetch?: typeof fetch
@@ -175,27 +183,6 @@ class AuthorizationResponseError extends Error {
   }
 }
 
-/** Matches the complete IMF-fixdate syntax before passing a timestamp to Date.parse. */
-const imfFixdate = /^(Mon|Tue|Wed|Thu|Fri|Sat|Sun), [0-9]{2} (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) [0-9]{4} [0-9]{2}:[0-9]{2}:[0-9]{2} GMT(?![\s\S])/
-
-/** Converts Retry-After delay-seconds or an IMF-fixdate to a delay in milliseconds. */
-function retryAfterDelay(header: string | null): number {
-  const value = header?.trim() ?? ''
-  if (/^\d+$/.test(value)) {
-    return Number(value) * 1000
-  }
-  if (!imfFixdate.test(value)) {
-    return 0
-  }
-
-  const utc = value.replace('23:59:60 GMT', '23:59:59 GMT')
-  const time = Date.parse(utc)
-  if (new Date(time).toUTCString() !== utc) {
-    return 0
-  }
-  return Math.max(0, time + (utc === value ? 0 : 1000) - Date.now())
-}
-
 /** Multiplexes channel subscriptions and opens independent streams. */
 export class Murmur {
   /** The joined channels and their callbacks, indexed by subscription name and kind. */
@@ -274,6 +261,27 @@ export class Murmur {
   /** Whether the client has been permanently closed. */
   protected closed = false
 
+  /** Capabilities announced on the current connection. */
+  protected readonly capabilities = new Set<string>()
+
+  /** Whether automatic transport negotiation is enabled. */
+  protected readonly autoTransport: boolean
+
+  /** The transport to use for the next attempt. */
+  protected nextTransport: StreamKind
+
+  /** Whether the client has permanently selected EventSource. */
+  protected eventSourcePinned = false
+
+  /** The private credentials sent on the current attempt. */
+  protected attemptTokens = new Set<string>()
+
+  /** Whether fetch has opened successfully at least once. */
+  protected fetchOpened = false
+
+  /** The transport of the currently open stream. */
+  protected openTransport?: StreamKind
+
   /** Creates a client for the given streaming endpoint. */
   public constructor(protected readonly options: MurmurOptions) {
     const retryMs = options.retryMs ?? 3000
@@ -292,14 +300,20 @@ export class Murmur {
     this.streamMaxFailures = options.streamMaxFailures ?? 8
     validateFailureLimit(this.streamMaxFailures, 'streamMaxFailures')
 
+    this.autoTransport = (options.transport ?? 'auto') === 'auto' && options.EventSource === undefined &&
+      typeof (options.streamFetch ?? globalThis.fetch) === 'function' &&
+      typeof ReadableStream === 'function' && typeof TextDecoder === 'function' && typeof AbortController === 'function'
+    this.nextTransport = options.transport === 'fetch' || this.autoTransport ? 'fetch' : 'eventsource'
+
     this.transport = new Transport(
-      options.EventSource,
-      options.withCredentials ?? false,
       this.retryOptions,
-      (signal, lastEventId) => this.connectionUrl(signal, lastEventId),
+      (signal, lastEventId) => this.prepareStream(signal, lastEventId),
       (event, data) => this.receive(event, data),
-      event => {
+      (event, _madeProgress, kind) => {
+        this.openTransport = kind
+        this.capabilities.clear()
         if (event === 'connected') {
+          if (kind === 'fetch') this.fetchOpened = true
           this.counts.connections++
         } else {
           this.attemptSubscriptions = []
@@ -307,7 +321,7 @@ export class Murmur {
         }
         this.emit(event)
       },
-      (url, status) => this.refreshAfterPreOpenError(url, status),
+      (url, status, code, kind) => this.handlePreOpenError(url, status, code, kind),
     )
   }
 
@@ -516,8 +530,25 @@ export class Murmur {
     this.transport.setEvents(events)
   }
 
-  /** Builds the stream URL for the current subscriptions. */
-  protected async connectionUrl(signal: AbortSignal, lastEventId: string | undefined): Promise<string | undefined> {
+  /** Selects the next transport and preserves credential failure handling. */
+  protected handlePreOpenError(_url: string, status: number | undefined, code: string | undefined, kind: StreamKind): void {
+    const originRejected = status === 403 && code === 'origin_not_allowed'
+    if (this.autoTransport && !this.eventSourcePinned) {
+      if (kind === 'fetch' && (status === 404 || status === 405 || originRejected)) {
+        this.eventSourcePinned = true
+        this.nextTransport = 'eventsource'
+        return
+      }
+      if (!this.fetchOpened && status === undefined && typeof globalThis.EventSource === 'function') {
+        this.nextTransport = kind === 'fetch' ? 'eventsource' : 'fetch'
+      }
+    }
+    if (!originRejected) this.refreshAfterPreOpenError(status)
+  }
+
+  /** Builds a stream request for the current subscriptions. */
+  protected async prepareStream(signal: AbortSignal, lastEventId: string | undefined): Promise<StreamAttempt | undefined> {
+    this.capabilities.clear()
     const requested = [...this.topics.keys()]
     const privateTopics = requested.filter(topic => topic.startsWith(privatePrefix))
     await this.authorize(privateTopics.filter(topic => !this.deniedTopics.has(topic)), signal)
@@ -530,14 +561,39 @@ export class Murmur {
     }
 
     const url = new URL(this.options.url, globalThis.location?.href)
-    url.searchParams.set('topics', topics.join(','))
-    url.searchParams.delete('token')
     const tokens = new Set<string>()
     for (const topic of topics) {
       for (const { token } of this.cachedTokens.get(topic) ?? []) {
         tokens.add(token)
       }
     }
+    for (const field of ['topics', 'token', 'connection', 'lastEventId', 'fresh']) {
+      url.searchParams.delete(field)
+    }
+
+    const subscriptions = [...this.channels.values()].filter(({ channel }) => !this.deniedTopics.has(channel.name))
+    const fresh = lastEventId === undefined ? [] : topics.filter(topic => this.topics.get(topic)?.pending)
+    this.attemptTokens = tokens
+    if (this.nextTransport === 'fetch') {
+      this.attemptSubscriptions = subscriptions
+      return {
+        url: url.href,
+        kind: 'fetch',
+        open: () => new FetchSource(url.href, {
+          fetch: this.options.streamFetch ?? globalThis.fetch.bind(globalThis),
+          body: {
+            topics,
+            tokens: tokens.size > 0 ? [...tokens] : undefined,
+            connection: this.connectionId,
+            fresh: fresh.length > 0 ? fresh : undefined,
+          },
+          lastEventId,
+          credentials: this.options.withCredentials ? 'include' : 'same-origin',
+        }),
+      }
+    }
+
+    url.searchParams.set('topics', topics.join(','))
     if (tokens.size > 0) {
       url.searchParams.set('token', [...tokens].join(','))
     }
@@ -553,24 +609,11 @@ export class Murmur {
       return
     }
 
-    url.searchParams.delete('lastEventId')
-    if (lastEventId !== undefined) {
-      url.searchParams.set('lastEventId', lastEventId)
-    }
-    url.searchParams.delete('connection')
-    if (this.connectionId !== undefined) {
-      url.searchParams.set('connection', this.connectionId)
-    }
-    const subscriptions = [...this.channels.values()].filter(({ channel }) => !this.deniedTopics.has(channel.name))
-    url.searchParams.delete('fresh')
-    if (lastEventId !== undefined) {
-      const fresh = topics.filter(topic => this.topics.get(topic)?.pending)
-      if (fresh.length > 0) {
-        url.searchParams.set('fresh', fresh.join(','))
-      }
-    }
+    if (lastEventId !== undefined) url.searchParams.set('lastEventId', lastEventId)
+    if (this.connectionId !== undefined) url.searchParams.set('connection', this.connectionId)
+    if (fresh.length > 0) url.searchParams.set('fresh', fresh.join(','))
     this.attemptSubscriptions = subscriptions
-    return url.href
+    return eventSourceAttempt(url.href, this.options.EventSource, this.options.withCredentials ?? false)
   }
 
   /** Reports a shared connection preparation state to the connector. */
@@ -680,12 +723,11 @@ export class Murmur {
   }
 
   /** Refreshes credentials on exponentially spaced pre-open failures that could indicate rejection. */
-  protected refreshAfterPreOpenError(url: string, status: number | undefined): void {
+  protected refreshAfterPreOpenError(status: number | undefined): void {
     if (status !== undefined && status !== 401 && status !== 403) {
       return
     }
-    const sent = new URL(url).searchParams.get('token')
-    if (sent === null) {
+    if (this.attemptTokens.size === 0) {
       return
     }
 
@@ -695,9 +737,8 @@ export class Murmur {
       return
     }
     this.nextCredentialRefresh *= 2
-    const rejected = new Set(sent.split(','))
     for (const [topic, tokens] of this.cachedTokens) {
-      if (tokens.some(({ token }) => rejected.has(token))) {
+      if (tokens.some(({ token }) => this.attemptTokens.has(token))) {
         this.cachedTokens.delete(topic)
       }
     }
@@ -813,6 +854,15 @@ export class Murmur {
       return
     }
 
+    if ('capabilities' in announcement && Array.isArray(announcement.capabilities)) {
+      for (const capability of announcement.capabilities) {
+        if (typeof capability === 'string') this.capabilities.add(capability)
+      }
+    }
+    if (this.autoTransport && !this.eventSourcePinned && this.openTransport === 'eventsource') {
+      this.nextTransport = this.capabilities.has('post') ? 'fetch' : 'eventsource'
+      this.eventSourcePinned = !('capabilities' in announcement)
+    }
     this.connectionId = announcement.connection_id
     if (announcement.protocol !== 1 && !this.protocolMismatchReported) {
       this.protocolMismatchReported = true
