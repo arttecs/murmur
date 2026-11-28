@@ -512,7 +512,7 @@ it('refuses an invalid full Redis stream hash tag at startup', function () {
 });
 
 it('rejects an invalid MURMUR_PRESENCE environment value before serving', function () {
-    $process = workerServingProcess(ServerHarness::availablePort(), ['MURMUR_PRESENCE' => 'disabled']);
+    $process = new Process([PHP_BINARY, 'vendor/bin/testbench', 'murmur:serve', '--port=0'], env: ['MURMUR_PRESENCE' => 'disabled']);
     $process->run();
     expect($process->getExitCode())->toBe(1);
     expect($process->getOutput().$process->getErrorOutput())->toContain('MURMUR_PRESENCE');
