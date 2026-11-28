@@ -29,7 +29,7 @@ class TokenVerifier
      *
      * @throws InvalidArgumentException
      */
-    public function __construct(#[SensitiveParameter] protected string $secret, ?callable $clock = null)
+    public function __construct(#[SensitiveParameter] protected string $secret, ?callable $clock = null, protected int $presenceMaxMemberBytes = Member::DEFAULT_MAX_BYTES)
     {
         Secret::assertValid($secret);
 
@@ -70,7 +70,11 @@ class TokenVerifier
         }
 
         try {
-            return new Grant($topics, $expiresAt);
+            $member = property_exists($claims, 'member')
+                ? Member::fromClaim($claims->member, $this->presenceMaxMemberBytes)
+                : null;
+
+            return new Grant($topics, $expiresAt, $member);
         } catch (InvalidArgumentException $exception) {
             throw new InvalidToken('The subscription token contains an invalid grant.', 0, $exception);
         }

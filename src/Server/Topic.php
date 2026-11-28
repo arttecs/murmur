@@ -18,10 +18,20 @@ class Topic
     }
 
     /**
-     * Determine if the given topic requires a subscription token.
+     * Determine if the given topic is private.
      */
     public static function isPrivate(string $name): bool
     {
         return str_starts_with($name, 'private-');
+    }
+
+    public static function isPresence(string $name): bool
+    {
+        return str_starts_with($name, 'presence-');
+    }
+
+    public static function requiresToken(string $name): bool
+    {
+        return static::isPrivate($name) || static::isPresence($name);
     }
 }

@@ -46,3 +46,11 @@ it('validates topics in subscription grants', function (string $topic, bool $val
         expect(fn () => new Grant([$topic], PHP_INT_MAX))->toThrow(InvalidArgumentException::class);
     }
 })->with('wire topic boundaries');
+
+it('classifies topics that need a subscription token', function (string $topic, bool $presence, bool $token) {
+    expect(Topic::isPresence($topic))->toBe($presence)->and(Topic::requiresToken($topic))->toBe($token);
+})->with([
+    ['presence-room', true, true],
+    ['private-room', false, true],
+    ['room', false, false],
+]);
