@@ -32,10 +32,11 @@ class Channel
     public function __construct(
         protected ReadableStreamInterface $input,
         protected WritableStreamInterface $output,
+        protected int $maxLineBytes = self::MAX_LINE_BYTES,
     ) {}
 
     /** Open and verify the channel inherited by the serving child. */
-    public static function inherited(LoopInterface $loop): self
+    public static function inherited(LoopInterface $loop, int $maxLineBytes = self::MAX_LINE_BYTES): self
     {
         $input = @fopen('php://fd/'.self::INPUT, 'rb');
         $output = @fopen('php://fd/'.self::OUTPUT, 'wb');
@@ -52,7 +53,7 @@ class Channel
             throw new RuntimeException('The inherited Murmur server worker channel requires pipes on descriptors 3 and 4.');
         }
 
-        return new self(new ReadableResourceStream($input, $loop), new WritableResourceStream($output, $loop));
+        return new self(new ReadableResourceStream($input, $loop), new WritableResourceStream($output, $loop), $maxLineBytes);
     }
 
     /** Decode complete messages and close the channel on an oversized line. */
@@ -63,7 +64,7 @@ class Channel
             $tail = array_pop($lines);
 
             foreach ($lines as $line) {
-                if (strlen($this->buffer) + strlen($line) > static::MAX_LINE_BYTES) {
+                if (strlen($this->buffer) + strlen($line) > $this->maxLineBytes) {
                     if ($overflow !== null) {
                         $overflow();
                     }
@@ -79,7 +80,7 @@ class Channel
                 }
             }
 
-            if (strlen($this->buffer) + strlen($tail) > static::MAX_LINE_BYTES) {
+            if (strlen($this->buffer) + strlen($tail) > $this->maxLineBytes) {
                 if ($overflow !== null) {
                     $overflow();
                 }
@@ -95,13 +96,45 @@ class Channel
     /** Register a callback for loss of the readable end. */
     public function onClose(callable $listener): void
     {
-        $this->input->on('close', $listener);
+        $notified = false;
+        $notify = function () use ($listener, &$notified): void {
+            if (! $notified) {
+                $notified = true;
+                $listener();
+            }
+        };
+        $this->input->on('close', $notify);
+        $this->output->on('close', $notify);
     }
 
     /** Write one JSON message to the channel. */
     public function send(array $message): void
     {
-        $this->output->write(json_encode($message, JSON_THROW_ON_ERROR)."\n");
+        $this->write(self::encode($message));
+    }
+
+    /** Encode a complete frame for reuse across channels. */
+    public static function encode(array $message): string
+    {
+        return json_encode($message, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE)."\n";
+    }
+
+    /** Write a frame and report whether the pipe can accept more. */
+    public function write(string $frame): bool
+    {
+        return $this->output->write($frame);
+    }
+
+    /** Continue sending when the pipe drains its backpressure buffer. */
+    public function onDrain(callable $listener): void
+    {
+        $this->output->on('drain', $listener);
+    }
+
+    /** Check whether the channel can send messages. */
+    public function writable(): bool
+    {
+        return $this->input->isReadable() && $this->output->isWritable();
     }
 
     /** Close both channel streams. */

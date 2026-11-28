@@ -71,6 +71,7 @@ class Supervisor
         protected float $readyTimeout = self::READY_TIMEOUT,
         protected float $outageTimeout = self::OUTAGE_TIMEOUT,
         protected ?Closure $notice = null,
+        protected ?Sequencer $sequencer = null,
     ) {}
 
     /** Reserve the address and supervise its worker processes. */
@@ -265,9 +266,20 @@ class Supervisor
                 $kill('readiness deadline expired');
             }
         });
-        $channel = new Channel($process->pipes[Channel::OUTPUT], $process->pipes[Channel::INPUT]);
-        $channel->receive(function (array $message) use ($index, &$failure): void {
-            if ($this->stopping || $failure !== null || isset($this->ready[$index]) || ($message['type'] ?? null) !== 'ready'
+        $channel = $this->sequencer === null
+            ? new Channel($process->pipes[Channel::OUTPUT], $process->pipes[Channel::INPUT])
+            : new Channel($process->pipes[Channel::OUTPUT], $process->pipes[Channel::INPUT], $this->sequencer->frameLimit());
+        $worker = $this->sequencer?->attach($channel, $kill);
+        $channel->receive(function (array $message) use ($index, $worker, &$failure): void {
+            if ($this->stopping || $failure !== null) {
+                return;
+            }
+
+            if ($worker !== null) {
+                $this->sequencer->receive($worker, $message);
+            }
+
+            if (isset($this->ready[$index]) || ($message['type'] ?? null) !== 'ready'
                 || ! is_string($message['address'] ?? null)) {
                 return;
             }
@@ -281,7 +293,10 @@ class Supervisor
             }
         }, fn () => $kill('oversized channel message'));
 
-        $process->on('exit', function (?int $code, ?int $signal) use ($index, $pid, &$failure): void {
+        $process->on('exit', function (?int $code, ?int $signal) use ($index, $pid, $worker, &$failure): void {
+            if ($worker !== null) {
+                $this->sequencer->detach($worker);
+            }
             $readyAt = $this->ready[$index] ?? null;
             $status = $failure ?? $this->reaped[$pid] ?? ($signal === null ? 'exit code '.($code ?? 'unknown') : "signal {$signal}");
             unset($this->children[$index], $this->ready[$index], $this->reaped[$pid]);

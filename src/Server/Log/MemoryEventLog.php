@@ -8,6 +8,7 @@ use Arttecs\Murmur\Server\Event;
 use Arttecs\Murmur\Server\EventId;
 use Arttecs\Murmur\Server\EventIdGenerator;
 use Arttecs\Murmur\Server\Replay;
+use Generator;
 use InvalidArgumentException;
 use React\Promise\PromiseInterface;
 use RuntimeException;
@@ -104,8 +105,50 @@ class MemoryEventLog implements EventLog
      */
     public function append(Event $event): Event
     {
-        $event = $event->withId($this->ids->next());
+        return $this->store($event->withId($this->ids->next()));
+    }
 
+    /** Get the capacity of this log. */
+    public function capacity(): int
+    {
+        return $this->capacity;
+    }
+
+    /** Get the lower boundary of the retained history. */
+    public function retainedFloor(): EventId
+    {
+        return $this->floor;
+    }
+
+    /**
+     * Capture the floor and a stable view of the ring without encoding the history.
+     *
+     * @return array{EventId, Generator<int, Event>}
+     */
+    public function snapshot(): array
+    {
+        return [$this->floor, self::orderedEvents($this->events, $this->next, $this->capacity)];
+    }
+
+    /**
+     * Iterate over a captured ring in append order.
+     *
+     * @param  list<Event>  $events
+     * @return Generator<int, Event>
+     */
+    protected static function orderedEvents(array $events, int $next, int $capacity): Generator
+    {
+        $count = count($events);
+        $start = $count === $capacity ? $next : 0;
+
+        for ($offset = 0; $offset < $count; $offset++) {
+            yield $events[($start + $offset) % $capacity];
+        }
+    }
+
+    /** Store an event with its assigned identifier and notify listeners. */
+    protected function store(Event $event, bool $notify = true): Event
+    {
         if (isset($this->events[$this->next])) {
             $evicted = $this->events[$this->next];
             $this->floor = $evicted->id;
@@ -122,7 +165,7 @@ class MemoryEventLog implements EventLog
         $this->topicPositions[$event->topic][] = $this->sequence++;
         $this->next = ($this->next + 1) % $this->capacity;
 
-        foreach ($this->listeners as $listener) {
+        foreach ($notify ? $this->listeners : [] as $listener) {
             try {
                 $listener($event);
             } catch (Throwable $error) {

@@ -8,6 +8,7 @@ use Arttecs\Murmur\Server\Event;
 use Arttecs\Murmur\Server\Log\MemoryEventLog;
 use Arttecs\Murmur\Server\ServerConfig;
 use Arttecs\Murmur\Server\Topic;
+use Closure;
 use Psr\Http\Message\ResponseInterface;
 use Psr\Http\Message\ServerRequestInterface;
 use React\Http\Message\Response;
@@ -24,14 +25,14 @@ class PublishHandler
     /**
      * Create a handler for the server's in-memory log.
      */
-    public function __construct(protected ServerConfig $config, protected MemoryEventLog $log) {}
+    public function __construct(protected ServerConfig $config, protected MemoryEventLog $log, protected ?Closure $forward = null) {}
 
     /**
      * Read the request body within the configured limit and validate its signature.
      *
      * @return ResponseInterface|PromiseInterface<ResponseInterface>
      */
-    public function __invoke(ServerRequestInterface $request): ResponseInterface|PromiseInterface
+    public function __invoke(ServerRequestInterface $request, ?Closure $awaitingAcknowledgement = null): ResponseInterface|PromiseInterface
     {
         $timestamp = $request->getHeaderLine('X-Murmur-Timestamp');
         $signature = $request->getHeaderLine('X-Murmur-Signature');
@@ -40,11 +41,11 @@ class PublishHandler
             return new Response(401, ['Connection' => 'close']);
         }
 
-        return RequestBody::then($request, $this->config->maxPayloadBytes, function (string|false|null $body) use ($timestamp, $signature): ResponseInterface {
+        return RequestBody::then($request, $this->config->maxPayloadBytes, function (string|false|null $body) use ($timestamp, $signature, $awaitingAcknowledgement): ResponseInterface|PromiseInterface {
             return match ($body) {
                 null => new Response(422, ['Connection' => 'close']),
                 false => new Response(413, ['Connection' => 'close']),
-                default => $this->publish($body, (int) $timestamp, $signature),
+                default => $this->publish($body, (int) $timestamp, $signature, $awaitingAcknowledgement),
             };
         });
     }
@@ -52,7 +53,7 @@ class PublishHandler
     /**
      * Verify the raw body and append events after validating the entire payload.
      */
-    protected function publish(string $body, int $timestamp, string $signature): ResponseInterface
+    protected function publish(string $body, int $timestamp, string $signature, ?Closure $awaitingAcknowledgement): ResponseInterface|PromiseInterface
     {
         if (! Signature::verify($this->config->secret, $timestamp, $body, $signature, time(), $this->config->signatureToleranceSeconds)) {
             return new Response(401);
@@ -90,12 +91,26 @@ class PublishHandler
             $events[$topic] = new Event($topic, $payload->event, $data, except: $payload->except ?? null);
         }
 
+        if ($this->forward !== null) {
+            $awaitingAcknowledgement?->__invoke();
+
+            return ($this->forward)($events)->then(fn (?array $ids): ResponseInterface => $ids === null
+                ? new Response(503)
+                : $this->accepted($batch, $ids));
+        }
+
         $ids = [];
 
         foreach ($events as $event) {
             $ids[] = (string) $this->log->append($event)->id;
         }
 
+        return $this->accepted($batch, $ids);
+    }
+
+    /** Return the IDs assigned to the completed publish. */
+    protected function accepted(bool $batch, array $ids): ResponseInterface
+    {
         return new Response(202, ['Content-Type' => 'application/json'], json_encode(
             $batch ? ['ids' => $ids] : ['id' => $ids[0]],
             JSON_THROW_ON_ERROR,

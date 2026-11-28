@@ -13,6 +13,7 @@ use Arttecs\Murmur\Server\Http\SubscriptionChangeHandler;
 use Arttecs\Murmur\Server\Http\WhisperHandler;
 use Arttecs\Murmur\Server\Log\MemoryEventLog;
 use Arttecs\Murmur\Server\Log\RedisEventLog;
+use Arttecs\Murmur\Server\Log\ReplicaEventLog;
 use Arttecs\Murmur\Server\Presence\MemoryPresenceStore;
 use Arttecs\Murmur\Server\Presence\PresenceTracker;
 use Arttecs\Murmur\Server\Relay\RedisSubscriptionRelay;
@@ -184,9 +185,14 @@ class Server
         ?LifecycleRecorder $lifecycle = null,
         protected ?SubscriptionRelay $relay = null,
         ?Closure $makePresenceStore = null,
+        protected ?Closure $forwardPublish = null,
     ) {
         if ($config->clientEvents && $relay !== null && ! $log instanceof RedisEventLog) {
             throw new \InvalidArgumentException('MURMUR_CLIENT_EVENTS requires Redis fan-out when a subscription relay is configured.');
+        }
+
+        if ($config->clientEvents && $log instanceof ReplicaEventLog) {
+            throw new \InvalidArgumentException('MURMUR_CLIENT_EVENTS requires Redis fan-out when several Murmur workers run.');
         }
 
         $this->authorizer = $authorizer ?? new JwtSubscriptionAuthorizer($config->secret, $config->presenceMaxMemberBytes);
@@ -199,6 +205,7 @@ class Server
         $this->node = bin2hex(random_bytes(8));
         if ($config->presence) {
             $store = $makePresenceStore !== null ? $makePresenceStore($this->node) : match (true) {
+                $log instanceof ReplicaEventLog => null,
                 $log instanceof MemoryEventLog => new MemoryPresenceStore($log, $config->presenceMaxMembers, $config->presenceMaxMemberBytes),
                 $log instanceof RedisEventLog => $log->presenceStore($this->node, $config->presenceMaxMembers, $config->presenceMaxMemberBytes),
                 default => null,
@@ -288,7 +295,7 @@ class Server
             $registry,
         );
         $publish = $this->config->publishEnabled && $this->log instanceof MemoryEventLog
-            ? new PublishHandler($this->config, $this->log)
+            ? new PublishHandler($this->config, $this->log, $this->forwardPublish)
             : null;
 
         $http = new HttpServer($this->loop, new StreamingRequestMiddleware, function (ServerRequestInterface $request) use ($sse, $publish, $change, $whisper): ResponseInterface|PromiseInterface {
@@ -297,7 +304,10 @@ class Server
 
             try {
                 $response = match ($route) {
-                    'POST /publish' => $publish === null ? new Response(404) : $publish($request),
+                    'POST /publish' => $publish === null ? new Response(404) : $publish(
+                        $request,
+                        $this->forwardPublish === null ? null : fn () => $this->cancelRequestDeadline($client),
+                    ),
                     'GET /sse' => $this->shutdown === null ? $sse($request, $client) : new Response(503),
                     'POST /sse' => $sse($request, $client),
                     'OPTIONS /sse' => Cors::preflight($request, $this->config),
