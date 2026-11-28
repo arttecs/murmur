@@ -27,6 +27,7 @@ it('caps pending remote changes and releases a slot when a send settles', functi
 
         return $deferred->promise();
     });
+    $relay->listen($registry->node, fn () => []);
     $authorizer = new CallbackSubscriptionAuthorizer(fn () => resolve(new Grant(['news'], PHP_INT_MAX)));
     $handler = new SubscriptionChangeHandler($config, $registry, $authorizer, fn () => true, relay: $relay);
     $client = Mockery::mock(ConnectionInterface::class);
@@ -89,6 +90,7 @@ it('bounds relay work even when dead handles overflow the lookup tables', functi
     });
     $envelope = new RelayEnvelope($config->secret);
     $relay = new InMemorySubscriptionRelay(fn ($node, $request) => $envelope->reply($request, ['status' => 404, 'body' => ['error' => 'connection_not_found']]));
+    $relay->listen($registry->node, fn () => []);
     $handler = new SubscriptionChangeHandler($config, $registry, $authorizer, fn () => true, relay: $relay, relayTableCapacity: 1);
     $client = Mockery::mock(ConnectionInterface::class);
     $client->shouldReceive('isWritable')->andReturn(true);
@@ -106,6 +108,7 @@ it('releases a timed out relay slot without counting a disconnected client', fun
     $registry = new SubscriptionRegistry($config, new Hub, Loop::get());
     $metrics = new Metrics;
     $relay = new InMemorySubscriptionRelay(fn () => (new Deferred)->promise());
+    $relay->listen($registry->node, fn () => []);
     $authorizer = new CallbackSubscriptionAuthorizer(fn () => resolve(new Grant(['news'], PHP_INT_MAX)));
     $handler = new SubscriptionChangeHandler($config, $registry, $authorizer, fn () => true, $metrics, $relay);
     $client = Mockery::mock(ConnectionInterface::class);
@@ -120,4 +123,29 @@ it('releases a timed out relay slot without counting a disconnected client', fun
         ->and($pending->getValue($handler))->toBe(0)
         ->and($metrics->value('murmur_subscription_changes_served_total', ['path' => 'unanswered']))->toBeNull()
         ->and($metrics->value('murmur_relay_timeouts_total'))->toBe(1);
+});
+
+it('answers not found without blaming the owner while its own relay is unhealthy', function () {
+    $config = new ServerConfig('test-secret-with-at-least-32-bytes');
+    $registry = new SubscriptionRegistry($config, new Hub, Loop::get());
+    $relay = new InMemorySubscriptionRelay;
+    $authorizer = new CallbackSubscriptionAuthorizer(fn () => resolve(new Grant(['news'], PHP_INT_MAX)));
+    $handler = new SubscriptionChangeHandler($config, $registry, $authorizer, fn () => true, relay: $relay);
+    $client = Mockery::mock(ConnectionInterface::class);
+    $client->shouldReceive('isWritable')->andReturn(true);
+    $node = str_repeat('a', 16);
+    $submit = function (int $handle) use ($config, $handler, $client, $node) {
+        $credential = ControlCredential::issue($config->secret, $node, str_pad((string) $handle, 32, '0', STR_PAD_LEFT));
+
+        return await(resolve($handler(new ServerRequest('POST', '/sse/subscriptions', ['Authorization' => 'Bearer '.$credential], '{"rev":1,"topics":["news"]}'), $client)));
+    };
+
+    expect($relay->healthy())->toBeFalse()
+        ->and($submit(1)->getStatusCode())->toBe(404)
+        ->and($relay->sent)->toBe([]);
+
+    $relay->listen($registry->node, fn () => []);
+
+    expect($submit(2)->getStatusCode())->toBe(404)
+        ->and($relay->sent)->toHaveCount(1);
 });

@@ -258,6 +258,11 @@ class SubscriptionChangeHandler
         }
         $request = $this->envelope->request($this->registry->node, $node, ['handle' => $handle, 'rev' => $rev, 'topics' => $topics, 'grants' => $wire]);
         $timeout = $this->config->relayTimeoutSeconds;
+
+        if (! $this->relay->healthy()) {
+            return resolve($this->countPath('unanswered', $this->notFound()->response($headers), $client));
+        }
+
         $start = hrtime(true) / 1e9;
 
         return timeout(resolve(null)->then(fn () => $this->relay->send($node, $request, $timeout)), $timeout + 0.01, $this->loop)
