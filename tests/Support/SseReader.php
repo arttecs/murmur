@@ -123,9 +123,9 @@ class SseReader
      *
      * @return array{id: ?string, event: ?string, data: ?string, retry: ?string, comment: ?string}
      */
-    public function attached(): array
+    public function attached(float $timeout = 1.0): array
     {
-        $frame = $this->next();
+        $frame = $this->next($timeout);
 
         if ($frame['event'] !== 'murmur.attached' || $frame['data'] !== '{}') {
             throw new RuntimeException('Expected murmur.attached, received '.json_encode($frame, JSON_THROW_ON_ERROR));
