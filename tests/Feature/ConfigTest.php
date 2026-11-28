@@ -57,6 +57,7 @@ class ConfigTest extends TestCase
         $this->assertSame(300.0, config('murmur.server.gc_interval'));
         $this->assertSame(100, config('murmur.server.max_topics_per_publish'));
         $this->assertSame(4096, config('murmur.server.backlog'));
+        $this->assertSame(1, config('murmur.server.workers'));
         $this->assertSame(5.0, config('murmur.server.shutdown_grace'));
         $this->assertSame(2.0, config('murmur.server.shutdown_spread'));
         $this->assertSame(100, config('murmur.server.loop_lag_threshold_ms'));
