@@ -57,7 +57,7 @@ class Frame
     }
 
     /**
-     * Announce the connection ID without setting a replay cursor.
+     * Announce the connection ID, capabilities, and optional control credential without setting a replay cursor.
      */
     public static function connected(string $id, ?string $control = null): string
     {

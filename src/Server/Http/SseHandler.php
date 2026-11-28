@@ -81,9 +81,7 @@ class SseHandler
             return new Response(503, $headers);
         }
 
-        $body = RequestBody::read($request, $this->config->maxPayloadBytes);
-
-        $finish = function (string|false|null $body) use ($request, $client, $headers): ResponseInterface|PromiseInterface {
+        return RequestBody::then($request, $this->config->maxSubscriptionBytes, function (string|false|null $body) use ($request, $client, $headers): ResponseInterface|PromiseInterface {
             if ($body === false) {
                 return new Response(413, $headers + ['Connection' => 'close']);
             }
@@ -91,9 +89,7 @@ class SseHandler
             $subscription = $body === null ? null : SubscriptionRequest::fromBody($body, $request, $this->config);
 
             return $subscription === null ? new Response(400, $headers) : $this->open($subscription, $client, $headers);
-        };
-
-        return $body instanceof PromiseInterface ? $body->then($finish) : $finish($body);
+        });
     }
 
     /**

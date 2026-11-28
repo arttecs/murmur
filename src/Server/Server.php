@@ -257,7 +257,7 @@ class Server
             $finish = fn (ResponseInterface $response): ResponseInterface => $this->finishResponse($response, $route, $client);
 
             return $response instanceof PromiseInterface
-                ? $response->then($finish, fn (Throwable $error): ResponseInterface => $finish($this->errorResponse($error)))
+                ? $response->then($finish, fn (Throwable $error): ResponseInterface => $finish($client->isWritable() ? $this->errorResponse($error) : new Response(500)))
                 : $finish($response);
         });
 
@@ -389,6 +389,10 @@ class Server
 
         if (in_array($route, ['GET /sse', 'POST /sse', 'GET /health', 'GET /ready'], true)) {
             $response = $response->withHeader('X-Murmur-Protocol', (string) static::PROTOCOL);
+        }
+
+        if (in_array($route, ['GET /sse', 'POST /sse'], true) && $response->hasHeader('Access-Control-Allow-Origin')) {
+            $response = $response->withHeader('Access-Control-Expose-Headers', 'Retry-After, X-Murmur-Protocol');
         }
 
         return $this->withResponseHeaders($response);

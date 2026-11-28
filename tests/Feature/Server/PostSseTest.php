@@ -59,8 +59,8 @@ it('rejects malformed bodies with 400', function (string $body) {
     '{"topics":["a"],"connection":"bad"}', '{"topics":["a"],"lastEventId":123}',
 ]);
 
-it('rejects a body over maxPayloadBytes with 413', function () {
-    expect(ServerHarness::start(['maxPayloadBytes' => 16])->postStream('{"topics":["news"]}')->status())->toBe(413);
+it('rejects a body over maxSubscriptionBytes with 413', function () {
+    expect(ServerHarness::start(['maxSubscriptionBytes' => 16, 'maxPayloadBytes' => 65536])->postStream('{"topics":["news"]}')->status())->toBe(413);
 });
 
 it('announces the post capability in murmur.connected', function () {

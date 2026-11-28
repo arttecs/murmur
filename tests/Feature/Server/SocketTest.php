@@ -20,12 +20,14 @@ it('closes a socket that does not finish its request before the deadline', funct
         }
 
         await(timeout($closed->promise(), 1.0));
-        expect($h->trackedSocketCount())->toBe(0);
+        expect($h->trackedSocketCount())->toBe(0)
+            ->and($h->trackedRequestDeadlineCount())->toBe(0);
     } finally {
         $client->close();
     }
 })->with([
     'idle' => [''],
+    'partial subscription body' => ["POST /sse HTTP/1.1\r\nHost: localhost\r\nContent-Length: 20\r\n\r\n{"],
     'missing publish body' => ["POST /publish HTTP/1.1\r\nHost: localhost\r\nContent-Length: 20\r\nX-Murmur-Timestamp: 123\r\nX-Murmur-Signature: test\r\n\r\n"],
 ]);
 
@@ -130,3 +132,25 @@ it('flushes sse output and closes unfinished sockets when the shutdown grace end
         $idle->close();
     }
 })->with(['configured' => [null], 'explicit' => [0.15]]);
+
+it('counts a chunked subscription that exceeds the body limit', function () {
+    $h = ServerHarness::start();
+    $client = $h->connect();
+    $response = '';
+    $closed = new Deferred;
+    $client->on('data', function (string $chunk) use (&$response): void {
+        $response .= $chunk;
+    });
+    $client->once('close', fn () => $closed->resolve(null));
+
+    try {
+        $chunk = str_repeat('x', 32768);
+        $client->write("POST /sse HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n8000\r\n{$chunk}\r\n1\r\nx\r\n0\r\n\r\n");
+
+        await(timeout($closed->promise(), 1.0));
+        expect($response)->toContain('413')
+            ->and($h->metrics()->value('murmur_connections_rejected_total', ['status' => '413']))->toBe(1);
+    } finally {
+        $client->close();
+    }
+});

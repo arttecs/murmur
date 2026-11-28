@@ -5,6 +5,7 @@ namespace Arttecs\Murmur\Console\Commands;
 use Arttecs\Murmur\Contracts\EventLog;
 use Arttecs\Murmur\Metrics\Snapshot;
 use Arttecs\Murmur\MurmurManager;
+use Arttecs\Murmur\Server\Http\Origin;
 use Arttecs\Murmur\Server\LifecycleRecorder;
 use Arttecs\Murmur\Server\LoopBackend;
 use Arttecs\Murmur\Server\PeriodicTimer;
@@ -268,11 +269,6 @@ class ServeCommand extends Command
      */
     public function makeConfig(): ServerConfig
     {
-        $url = parse_url((string) config('murmur.public_url'));
-        $publicOrigin = isset($url['scheme'], $url['host'])
-            ? $url['scheme'].'://'.$url['host'].(isset($url['port']) ? ':'.$url['port'] : '')
-            : null;
-
         return new ServerConfig(
             secret: (string) config('murmur.secret'),
             host: (string) ($this->option('host') ?? config('murmur.server.host')),
@@ -294,8 +290,21 @@ class ServeCommand extends Command
             shutdownSpreadSeconds: (float) config('murmur.server.shutdown_spread'),
             backlog: (int) config('murmur.server.backlog'),
             maxTopicsPerPublish: (int) config('murmur.server.max_topics_per_publish'),
-            publicOrigin: $publicOrigin,
+            publicOrigin: $this->publicOrigin((string) config('murmur.public_url')),
+            maxSubscriptionBytes: (int) config('murmur.server.max_subscription_bytes'),
         );
+    }
+
+    /**
+     * Derive a usable origin from the configured public URL.
+     */
+    protected function publicOrigin(string $publicUrl): ?string
+    {
+        $url = parse_url($publicUrl);
+
+        return isset($url['scheme'], $url['host'])
+            ? Origin::normalize($url['scheme'].'://'.$url['host'].(isset($url['port']) ? ':'.$url['port'] : ''))
+            : null;
     }
 
     /**

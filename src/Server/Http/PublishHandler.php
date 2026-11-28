@@ -40,17 +40,13 @@ class PublishHandler
             return new Response(401, ['Connection' => 'close']);
         }
 
-        $body = RequestBody::read($request, $this->config->maxPayloadBytes);
-
-        $finish = function (string|false|null $body) use ($timestamp, $signature): ResponseInterface {
+        return RequestBody::then($request, $this->config->maxPayloadBytes, function (string|false|null $body) use ($timestamp, $signature): ResponseInterface {
             return match ($body) {
                 null => new Response(422, ['Connection' => 'close']),
                 false => new Response(413, ['Connection' => 'close']),
                 default => $this->publish($body, (int) $timestamp, $signature),
             };
-        };
-
-        return $body instanceof PromiseInterface ? $body->then($finish) : $finish($body);
+        });
     }
 
     /**
@@ -58,10 +54,6 @@ class PublishHandler
      */
     protected function publish(string $body, int $timestamp, string $signature): ResponseInterface
     {
-        if (strlen($body) > $this->config->maxPayloadBytes) {
-            return new Response(413);
-        }
-
         if (! Signature::verify($this->config->secret, $timestamp, $body, $signature, time(), $this->config->signatureToleranceSeconds)) {
             return new Response(401);
         }

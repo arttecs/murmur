@@ -22,6 +22,7 @@ it('rejects an invalid server setting and names it in the error', function (stri
     ['maxTopicsPerConnection', 0],
     ['maxTopicsPerPublish', 0],
     ['maxPayloadBytes', 0],
+    ['maxSubscriptionBytes', 0],
     ['maxBufferBytes', 0],
     ['maxReplayEvents', 0],
     ['requestTimeoutSeconds', 0.0],
@@ -74,4 +75,8 @@ it('normalizes the configured public origin', function () {
 it('rejects an invalid configured public origin', function () {
     expect(fn () => new ServerConfig('test-secret-with-at-least-32-bytes', publicOrigin: 'https://app.test/path'))
         ->toThrow(InvalidArgumentException::class, 'publicOrigin');
+});
+
+it('defaults the subscription body limit to 32768 bytes', function () {
+    expect(new ServerConfig('test-secret-with-at-least-32-bytes'))->maxSubscriptionBytes->toBe(32768);
 });

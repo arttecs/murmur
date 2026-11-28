@@ -101,6 +101,14 @@ class ServerHarness
     }
 
     /**
+     * Count the HTTP request deadlines still tracked by the server.
+     */
+    public function trackedRequestDeadlineCount(): int
+    {
+        return count((new ReflectionProperty(Server::class, 'requestDeadlines'))->getValue($this->server));
+    }
+
+    /**
      * Connect a raw TCP client to the server.
      */
     public function connect(): ConnectionInterface

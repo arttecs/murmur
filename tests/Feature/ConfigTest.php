@@ -101,6 +101,7 @@ class ConfigTest extends TestCase
             ['MURMUR_MAX_REPLAY_EVENTS', '500', 'server.max_replay_events', 500],
             ['MURMUR_MAX_TOPICS_PER_CONNECTION', '25', 'server.max_topics_per_connection', 25],
             ['MURMUR_MAX_TOPICS_PER_PUBLISH', '25', 'server.max_topics_per_publish', 25],
+            ['MURMUR_MAX_SUBSCRIPTION_BYTES', '4096', 'server.max_subscription_bytes', 4096],
             ['MURMUR_MAX_PAYLOAD_BYTES', '32000', 'server.max_payload_bytes', 32000],
             ['MURMUR_MAX_BUFFER_BYTES', '65536', 'server.max_buffer_bytes', 65536],
             ['MURMUR_ALLOWED_ORIGINS', 'https://a.test, https://b.test,,https://c.test', 'server.allowed_origins', ['https://a.test', 'https://b.test', 'https://c.test']],
