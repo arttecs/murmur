@@ -276,7 +276,7 @@ class SubscriptionChangeHandler
         $wire = [];
         foreach ($coverage as $topic => $expiry) {
             $wire[] = ['topics' => [(string) $topic], 'expires_at' => $expiry]
-                + (isset($members[$topic]) ? ['member' => $members[$topic]] : []);
+                + (isset($members[$topic]) ? ['member' => json_encode($members[$topic], JSON_THROW_ON_ERROR)] : []);
         }
         $request = $this->envelope->request($this->registry->node, $node, ['handle' => $handle, 'rev' => $rev, 'topics' => $topics, 'grants' => $wire]);
         $timeout = $this->config->relayTimeoutSeconds;
@@ -367,7 +367,7 @@ class SubscriptionChangeHandler
 
             $remaining -= count($covered);
             $member = array_key_exists('member', $grant)
-                ? Member::fromClaim($grant['member'], $this->config->presenceMaxMemberBytes)
+                ? Member::fromJson($grant['member'], $this->config->presenceMaxMemberBytes)
                 : null;
             $grants[] = new Grant($covered, $expiry, $member);
         }

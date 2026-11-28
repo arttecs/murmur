@@ -36,6 +36,8 @@ class RedisSubscriptionRelay implements SubscriptionRelay
     /** Bound each envelope before JSON decoding. */
     protected int $maxMessageBytes;
 
+    protected int $baseMessageBytes;
+
     /** Loop shared by the two Redis clients and relay timers. */
     protected LoopInterface $loop;
 
@@ -80,13 +82,14 @@ class RedisSubscriptionRelay implements SubscriptionRelay
      * @param  ?LoopInterface  $loop  Event loop.
      * @param  int  $maxTopicsPerConnection  Maximum topics used to size relay envelopes.
      */
-    public function __construct(protected string $redisUrl, protected string $prefix = 'murmur:relay', ?LoopInterface $loop = null, int $maxTopicsPerConnection = 50, int $presenceMaxMemberBytes = 2048)
+    public function __construct(protected string $redisUrl, protected string $prefix = 'murmur:relay', ?LoopInterface $loop = null, int $maxTopicsPerConnection = 50, protected int $presenceMaxMemberBytes = 2048)
     {
         if (preg_match('/\A[^\p{Z}\p{C}\s]+\z/u', $prefix) !== 1) {
             throw new InvalidArgumentException('The Redis subscription relay prefix must be nonempty and contain no whitespace or control characters.');
         }
 
-        $this->maxMessageBytes = 4096 + (4 * 1280 + 3 * ($presenceMaxMemberBytes + 10)) * $maxTopicsPerConnection;
+        $this->baseMessageBytes = 4096 + 4 * 1280 * $maxTopicsPerConnection;
+        $this->maxMessageBytes = $this->baseMessageBytes + 3 * (2 * $presenceMaxMemberBytes + 16) * $maxTopicsPerConnection;
         $this->loop = $loop ?? Loop::get();
     }
 
@@ -220,7 +223,7 @@ class RedisSubscriptionRelay implements SubscriptionRelay
         }
 
         $message = json_encode(['type' => $type, 'id' => $id, 'from' => $this->node, 'payload' => $payload], JSON_THROW_ON_ERROR | JSON_PRESERVE_ZERO_FRACTION);
-        if (strlen($message) > $this->maxMessageBytes) {
+        if (strlen($message) > min($this->maxMessageBytes, $this->baseMessageBytes + $this->memberBytes($payload))) {
             throw new InvalidArgumentException('Subscription relay envelope exceeds its size limit.');
         }
 
@@ -250,13 +253,14 @@ class RedisSubscriptionRelay implements SubscriptionRelay
         }
 
         try {
-            $data = strlen($message) <= $this->maxMessageBytes ? json_decode($message, true, 512) : null;
+            $data = strlen($message) <= $this->maxMessageBytes ? json_decode($message, true, 16) : null;
             $type = $data['type'] ?? null;
             $id = $data['id'] ?? null;
             $from = $data['from'] ?? null;
             $payload = $data['payload'] ?? null;
             if (! in_array($type, ['request', 'reply'], true) || ! self::hex($id, 32)
-                || ! self::hex($from, 16) || ! is_array($payload)) {
+                || ! self::hex($from, 16) || ! is_array($payload)
+                || strlen($message) > $this->baseMessageBytes + $this->memberBytes($payload)) {
                 throw new InvalidArgumentException('Malformed subscription relay envelope.');
             }
 
@@ -268,20 +272,25 @@ class RedisSubscriptionRelay implements SubscriptionRelay
                 return;
             }
 
-            if (is_array($payload['grants'] ?? null)) {
-                $decoded = json_decode($message);
-                foreach ($payload['grants'] as $index => $grant) {
-                    if (is_array($grant) && array_key_exists('member', $grant)) {
-                        $payload['grants'][$index]['member'] = $decoded->payload->grants[$index]->member ?? null;
-                    }
-                }
-            }
-
             $reply = ($this->handler)($payload);
             $this->publish($from, 'reply', $id, $reply, 5.0)->catch(static function (): void {});
         } catch (Throwable $error) {
             ErrorReporter::report($error);
         }
+    }
+
+    /** Increase the legacy envelope budget only for actual member claims. */
+    private function memberBytes(array $payload): int
+    {
+        $bytes = 0;
+        foreach (is_array($payload['grants'] ?? null) ? $payload['grants'] : [] as $grant) {
+            $member = is_array($grant) ? ($grant['member'] ?? null) : null;
+            if (is_string($member) && strlen($member) <= $this->presenceMaxMemberBytes) {
+                $bytes += strlen(json_encode($member, JSON_THROW_ON_ERROR)) + strlen(',"member":');
+            }
+        }
+
+        return $bytes;
     }
 
     /** Clear the timer and resolve a request once. */

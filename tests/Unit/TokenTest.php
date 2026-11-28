@@ -117,3 +117,13 @@ it('refuses to issue an oversized member claim', function () {
     expect(fn () => $issuer->issue(['presence-room'], 60, ['id' => '42', 'info' => str_repeat('a', 2048)]))
         ->toThrow(InvalidArgumentException::class);
 });
+
+it('rejects excessive nesting in presence member information', function () {
+    $info = 'leaf';
+    for ($i = 0; $i < 40; $i++) {
+        $info = [$info];
+    }
+    $issue = new TokenIssuer(str_repeat('k', 64));
+    expect(fn () => $issue->issue(['presence-room'], 60, ['id' => 'member', 'info' => $info]))
+        ->toThrow(InvalidArgumentException::class);
+});
