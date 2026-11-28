@@ -53,9 +53,12 @@ it('tracks events, connections, output bytes and gauges for a listening server',
 
     $id = str_repeat('a', 32);
     $reader = SseReader::open($h->url('/sse?topics=news,weather&connection='.$id));
-    expect($reader->next()['retry'])->toBe('3000');
-    $connected = $reader->nextRaw()."\n\n";
-    $reader->attached();
+    $control = null;
+    expect($reader->start(replaying: false, onConnected: function (array $frame) use (&$control): void {
+        expect($frame['event'])->toBe('murmur.connected');
+        $control = json_decode($frame['data'], true)['control'];
+    })['retry'])->toBe('3000');
+    $connected = "event: murmur.connected\ndata: {\"connection_id\":\"{$id}\",\"protocol\":1,\"capabilities\":[\"post\"],\"control\":\"{$control}\"}\n\n";
     $open = serverMetricValues($h);
     expect($open)->toMatchArray([
         'murmur_connections_opened_total' => 1,
@@ -122,9 +125,12 @@ it('counts the bytes in a heartbeat without treating it as an event', function (
     $h = ServerHarness::start(['heartbeatSeconds' => 0.1], $log);
     $id = str_repeat('a', 32);
     $reader = SseReader::open($h->url('/sse?topics=news&connection='.$id));
-    expect($reader->next()['retry'])->toBe('3000');
-    $connected = $reader->nextRaw()."\n\n";
-    $reader->attached();
+    $control = null;
+    expect($reader->start(replaying: false, onConnected: function (array $frame) use (&$control): void {
+        expect($frame['event'])->toBe('murmur.connected');
+        $control = json_decode($frame['data'], true)['control'];
+    })['retry'])->toBe('3000');
+    $connected = "event: murmur.connected\ndata: {\"connection_id\":\"{$id}\",\"protocol\":1,\"capabilities\":[\"post\"],\"control\":\"{$control}\"}\n\n";
 
     $heartbeat = ': ping';
 
@@ -149,8 +155,12 @@ it('counts replayed events and gap frames at the time they are written', functio
     $id = str_repeat('a', 32);
     $reader = SseReader::open($h->url('/sse?topics=news&connection='.$id), ['Last-Event-ID' => '1-0']);
 
-    expect($reader->next()['retry'])->toBe('3000');
-    $connected = $reader->nextRaw()."\n\n";
+    $control = null;
+    expect($reader->start(replaying: true, onConnected: function (array $frame) use (&$control): void {
+        expect($frame['event'])->toBe('murmur.connected');
+        $control = json_decode($frame['data'], true)['control'];
+    })['retry'])->toBe('3000');
+    $connected = "event: murmur.connected\ndata: {\"connection_id\":\"{$id}\",\"protocol\":1,\"capabilities\":[\"post\"],\"control\":\"{$control}\"}\n\n";
     expect($reader->next()['event'])->toBe('murmur.gap');
     expect($reader->next()['event'])->toBe('retained');
     expect($reader->attached()['id'])->toBe((string) $event->id);

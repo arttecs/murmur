@@ -82,6 +82,22 @@ readonly class SubscriptionRequest
     }
 
     /**
+     * Validate the decoded topic and token fields of a live change.
+     */
+    public static function fromChange(stdClass $body, ServerRequestInterface $request, ServerConfig $config): ?self
+    {
+        return static::validate(
+            $body->topics ?? [],
+            property_exists($body, 'tokens') ? $body->tokens : [],
+            [],
+            null,
+            '',
+            $request,
+            $config,
+        );
+    }
+
+    /**
      * Apply the shared subscription limits and resolve the replay cursor.
      */
     protected static function validate(

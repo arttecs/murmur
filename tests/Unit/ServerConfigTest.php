@@ -83,9 +83,12 @@ it('defaults the subscription body limit to 32768 bytes', function () {
 
 it('rejects invalid live subscription limits', function (array $settings) {
     expect(fn () => new ServerConfig(str_repeat('x', 32), ...$settings))
-        ->toThrow(InvalidArgumentException::class);
+        ->toThrow(InvalidArgumentException::class, array_key_first($settings));
 })->with([
     [['subscriptionChangesPerMinute' => 0]],
     [['relayTimeoutSeconds' => 0.0]],
     [['relayTimeoutSeconds' => INF]],
+    [['relayTimeoutSeconds' => NAN]],
+    [['relayTimeoutSeconds' => -1.0]],
+    [['subscriptionChangesPerMinute' => -1]],
 ]);

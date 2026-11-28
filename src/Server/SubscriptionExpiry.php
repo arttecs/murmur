@@ -19,12 +19,11 @@ class SubscriptionExpiry
     /**
      * Schedule expiry on the stream's event loop.
      *
-     * @param  Closure(): void  $expire
+     * @param  LoopInterface  $loop  The stream's event loop.
+     * @param  Closure(): void  $expire  Callback that ends the stream.
      */
     public function __construct(
-        /** The stream's event loop. */
         protected LoopInterface $loop,
-        /** Callback that ends the stream. */
         protected Closure $expire,
     ) {}
 
@@ -38,15 +37,13 @@ class SubscriptionExpiry
             $this->timer = null;
         }
 
+        $now = microtime(true);
+        $expiresAt = static::deadline($expiresAt, $now);
         if ($expiresAt === null) {
             return;
         }
 
-        $delay = $expiresAt - microtime(true);
-        if ($delay > 315_360_000 || $delay >= intdiv(PHP_INT_MAX, 1000)) {
-            return;
-        }
-
+        $delay = $expiresAt - $now;
         $this->timer = $this->loop->addTimer(max(0.0, $delay), function (TimerInterface $fired) use ($expiresAt): void {
             if ($this->timer !== $fired) {
                 return;
@@ -62,5 +59,19 @@ class SubscriptionExpiry
             $this->timer = null;
             ($this->expire)();
         });
+    }
+
+    /**
+     * Normalize deadlines that are beyond the supported timer horizon.
+     */
+    public static function deadline(?int $expiresAt, float $now): ?int
+    {
+        if ($expiresAt === null) {
+            return null;
+        }
+
+        $delay = $expiresAt - $now;
+
+        return $delay > 315_360_000 || $delay >= intdiv(PHP_INT_MAX, 1000) ? null : $expiresAt;
     }
 }

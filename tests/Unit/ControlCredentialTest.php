@@ -1,7 +1,6 @@
 <?php
 
 use Arttecs\Murmur\Server\Auth\ControlCredential;
-use Arttecs\Murmur\Server\Auth\Signature;
 
 it('verifies only intact control credentials issued with the same secret', function () {
     $secret = str_repeat('s', 32);
@@ -14,8 +13,10 @@ it('verifies only intact control credentials issued with the same secret', funct
 
     expect(ControlCredential::verify($secret, $credential.'.extra'))->toBeNull()
         ->and(ControlCredential::verify($secret, substr($credential, 0, -1)))->toBeNull()
-        ->and(ControlCredential::verify($secret, ControlCredential::issue($secret, str_repeat('z', 16), $handle)))->toBeNull()
-        ->and(explode('.', $credential)[3])->not->toBe(Signature::sign($secret, 1, "$node.$handle"));
+        ->and(ControlCredential::verify($secret, ControlCredential::issue($secret, str_repeat('z', 16), $handle)))->toBeNull();
+
+    $rawMac = rtrim(strtr(base64_encode(hash_hmac('sha256', "$node.$handle", $secret, true)), '+/', '-_'), '=');
+    expect(ControlCredential::verify($secret, "v1.$node.$handle.$rawMac"))->toBeNull();
 
     foreach (explode('.', $credential) as $index => $segment) {
         $parts = explode('.', $credential);

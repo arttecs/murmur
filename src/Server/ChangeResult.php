@@ -14,13 +14,14 @@ readonly class ChangeResult
 {
     /**
      * Store the HTTP status, optional JSON body and retry delay.
+     *
+     * @param  int  $status  HTTP status.
+     * @param  ?array  $body  JSON response fields.
+     * @param  ?int  $retryAfter  Delay in seconds before retrying.
      */
     public function __construct(
-        /** HTTP status. */
         public int $status,
-        /** JSON response fields. */
         public ?array $body = null,
-        /** Delay in seconds before retrying. */
         public ?int $retryAfter = null,
     ) {}
 

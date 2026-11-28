@@ -402,3 +402,29 @@ it('refuses an invalid garbage collection interval', function (mixed $interval) 
         ->expectsOutputToContain('gc_interval')
         ->assertExitCode(1);
 })->with([-1, 0.5, 'invalid', '1e999', true]);
+
+it('validates the live subscription switch from Laravel config', function (string $value, ?bool $expected) {
+    config([
+        'murmur.server.live_subscriptions' => $value,
+        'murmur.server.subscription_changes_per_minute' => 30,
+        'murmur.server.relay_timeout' => 0.5,
+    ]);
+    $command = app(ServeCommand::class);
+    $command->setLaravel(app());
+    $command->setInput(new ArrayInput([], $command->getDefinition()));
+
+    if ($expected === null) {
+        expect(fn () => $command->makeConfig())->toThrow(InvalidArgumentException::class, 'murmur.server.live_subscriptions');
+
+        return;
+    }
+
+    $config = $command->makeConfig();
+    expect($config->liveSubscriptions)->toBe($expected)
+        ->and($config->subscriptionChangesPerMinute)->toBe(30)
+        ->and($config->relayTimeoutSeconds)->toBe(0.5);
+})->with([
+    ['off', false], ['no', false], ['false', false], ['0', false],
+    ['on', true], ['yes', true], ['true', true], ['1', true],
+    ['', true], ['disabled', null],
+]);

@@ -100,7 +100,7 @@ class SseReader
      *
      * @return array{id: ?string, event: ?string, data: ?string, retry: ?string, comment: ?string}
      */
-    public function start(bool $replaying = false): array
+    public function start(bool $replaying = false, ?\Closure $onConnected = null): array
     {
         $retry = $this->next();
         $connected = $this->next();
@@ -108,6 +108,8 @@ class SseReader
         if ($connected['event'] !== 'murmur.connected') {
             throw new RuntimeException('Expected murmur.connected after retry.');
         }
+
+        $onConnected?->__invoke($connected);
 
         if (! $replaying) {
             $this->attached();

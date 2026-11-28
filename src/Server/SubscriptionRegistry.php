@@ -19,7 +19,11 @@ class SubscriptionRegistry
     /** Random identifier for this server instance. */
     public readonly string $node;
 
-    /** Open streams indexed by their server-generated handle. */
+    /**
+     * Open streams indexed by their server-generated handle.
+     *
+     * @var array<string, array{connection: HeldConnection, topics: list<string>, coverage: array<string, int>, rev: int, expiry: SubscriptionExpiry}>
+     */
     protected array $streams = [];
 
     /** The rate limiter for live changes. */
@@ -27,15 +31,16 @@ class SubscriptionRegistry
 
     /**
      * Create the registry and its node identity.
+     *
+     * @param  ServerConfig  $config  Server limits and signing secret.
+     * @param  Hub  $hub  Hub that owns the live topic index.
+     * @param  LoopInterface  $loop  Loop that schedules grant expiry.
+     * @param  ?Metrics  $metrics  Counters for local changes.
      */
     public function __construct(
-        /** Server limits and signing secret. */
         protected ServerConfig $config,
-        /** Hub that owns the live topic index. */
         protected Hub $hub,
-        /** Loop that schedules grant expiry. */
         protected LoopInterface $loop,
-        /** Counters for local changes. */
         protected ?Metrics $metrics = null,
     ) {
         $this->node = bin2hex(random_bytes(8));
@@ -55,9 +60,11 @@ class SubscriptionRegistry
         $expiry = new SubscriptionExpiry($this->loop, $expire);
         $rev = 0;
         $topics = array_values(array_unique($topics));
-        $expiresAt = static::coverage($topics, $grants)[2];
+        $coverage = static::mergeCoverage([], $grants, 0);
+        $expiresAt = static::partition($topics, $coverage)[2];
+        $coverage = $this->trimCoverage($coverage, $topics);
 
-        $this->streams[$handle] = compact('connection', 'topics', 'grants', 'rev', 'expiry');
+        $this->streams[$handle] = compact('connection', 'topics', 'coverage', 'rev', 'expiry');
         $connection->onClose(function () use ($handle, $expiry): void {
             unset($this->streams[$handle]);
             $this->limiter->forget($handle);
@@ -77,12 +84,24 @@ class SubscriptionRegistry
     }
 
     /**
-     * Apply an authorized revision without yielding to the event loop.
-     *
-     * @param  list<string>  $topics
-     * @param  list<Grant>  $grants
+     * Check stream state and consume an admission token using monotonic seconds.
      */
-    public function apply(string $handle, int $rev, array $topics, array $grants, float $now): ChangeResult
+    public function admit(string $handle, int $rev, float $now): ?ChangeResult
+    {
+        $rejection = $this->checkRevision($handle, $rev);
+        if ($rejection !== null) {
+            return $rejection;
+        }
+
+        $wait = $this->limiter->attempt($handle, $now);
+
+        return $wait === null ? null : new ChangeResult(429, retryAfter: $wait);
+    }
+
+    /**
+     * Check that a revision still belongs to an attached, live stream.
+     */
+    protected function checkRevision(string $handle, int $rev): ?ChangeResult
     {
         $stream = $this->streams[$handle] ?? null;
 
@@ -90,16 +109,7 @@ class SubscriptionRegistry
             return new ChangeResult(404, ['error' => 'connection_not_found']);
         }
 
-        $this->metrics?->increment('murmur_subscription_changes_served_total', labels: ['path' => 'local']);
-        $wait = $this->limiter->attempt($handle, $now);
-
-        if ($wait !== null) {
-            return new ChangeResult(429, retryAfter: $wait);
-        }
-
-        $connection = $stream['connection'];
-
-        if (! $connection->isAttached()) {
+        if (! $stream['connection']->isAttached()) {
             return new ChangeResult(409, ['error' => 'not_attached']);
         }
 
@@ -107,24 +117,48 @@ class SubscriptionRegistry
             return new ChangeResult(409, ['error' => 'stale_revision', 'rev' => $stream['rev'], 'topics' => $stream['topics']]);
         }
 
-        $grants = array_values(array_filter(
-            [...$stream['grants'], ...$grants],
-            fn (Grant $grant): bool => $grant->topics !== [] && $grant->expiresAt > $now,
-        ));
-        [$topics, $denied, $expiresAt] = static::coverage(array_values(array_unique($topics)), $grants);
+        return null;
+    }
+
+    /**
+     * Apply an authorized revision without yielding to the event loop.
+     *
+     * A heartbeat becomes a comment when the cursor already exceeds the hub
+     * position. After reading the stream, the client's cursor is at least that position.
+     *
+     * @param  list<string>  $topics
+     * @param  list<Grant>  $grants
+     */
+    public function apply(string $handle, int $rev, array $topics, array $grants, float $now): ChangeResult
+    {
+        $rejection = $this->checkRevision($handle, $rev);
+        if ($rejection !== null) {
+            return $rejection;
+        }
+
+        $this->metrics?->increment('murmur_subscription_changes_served_total', labels: ['path' => 'local']);
+        $stream = $this->streams[$handle];
+        $connection = $stream['connection'];
+        $coverage = static::mergeCoverage($stream['coverage'], $grants, $now);
+        [$topics, $denied, $expiresAt] = static::partition(array_values(array_unique($topics)), $coverage);
 
         if ($topics === []) {
             return new ChangeResult(422, ['error' => 'invalid_token']);
         }
 
+        $coverage = $this->trimCoverage($coverage, $topics);
+        $expiresAt = SubscriptionExpiry::deadline($expiresAt, $now);
         $expiry = $stream['expiry'];
-        $this->streams[$handle] = compact('connection', 'topics', 'grants', 'rev', 'expiry');
+        $this->streams[$handle] = compact('connection', 'topics', 'coverage', 'rev', 'expiry');
         $this->hub->attach($connection, $topics);
         $expiry->schedule($expiresAt);
 
         $position = $this->hub->position();
         if ($position !== null) {
             $connection->sendHeartbeat($position, Frame::heartbeat($position), Frame::comment());
+            if ($connection->isClosed()) {
+                return new ChangeResult(404, ['error' => 'connection_not_found']);
+            }
         }
 
         return new ChangeResult(200, [
@@ -145,16 +179,66 @@ class SubscriptionRegistry
      */
     public static function coverage(array $topics, array $grants): array
     {
-        $accepted = [];
-        $denied = [];
-        $expiresAt = null;
-        $coverage = [];
+        return static::partition($topics, static::mergeCoverage([], $grants, 0));
+    }
+
+    /**
+     * Retain the latest unexpired grant per topic.
+     *
+     * @param  array<string, int>  $coverage
+     * @param  list<Grant>  $grants
+     * @return array<string, int>
+     */
+    protected static function mergeCoverage(array $coverage, array $grants, float $now): array
+    {
+        $coverage = array_filter($coverage, fn (int $expiry): bool => $expiry > $now);
 
         foreach ($grants as $grant) {
+            if ($grant->expiresAt <= $now) {
+                continue;
+            }
+
             foreach ($grant->topics as $topic) {
                 $coverage[$topic] = max($coverage[$topic] ?? 0, $grant->expiresAt);
             }
         }
+
+        return $coverage;
+    }
+
+    /**
+     * Preserve subscribed coverage and keep the longest-lived spare entries.
+     *
+     * @param  array<string, int>  $coverage
+     * @param  list<string>  $topics
+     * @return array<string, int>
+     */
+    protected function trimCoverage(array $coverage, array $topics): array
+    {
+        $cap = 2 * $this->config->maxTopicsPerConnection;
+        if (count($coverage) <= $cap) {
+            return $coverage;
+        }
+
+        $active = array_intersect_key($coverage, array_flip($topics));
+        $spare = array_diff_key($coverage, $active);
+        uasort($spare, fn (int $left, int $right): int => $right <=> $left);
+
+        return $active + array_slice($spare, 0, $cap - count($active), true);
+    }
+
+    /**
+     * Partition requested topics by coverage and find the earliest deadline.
+     *
+     * @param  list<string>  $topics
+     * @param  array<string, int>  $coverage
+     * @return array{list<string>, list<string>, ?int}
+     */
+    protected static function partition(array $topics, array $coverage): array
+    {
+        $accepted = [];
+        $denied = [];
+        $expiresAt = null;
 
         foreach ($topics as $topic) {
             if (Topic::isPrivate($topic)) {

@@ -10,19 +10,17 @@ readonly class SubscriptionsChanged
     /**
      * Create an event with the exact topic changes.
      *
-     * @param  list<string>  $added
-     * @param  list<string>  $removed
+     * @param  list<string>  $added  Topics added to the stream.
+     * @param  list<string>  $removed  Topics removed from the stream.
+     * @param  string  $connectionId  Identifier of the stream.
+     * @param  string  $node  Name of the serving node.
+     * @param  int  $occurredAt  Unix time of the change.
      */
     public function __construct(
-        /** Identifier of the stream. */
         public string $connectionId,
-        /** Name of the serving node. */
         public string $node,
-        /** Topics added to the stream. */
         public array $added,
-        /** Topics removed from the stream. */
         public array $removed,
-        /** Unix time of the change. */
         public int $occurredAt,
     ) {}
 }

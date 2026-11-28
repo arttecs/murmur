@@ -21,3 +21,11 @@ it('limits bursts, refills, and evicts the least recent key', function () {
     $short->forget('a');
     expect($short->attempt('a', 0))->toBeNull();
 });
+
+it('refills after a backwards clock jump with a bounded delay', function () {
+    $limiter = new RateLimiter(1);
+
+    expect($limiter->attempt('a', 10000))->toBeNull()
+        ->and($limiter->attempt('a', 0))->toBe(60)
+        ->and($limiter->attempt('a', 60))->toBeNull();
+});

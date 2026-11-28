@@ -65,7 +65,8 @@ return [
         /** Maximum subscription request body size in bytes. Increase this for larger subscriptions. */
         'max_subscription_bytes' => (int) env('MURMUR_MAX_SUBSCRIPTION_BYTES', 32768),
         /** Allow clients to update subscriptions on an open stream. */
-        'live_subscriptions' => (bool) env('MURMUR_LIVE_SUBSCRIPTIONS', true),
+        'live_subscriptions' => filter_var($setting('MURMUR_LIVE_SUBSCRIPTIONS', true), FILTER_VALIDATE_BOOL, FILTER_NULL_ON_FAILURE)
+            ?? throw new InvalidArgumentException('The MURMUR_LIVE_SUBSCRIPTIONS setting must be a boolean.'),
         /** Changes allowed per connection per minute. */
         'subscription_changes_per_minute' => (int) env('MURMUR_SUBSCRIPTION_CHANGES_PER_MINUTE', 120),
         /** Maximum wait for a relay reply in seconds. */
