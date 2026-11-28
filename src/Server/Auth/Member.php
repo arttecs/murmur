@@ -43,6 +43,14 @@ readonly class Member
             throw new InvalidArgumentException('A presence member claim must contain a string ID and optional information.');
         }
 
+        try {
+            if (strlen(json_encode($claim, JSON_THROW_ON_ERROR)) > $maxBytes) {
+                throw new InvalidArgumentException('The presence member exceeds the configured byte limit.');
+            }
+        } catch (JsonException $exception) {
+            throw new InvalidArgumentException('Presence member information must be valid JSON.', 0, $exception);
+        }
+
         $member = new self($claim->id, $claim->info ?? null);
         $member->claim($maxBytes);
 
