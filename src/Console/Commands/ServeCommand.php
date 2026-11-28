@@ -10,12 +10,17 @@ use Arttecs\Murmur\Server\Http\Origin;
 use Arttecs\Murmur\Server\LifecycleRecorder;
 use Arttecs\Murmur\Server\Log\MemoryEventLog;
 use Arttecs\Murmur\Server\Log\RedisEventLog;
+use Arttecs\Murmur\Server\Log\ReplicaEventLog;
 use Arttecs\Murmur\Server\LoopBackend;
 use Arttecs\Murmur\Server\PeriodicTimer;
 use Arttecs\Murmur\Server\Presence\PresenceFrames;
 use Arttecs\Murmur\Server\Presence\RedisPresenceKeys;
 use Arttecs\Murmur\Server\Process\Channel;
+use Arttecs\Murmur\Server\Process\Sequencer;
 use Arttecs\Murmur\Server\Process\Supervisor;
+use Arttecs\Murmur\Server\Process\WorkerBus;
+use Arttecs\Murmur\Server\Process\WorkerProtocol;
+use Arttecs\Murmur\Server\Relay\ChannelSubscriptionRelay;
 use Arttecs\Murmur\Server\Server;
 use Arttecs\Murmur\Server\ServerConfig;
 use Arttecs\Murmur\Worker\LifecycleConfig;
@@ -75,6 +80,7 @@ class ServeCommand extends Command
         $definition = $this->getNativeDefinition();
         $this->setDefinition(clone $definition);
         $this->addOption('internal-worker', null, InputOption::VALUE_REQUIRED);
+        $this->addOption('internal-memory', null, InputOption::VALUE_REQUIRED);
 
         try {
             return parent::run($input, $output);
@@ -154,8 +160,22 @@ class ServeCommand extends Command
         try {
             try {
                 $worker?->launch();
-                $control = $index === null ? null : Channel::inherited($loop);
-                $log = $this->makeLog();
+                $capacity = $index === null ? null : $this->option('internal-memory');
+                $bus = null;
+                if ($capacity === null) {
+                    $control = $index === null ? null : Channel::inherited($loop);
+                    $log = $this->makeLog();
+                } else {
+                    $control = Channel::inherited($loop, WorkerProtocol::frameLimit($config->maxPayloadBytes, $config->maxSubscriptionBytes));
+                    $size = filter_var($capacity, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+                    if ($size === false) {
+                        throw new InvalidArgumentException('Invalid Murmur worker log capacity.');
+                    }
+                    $log = new ReplicaEventLog($size);
+                    $channelRelay = $config->liveSubscriptions && $relay === null ? new ChannelSubscriptionRelay($control, $loop) : null;
+                    $relay ??= $channelRelay;
+                    $bus = new WorkerBus($control, $loop, $log, $channelRelay);
+                }
                 $server = new Server(
                     $config,
                     $log,
@@ -164,6 +184,7 @@ class ServeCommand extends Command
                     $manager->subscriptionAuthorizer(),
                     $recorder,
                     $relay,
+                    forwardPublish: $bus === null ? null : $bus->publish(...),
                 );
             } catch (InvalidArgumentException|RuntimeException $exception) {
                 $this->error($exception->getMessage());
@@ -200,7 +221,9 @@ class ServeCommand extends Command
             }
 
             $control?->onClose($deferShutdown);
-            $control?->receive(static function (array $message): void {});
+            if ($bus === null) {
+                $control?->receive(static function (array $message): void {});
+            }
 
             $server->listen()->then(function () use ($server, $worker, $control, &$shuttingDown): void {
                 if ($shuttingDown) {
@@ -306,26 +329,27 @@ class ServeCommand extends Command
         }
 
         $driver = config('murmur.driver');
-        if ($driver === 'http') {
-            throw new InvalidArgumentException('Several Murmur workers require a shared event log. The http driver uses an in-memory event log.');
-        }
+        $log = $driver === 'redis' ? null : $manager->eventLog();
+        $sequencer = null;
+        try {
+            if ($log instanceof MemoryEventLog) {
+                if ($config->clientEvents) {
+                    throw new InvalidArgumentException('MURMUR_CLIENT_EVENTS requires Redis fan-out when several Murmur workers run.');
+                }
 
-        if ($config->liveSubscriptions && ! $hasRelay) {
-            throw new InvalidArgumentException('Several Murmur workers require a subscription relay when live subscriptions are enabled.');
-        }
+                $sequencer = new Sequencer($log, $config->maxTopicsPerPublish, WorkerProtocol::frameLimit($config->maxPayloadBytes, $config->maxSubscriptionBytes));
+            } else {
+                if ($config->liveSubscriptions && ! $hasRelay) {
+                    throw new InvalidArgumentException('Several Murmur workers require a subscription relay when live subscriptions are enabled.');
+                }
 
-        if ($driver !== 'redis') {
-            $log = $manager->eventLog();
-            try {
-                if ($config->clientEvents && $hasRelay && ! $log instanceof RedisEventLog) {
+                if ($log !== null && $config->clientEvents && $hasRelay && ! $log instanceof RedisEventLog) {
                     throw new InvalidArgumentException('MURMUR_CLIENT_EVENTS requires Redis fan-out when a subscription relay is configured.');
                 }
-
-                if ($log instanceof MemoryEventLog) {
-                    throw new InvalidArgumentException('Several Murmur workers require a shared event log. The configured driver uses an in-memory event log.');
-                }
-            } finally {
-                $log->close();
+            }
+        } finally {
+            if ($sequencer === null) {
+                $log?->close();
             }
         }
 
@@ -335,6 +359,10 @@ class ServeCommand extends Command
         $command = $this->artisanCommand().' murmur:serve --host='.ProcessUtils::escapeArgument($config->host).' --port='.$config->port;
         if ($this->input instanceof ArgvInput && $this->input->hasParameterOption('--env', true)) {
             $command .= ' --env='.ProcessUtils::escapeArgument((string) $this->input->getParameterOption('--env', '', true));
+        }
+
+        if ($sequencer !== null) {
+            $command .= ' --internal-memory='.$log->capacity();
         }
 
         $logger = $channel === null ? null : Log::channel($channel);
@@ -357,6 +385,7 @@ class ServeCommand extends Command
                     $this->info($notice);
                 }
             },
+            sequencer: $sequencer,
         );
     }
 
