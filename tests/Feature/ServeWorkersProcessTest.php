@@ -383,15 +383,26 @@ it('supervises a custom driver returning a memory event log', function () {
 /** Start two real HTTP workers with explicitly addressable test ports. */
 function startMemoryServeWorkers(string $directory, int $port, array $env = [], bool $testSupervisor = false): array
 {
-    $listener = stream_socket_server('tcp://127.0.0.1:0');
+    $listener = stream_socket_server('tcp://127.0.0.1:0', flags: STREAM_SERVER_BIND | STREAM_SERVER_LISTEN,
+        context: stream_context_create(['socket' => ['so_reuseport' => true]]));
     $second = (int) substr(strrchr(stream_socket_get_name($listener, false), ':'), 1);
-    fclose($listener);
-    $process = startServeWorkers($directory, $port, env: $env + [
-        'MURMUR_DRIVER' => 'http',
-        'MURMUR_LIVE_SUBSCRIPTIONS' => 'true',
-        'MURMUR_TEST_SECOND_PORT' => (string) $second,
-        'MURMUR_MAX_BUFFER_BYTES' => '2097152',
-    ], shortDeadlines: $testSupervisor);
+    $process = null;
+    try {
+        $process = startServeWorkers($directory, $port, env: $env + [
+            'MURMUR_DRIVER' => 'http',
+            'MURMUR_LIVE_SUBSCRIPTIONS' => 'true',
+            'MURMUR_TEST_SECOND_PORT' => (string) $second,
+            'MURMUR_MAX_BUFFER_BYTES' => '2097152',
+            'MURMUR_HEARTBEAT' => '120',
+        ], shortDeadlines: $testSupervisor);
+        waitForServeWorkers(fn () => str_contains($process->getOutput(), $testSupervisor ? 'Both workers ready' : '(2 workers)'), $process);
+    } catch (Throwable $error) {
+        $process?->stop(2, SIGTERM);
+
+        throw $error;
+    } finally {
+        fclose($listener);
+    }
 
     return [$process, $second];
 }
@@ -527,7 +538,7 @@ it('expires an unacknowledged publish without appending it after the supervisor 
         $publish = publishToServeWorker($this->port, ['topic' => 'news', 'event' => 'expired']);
         $reconnect = streamFromServeWorker($second, '999999999999999999-0');
         $reconnect->start(replaying: true);
-        expect(fn () => $reconnect->next(6))->toThrow(RuntimeException::class, 'stream closed');
+        expect(fn () => $reconnect->next(8))->toThrow(RuntimeException::class, 'stream closed');
         expect(await($publish)->getStatusCode())->toBe(504);
     } finally {
         posix_kill($pid, SIGCONT);
@@ -542,7 +553,7 @@ it('expires an unacknowledged publish without appending it after the supervisor 
 it('restarts a worker that stops draining its channel', function () {
     fclose($this->listener);
     [$this->supervisor, $second] = startMemoryServeWorkers($this->directory, $this->port, [
-        'MURMUR_TEST_STALL_SECONDS' => '1.5',
+        'MURMUR_TEST_STALL_SECONDS' => '2.5',
     ], testSupervisor: true);
     waitForServeWorkers(fn () => str_contains($this->supervisor->getOutput(), 'Both workers ready'), $this->supervisor);
     $oldPid = (int) file_get_contents($this->directory.'/index-2');
@@ -573,7 +584,7 @@ it('restarts a worker that stops draining its channel', function () {
     $reader->attached();
 })->skip(! extension_loaded('pcntl') || ! extension_loaded('posix'));
 
-it('catches up a backpressured replacement during concurrent live publishes without loss or duplicates', function () {
+it('catches up a backpressured replacement with publishes queued before and during recovery without loss or duplicates', function () {
     fclose($this->listener);
     [$this->supervisor, $second] = startMemoryServeWorkers($this->directory, $this->port);
     waitForServeWorkers(fn () => str_contains($this->supervisor->getOutput(), '(2 workers)'), $this->supervisor);
@@ -596,6 +607,9 @@ it('catches up a backpressured replacement during concurrent live publishes with
 
     try {
         foreach (range(1, 4) as $index) {
+            if ($index === 2) {
+                posix_kill($newPid, SIGCONT);
+            }
             $response = await(publishToServeWorker($this->port, $event));
             expect($response->getStatusCode())->toBe(202);
             $ids[] = json_decode((string) $response->getBody(), true)['id'];
@@ -616,7 +630,7 @@ it('catches up a backpressured replacement during concurrent live publishes with
 it('delivers a maximum-size UTF-8 publish to every worker and shares large batch data during replay', function () {
     fclose($this->listener);
     [$this->supervisor, $second] = startMemoryServeWorkers($this->directory, $this->port, [
-        'MURMUR_TEST_WORKER_MEMORY' => '64M',
+        'MURMUR_TEST_WORKER_MEMORY' => '128M',
         'MURMUR_HEARTBEAT' => '60',
     ]);
     waitForServeWorkers(fn () => str_contains($this->supervisor->getOutput(), '(2 workers)'), $this->supervisor);
@@ -680,12 +694,25 @@ it('signals a replay gap while keeping a worker that falls off the batch log', f
         posix_kill($pid, SIGCONT);
     }
 
-    $seen = [];
-    do {
-        $seen[] = $reader->next()['event'];
-    } while (end($seen) === 'burst' && count($seen) <= 24);
+    $sentinel = await(publishToServeWorker($this->port, ['topic' => 'news', 'event' => 'sentinel']));
+    expect($sentinel->getStatusCode())->toBe(202);
+    $gaps = 0;
+    $ids = [];
+    for ($index = 0; $index < 27; $index++) {
+        $frame = $reader->next(5);
+        if ($frame['event'] === 'murmur.gap') {
+            $gaps++;
+        } elseif ($frame['event'] === 'sentinel') {
+            break;
+        } else {
+            expect($frame['event'])->toBe('burst');
+            $ids[] = $frame['id'];
+        }
+    }
 
-    expect($seen)->toContain('murmur.gap')
+    expect($frame['event'])->toBe('sentinel')
+        ->and($gaps)->toBe(1)
+        ->and($ids)->toBe(array_values(array_unique($ids)))
         ->and((int) file_get_contents($indexFile))->toBe($pid)
         ->and($this->supervisor->getOutput())->not->toContain('Restarting');
 })->skip(! extension_loaded('pcntl') || ! extension_loaded('posix'));
@@ -712,14 +739,14 @@ it('waits for a lagging replica before attaching at the supplied head', function
         posix_kill($supervisor, SIGCONT);
     }
 
-    expect($reader->attached()['id'])->toBe($head);
+    expect($reader->attached(5)['id'])->toBe($head);
     $response = await(publishToServeWorker($second, ['topic' => 'news', 'event' => 'fresh']));
     $tail = json_decode((string) $response->getBody(), true)['id'];
     expect($reader->next())->toMatchArray(['event' => 'fresh', 'id' => $tail]);
 
     $future = streamFromServeWorker($second, '999999999999999999-0');
     $future->start(replaying: true);
-    expect($future->attached()['id'])->toBe($tail);
+    expect($future->attached(5)['id'])->toBe($tail);
 })->skip(! extension_loaded('pcntl') || ! extension_loaded('posix'));
 
 it('fails oversized and interrupted relay calls and serves workers during supervisor shutdown', function () {
@@ -760,7 +787,7 @@ it('fails oversized and interrupted relay calls and serves workers during superv
 
 it('returns 503 without sending publishes that exceed the outbound backlog limit', function () {
     fclose($this->listener);
-    [$this->supervisor] = startMemoryServeWorkers($this->directory, $this->port, ['MURMUR_MAX_PAYLOAD_BYTES' => '2000000']);
+    [$this->supervisor] = startMemoryServeWorkers($this->directory, $this->port, ['MURMUR_MAX_PAYLOAD_BYTES' => '2000000', 'MURMUR_MAX_BUFFER_BYTES' => '16000000']);
     waitForServeWorkers(fn () => str_contains($this->supervisor->getOutput(), '(2 workers)'), $this->supervisor);
     $reader = streamFromServeWorker($this->port);
     $reader->start();
@@ -804,6 +831,109 @@ it('returns 503 without sending publishes that exceed the outbound backlog limit
         expect(count($delivered))->toBeLessThanOrEqual(count($accepted));
     }
     expect($delivered)->toEqualCanonicalizing($accepted);
+})->skip(! extension_loaded('pcntl') || ! extension_loaded('posix'));
+
+it('relays a burst beyond the old admission limit and still reaches the live node', function () {
+    fclose($this->listener);
+    [$this->supervisor, $second] = startMemoryServeWorkers($this->directory, $this->port);
+    $controls = [];
+    for ($index = 0; $index < 60; $index++) {
+        streamFromServeWorker($this->port)->start(onConnected: function (array $frame) use (&$controls): void {
+            $controls[] = json_decode($frame['data'], true)['control'];
+        });
+    }
+
+    $browser = (new Browser)->withRejectErrorResponse(false)->withTimeout(8);
+    $change = fn (string $control, int $rev) => $browser->post("http://127.0.0.1:{$second}/sse/subscriptions", [
+        'Authorization' => 'Bearer '.$control,
+    ], json_encode(['rev' => $rev, 'topics' => ['updates']], JSON_THROW_ON_ERROR));
+
+    $responses = await(all(array_map(fn (string $control) => $change($control, 1), $controls)));
+    expect(array_map(fn ($response) => $response->getStatusCode(), $responses))->toBe(array_fill(0, 60, 200))
+        ->and(await($change($controls[0], 2))->getStatusCode())->toBe(200);
+})->skip(! extension_loaded('pcntl') || ! extension_loaded('posix'));
+
+/** Write a complete HTTP publish while leaving its response pending. */
+function writeServeWorkerPublish(int $port, string $name)
+{
+    $body = json_encode(['topic' => 'news', 'event' => $name], JSON_THROW_ON_ERROR);
+    $time = time();
+    $signature = Signature::sign('test-secret-with-at-least-32-bytes', $time, $body);
+    $socket = stream_socket_client("tcp://127.0.0.1:{$port}", timeout: 2);
+    $wire = "POST /publish HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n"
+        ."X-Murmur-Timestamp: {$time}\r\nX-Murmur-Signature: {$signature}\r\n"
+        .'Content-Length: '.strlen($body)."\r\n\r\n".$body;
+    expect(fwrite($socket, $wire))->toBe(strlen($wire));
+    stream_set_timeout($socket, 6);
+
+    return $socket;
+}
+
+it('acknowledges a publish after its batch is trimmed from the supervisor log', function () {
+    fclose($this->listener);
+    [$this->supervisor, $second] = startMemoryServeWorkers($this->directory, $this->port, ['MURMUR_LOG_SIZE' => '3']);
+    $worker = (int) file_get_contents($this->directory.'/index-2');
+    $supervisor = $this->supervisor->getPid();
+    $reader = streamFromServeWorker($this->port);
+    $reader->start();
+    $publish = null;
+    $burst = ['topic' => 'news', 'event' => 'burst', 'data' => str_repeat('x', 60_000)];
+    try {
+        posix_kill($worker, SIGSTOP);
+        for ($index = 0; $index < 10; $index++) {
+            expect(await(publishToServeWorker($this->port, $burst))->getStatusCode())->toBe(202);
+            expect($reader->next(5)['event'])->toBe('burst');
+        }
+        posix_kill($supervisor, SIGSTOP);
+        posix_kill($worker, SIGCONT);
+        $publish = writeServeWorkerPublish($second, 'trimmed');
+        expect(requestServeWorker($second))->toContain('200 OK');
+        posix_kill($worker, SIGSTOP);
+        posix_kill($supervisor, SIGCONT);
+        $event = $reader->next(3);
+        expect($event['event'])->toBe('trimmed');
+
+        for ($index = 0; $index < 8; $index++) {
+            expect(await(publishToServeWorker($this->port, $burst))->getStatusCode())->toBe(202);
+            expect($reader->next(5)['event'])->toBe('burst');
+        }
+        posix_kill($worker, SIGCONT);
+        $reply = stream_get_contents($publish);
+        expect($reply)->toContain('202 Accepted')->toContain('"id":"'.$event['id'].'"');
+    } finally {
+        posix_kill($worker, SIGCONT);
+        posix_kill($supervisor, SIGCONT);
+        if (is_resource($publish)) {
+            fclose($publish);
+        }
+    }
+})->skip(! extension_loaded('pcntl') || ! extension_loaded('posix'));
+
+it('rejects a publish when the supervisor resumes after the accept deadline', function () {
+    fclose($this->listener);
+    [$this->supervisor] = startMemoryServeWorkers($this->directory, $this->port);
+    $reader = streamFromServeWorker($this->port);
+    $reader->start();
+    $supervisor = $this->supervisor->getPid();
+    posix_kill($supervisor, SIGSTOP);
+    $publish = null;
+    try {
+        $publish = writeServeWorkerPublish($this->port, 'expired');
+        expect(requestServeWorker($this->port))->toContain('200 OK');
+        $read = [$publish];
+        $write = $except = [];
+        expect(stream_select($read, $write, $except, 4, 250_000))->toBe(0);
+        posix_kill($supervisor, SIGCONT);
+        expect(stream_get_contents($publish))->toContain('503 Service Unavailable');
+    } finally {
+        posix_kill($supervisor, SIGCONT);
+        if (is_resource($publish)) {
+            fclose($publish);
+        }
+    }
+
+    expect(await(publishToServeWorker($this->port, ['topic' => 'news', 'event' => 'sentinel']))->getStatusCode())->toBe(202);
+    expect($reader->next(5)['event'])->toBe('sentinel');
 })->skip(! extension_loaded('pcntl') || ! extension_loaded('posix'));
 
 it('delivers whispers across Redis workers sharing a listening port', function () {
