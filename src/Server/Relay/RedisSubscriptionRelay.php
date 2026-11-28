@@ -27,6 +27,12 @@ use function React\Promise\Timer\timeout;
  */
 class RedisSubscriptionRelay implements SubscriptionRelay
 {
+    /** Seconds between liveness checks of the subscriber connection. */
+    protected const PING_INTERVAL = 1.0;
+
+    /** Seconds a liveness check may take, long enough to outlast a stalled event loop. */
+    protected const PING_DEADLINE = 5.0;
+
     /** Bound each envelope before JSON decoding. */
     protected int $maxMessageBytes;
 
@@ -121,13 +127,13 @@ class RedisSubscriptionRelay implements SubscriptionRelay
     /** Check the dedicated subscriber even when the channel is idle. */
     protected function watchSubscriber(Client $client): void
     {
-        $this->watchdog = $this->loop->addTimer(1.0, function () use ($client): void {
+        $this->watchdog = $this->loop->addTimer(static::PING_INTERVAL, function () use ($client): void {
             if ($this->subscriber !== $client || ! $this->healthy()) {
                 return;
             }
 
             $this->watchdog = null;
-            timeout($client->ping(), 1.0, $this->loop)->then(
+            timeout($client->ping(), static::PING_DEADLINE, $this->loop)->then(
                 function () use ($client): void {
                     if ($this->subscriber === $client && $this->healthy()) {
                         $this->watchSubscriber($client);

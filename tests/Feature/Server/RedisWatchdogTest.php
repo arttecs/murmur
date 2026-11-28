@@ -207,7 +207,7 @@ it('replaces a stalled subscription relay and becomes healthy again', function (
         await(timeout($subscribed->promise(), 1));
         \React\Async\delay(0.01);
         expect($relay->healthy())->toBeTrue();
-        await(timeout($firstClosed->promise(), 4));
+        await(timeout($firstClosed->promise(), 8));
         expect($ping)->toBeTrue()->and($relay->healthy())->toBeFalse();
         await(timeout($recovered->promise(), 1));
         \React\Async\delay(0.01);
