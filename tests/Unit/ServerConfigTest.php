@@ -80,3 +80,12 @@ it('rejects an invalid configured public origin', function () {
 it('defaults the subscription body limit to 32768 bytes', function () {
     expect(new ServerConfig('test-secret-with-at-least-32-bytes'))->maxSubscriptionBytes->toBe(32768);
 });
+
+it('rejects invalid live subscription limits', function (array $settings) {
+    expect(fn () => new ServerConfig(str_repeat('x', 32), ...$settings))
+        ->toThrow(InvalidArgumentException::class);
+})->with([
+    [['subscriptionChangesPerMinute' => 0]],
+    [['relayTimeoutSeconds' => 0.0]],
+    [['relayTimeoutSeconds' => INF]],
+]);

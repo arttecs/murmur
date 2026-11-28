@@ -296,7 +296,13 @@ it('announces the connection after retry and before delivering events', function
 
     $reopened = SseReader::open($h->url('/sse?topics=news&connection='.$data['connection_id']));
     expect($reopened->next()['retry'])->toBe('3000');
-    expect($reopened->next())->toBe($frame);
+    $reopenedFrame = $reopened->next();
+    $reopenedData = json_decode($reopenedFrame['data'], true, flags: JSON_THROW_ON_ERROR);
+    expect($reopenedData['control'])->not->toBe($data['control']);
+    unset($reopenedData['control'], $data['control']);
+    expect($reopenedData)->toBe($data)
+        ->and($reopenedFrame['event'])->toBe($frame['event'])
+        ->and($reopenedFrame['id'])->toBe($frame['id']);
     $reopened->attached();
 })->with([false, true]);
 

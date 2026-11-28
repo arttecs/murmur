@@ -106,6 +106,14 @@ class HeldConnection extends Connection
     }
 
     /**
+     * Determine whether replay is complete and live delivery has started.
+     */
+    public function isAttached(): bool
+    {
+        return $this->held === null && ! $this->isClosed();
+    }
+
+    /**
      * Write replay and eligible held events, acknowledge attachment, and release the remaining frames.
      *
      * @param  list<string>  $fresh

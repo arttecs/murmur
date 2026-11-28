@@ -17,7 +17,7 @@ class LifecycleRecorder
     /**
      * The pending records, or null after the worker stops.
      *
-     * @var SplQueue<array{connectionId: string, topics: list<string>, occurredAt: int, durationSeconds?: float, reason?: string}>|null
+     * @var SplQueue<array{connectionId: string, topics: list<string>, occurredAt: int, durationSeconds?: float, reason?: string, added?: list<string>, removed?: list<string>}>|null
      */
     protected ?SplQueue $records;
 
@@ -55,7 +55,7 @@ class LifecycleRecorder
     /**
      * Enqueue a record and return the number of records dropped.
      *
-     * @param  array{connectionId: string, topics: list<string>, occurredAt: int, durationSeconds?: float, reason?: string}  $record
+     * @param  array{connectionId: string, topics: list<string>, occurredAt: int, durationSeconds?: float, reason?: string, added?: list<string>, removed?: list<string>}  $record
      */
     public function enqueue(array $record): int
     {
@@ -110,7 +110,11 @@ class LifecycleRecorder
         while ($this->pending() && count($encoded) + $dropped < $limit) {
             try {
                 $record = $this->records->bottom();
-                $record['topics'] = array_map(base64_encode(...), $record['topics']);
+                foreach (['topics', 'added', 'removed'] as $field) {
+                    if (isset($record[$field])) {
+                        $record[$field] = array_map(base64_encode(...), $record[$field]);
+                    }
+                }
                 $json = json_encode($record, JSON_THROW_ON_ERROR | JSON_PRESERVE_ZERO_FRACTION);
             } catch (Throwable) {
                 $this->records->dequeue();

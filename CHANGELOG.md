@@ -9,6 +9,9 @@ All notable changes to this project are documented in this file. The format is b
 - Publish one event to multiple topics with `Murmur::publishToTopics()` or a signed HTTP request containing `topics`. Configure the HTTP batch limit with `MURMUR_MAX_TOPICS_PER_PUBLISH` (default 100).
 - Schedule PHP cycle collection with `MURMUR_GC_INTERVAL` and report collected cycles in `murmur_gc_collected_cycles_total`.
 - Configure the listen backlog with `MURMUR_BACKLOG` (default 4096) to handle bursts of connections.
+- Open SSE streams with JSON subscriptions and tokens via \`POST /sse\`. The JavaScript client uses fetch when available and falls back to EventSource for older servers.
+- Change topics and renew credentials on an open stream via \`POST /sse/subscriptions\`. Configure the endpoint with \`MURMUR_LIVE_SUBSCRIPTIONS\`, the per-stream rate with \`MURMUR_SUBSCRIPTION_CHANGES_PER_MINUTE\`, and the body size with \`MURMUR_MAX_SUBSCRIPTION_BYTES\`. The configuration also accepts \`MURMUR_RELAY_TIMEOUT\` for future relay support.
+- Dispatch a \`SubscriptionsChanged\` event when an active stream changes topics and lifecycle events are enabled.
 
 ### Changed
 

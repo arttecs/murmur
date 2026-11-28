@@ -62,8 +62,14 @@ return [
         'max_payload_bytes' => (int) env('MURMUR_MAX_PAYLOAD_BYTES', 65536),
         /** Maximum number of topics in one signed publish request. Laravel splits longer lists into several requests. */
         'max_topics_per_publish' => (int) env('MURMUR_MAX_TOPICS_PER_PUBLISH', 100),
-        /** Maximum POST /sse request body size in bytes. Increase this for larger subscriptions. */
+        /** Maximum subscription request body size in bytes. Increase this for larger subscriptions. */
         'max_subscription_bytes' => (int) env('MURMUR_MAX_SUBSCRIPTION_BYTES', 32768),
+        /** Allow clients to update subscriptions on an open stream. */
+        'live_subscriptions' => (bool) env('MURMUR_LIVE_SUBSCRIPTIONS', true),
+        /** Changes allowed per connection per minute. */
+        'subscription_changes_per_minute' => (int) env('MURMUR_SUBSCRIPTION_CHANGES_PER_MINUTE', 120),
+        /** Maximum wait for a relay reply in seconds. */
+        'relay_timeout' => (float) env('MURMUR_RELAY_TIMEOUT', 2.0),
         /** Maximum buffered bytes per SSE connection. Lower this to shed slow subscribers earlier. */
         'max_buffer_bytes' => (int) env('MURMUR_MAX_BUFFER_BYTES', 1048576),
         /**

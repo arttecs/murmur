@@ -63,7 +63,9 @@ it('writes the literal handshake and replay before live delivery', function (str
     $path = '/sse?topics=old,new&connection='.$id.($fresh ? '&fresh=new' : '');
     $r = SseReader::open($h->url($path), $cursor ? ['Last-Event-ID' => $after] : []);
     expect($r->nextRaw())->toBe('retry: 3000');
-    expect($r->nextRaw())->toBe("event: murmur.connected\ndata: {\"connection_id\":\"{$id}\",\"protocol\":1,\"capabilities\":[\"post\"]}");
+    $connected = $r->next();
+    expect($connected['event'])->toBe('murmur.connected')
+        ->and(json_decode($connected['data'], true))->toMatchArray(['connection_id' => $id, 'protocol' => 1, 'capabilities' => ['post']]);
 
     if ($cursor && $history === 'over limit') {
         expect($r->nextRaw())->toBe("event: murmur.gap\ndata: {}");

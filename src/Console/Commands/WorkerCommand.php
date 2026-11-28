@@ -5,6 +5,7 @@ namespace Arttecs\Murmur\Console\Commands;
 use Arttecs\Murmur\Contracts\MetricsStore;
 use Arttecs\Murmur\Events\ConnectionClosed;
 use Arttecs\Murmur\Events\ConnectionOpened;
+use Arttecs\Murmur\Events\SubscriptionsChanged;
 use Arttecs\Murmur\Metrics\Snapshot;
 use Arttecs\Murmur\MurmurManager;
 use Arttecs\Murmur\Server\ConnectionId;
@@ -214,7 +215,7 @@ class WorkerCommand extends Command
     /**
      * Validate the fields and convert one record to a Laravel event.
      */
-    protected function lifecycleEvent(string $node, stdClass $record, int $topicLimit): ConnectionOpened|ConnectionClosed|null
+    protected function lifecycleEvent(string $node, stdClass $record, int $topicLimit): ConnectionOpened|ConnectionClosed|SubscriptionsChanged|null
     {
         $id = $record->connectionId ?? null;
         $occurredAt = $record->occurredAt ?? null;
@@ -223,6 +224,48 @@ class WorkerCommand extends Command
         if (! is_string($id) || ! ConnectionId::isValid($id) ||
             ! is_int($occurredAt) || $occurredAt < 1 ||
             ! is_array($topics) || $topics === [] || count($topics) > $topicLimit) {
+            return null;
+        }
+
+        $topics = $this->decodeTopics($topics, $topicLimit);
+        if ($topics === null) {
+            return null;
+        }
+
+        $size = count((array) $record);
+
+        if ($size === 3) {
+            return new ConnectionOpened($id, $node, $topics, $occurredAt);
+        }
+
+        if ($size === 5 && property_exists($record, 'added') && property_exists($record, 'removed')) {
+            $added = $this->decodeTopics($record->added, $topicLimit);
+            $removed = $this->decodeTopics($record->removed, $topicLimit);
+
+            return $added === null || $removed === null || ($added === [] && $removed === [])
+                ? null
+                : new SubscriptionsChanged($id, $node, $added, $removed, $occurredAt);
+        }
+
+        $duration = $record->durationSeconds ?? null;
+        $reason = $record->reason ?? null;
+
+        if ($size !== 5 || (! is_int($duration) && ! is_float($duration)) || ! is_finite($duration) || $duration < 0 ||
+            ! in_array($reason, ['client', 'expired', 'slow_consumer', 'shutdown', 'error'], true)) {
+            return null;
+        }
+
+        return new ConnectionClosed($id, $node, $topics, $occurredAt, (float) $duration, $reason);
+    }
+
+    /**
+     * Decode a bounded list of distinct lifecycle topics.
+     *
+     * @return list<string>|null
+     */
+    protected function decodeTopics(mixed $topics, int $topicLimit): ?array
+    {
+        if (! is_array($topics) || count($topics) > $topicLimit) {
             return null;
         }
 
@@ -237,22 +280,7 @@ class WorkerCommand extends Command
             $decoded[$encoded] = $topic;
         }
 
-        $topics = array_values($decoded);
-        $size = count((array) $record);
-
-        if ($size === 3) {
-            return new ConnectionOpened($id, $node, $topics, $occurredAt);
-        }
-
-        $duration = $record->durationSeconds ?? null;
-        $reason = $record->reason ?? null;
-
-        if ($size !== 5 || (! is_int($duration) && ! is_float($duration)) || ! is_finite($duration) || $duration < 0 ||
-            ! in_array($reason, ['client', 'expired', 'slow_consumer', 'shutdown', 'error'], true)) {
-            return null;
-        }
-
-        return new ConnectionClosed($id, $node, $topics, $occurredAt, (float) $duration, $reason);
+        return array_values($decoded);
     }
 
     /**

@@ -55,6 +55,12 @@ readonly class ServerConfig
         ?string $publicOrigin = null,
         /** Maximum bytes accepted in a subscription request body. */
         public int $maxSubscriptionBytes = 32768,
+        /** Whether open streams can change their subscriptions. */
+        public bool $liveSubscriptions = true,
+        /** Maximum burst and refill per minute for a connection. */
+        public int $subscriptionChangesPerMinute = 120,
+        /** Maximum time to wait for a relay reply, in seconds. */
+        public float $relayTimeoutSeconds = 2.0,
     ) {
         Secret::assertValid($secret);
 
@@ -91,6 +97,8 @@ readonly class ServerConfig
             'maxTopicsPerPublish',
             'maxPayloadBytes',
             'maxSubscriptionBytes',
+            'subscriptionChangesPerMinute',
+            'relayTimeoutSeconds',
             'maxBufferBytes',
             'maxReplayEvents',
             'requestTimeoutSeconds',
