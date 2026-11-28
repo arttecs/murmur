@@ -130,6 +130,10 @@ class ServeWorkersTestServiceProvider extends ServiceProvider
     }
 }
 
+if (getenv('MURMUR_TEST_WORKER_MEMORY') && (new ArgvInput)->hasParameterOption('--internal-worker')) {
+    ini_set('memory_limit', getenv('MURMUR_TEST_WORKER_MEMORY'));
+}
+
 $app = Testbench::create(options: ['extra' => ['providers' => [MurmurServiceProvider::class, ServeWorkersTestServiceProvider::class, MetricsTestServiceProvider::class]]]);
 
 exit($app->handleCommand(new ArgvInput));
