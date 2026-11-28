@@ -1,4 +1,4 @@
-/** The source operations used by the transport. @internal */
+/** The source operations used by the transport. */
 export interface StreamSource {
   /** Registers a stream event listener. */
   addEventListener(type: string, listener: (event: Event) => void): void
@@ -8,10 +8,10 @@ export interface StreamSource {
   close(): void
 }
 
-/** The wire transport used by an attempt. @internal */
+/** The wire transport used by an attempt. */
 export type StreamKind = 'fetch' | 'eventsource'
 
-/** A prepared connection attempt. @internal */
+/** A prepared connection attempt. */
 export type StreamAttempt = {
   /** The destination URL. */
   url: string
@@ -113,7 +113,7 @@ function isLaterEventId(candidate: string, cursor: string): boolean {
   return BigInt(candidate.slice(candidateSeparator + 1)) > BigInt(cursor.slice(cursorSeparator + 1))
 }
 
-/** Owns the EventSource lifecycle, retry timer and replay cursor. */
+/** Owns the stream source lifecycle, retry timer and replay cursor. */
 export class Transport {
   /** The current connection and its registered listeners. */
   protected connection?: Connection
@@ -139,7 +139,9 @@ export class Transport {
     protected readonly prepare: (signal: AbortSignal, lastEventId: string | undefined) => StreamAttempt | undefined | Promise<StreamAttempt | undefined>,
     protected readonly onMessage: (event: string, data: string) => void,
     protected readonly onStatus: (event: 'connected' | 'disconnected', madeProgress: boolean, kind?: StreamKind) => void,
-    protected readonly onPreOpenError?: (url: string, status: number | undefined, code: string | undefined, kind: StreamKind) => void,
+    protected readonly onPreOpenError?: (
+      url: string, status: number | undefined, code: string | undefined, kind: StreamKind, openingThrew: boolean,
+    ) => void | 'switch' | 'stop',
     protected readonly initialCursor?: string,
   ) {}
 
@@ -211,7 +213,7 @@ export class Transport {
   }
 
   /** Prepares the connection and binds its named events. */
-  protected async open(): Promise<void> {
+  protected async open(allowSwitch = true): Promise<void> {
     const attempt = new AbortController()
     this.pending = attempt
     try {
@@ -220,7 +222,15 @@ export class Transport {
         return
       }
 
-      this.attach(prepared.open(), prepared.url, prepared.kind)
+      let source: StreamSource
+      try {
+        source = prepared.open()
+      } catch (error) {
+        if (prepared.kind !== 'fetch') throw error
+        this.handlePreOpenFailure(prepared.url, undefined, undefined, prepared.kind, allowSwitch, undefined, true)
+        return
+      }
+      this.attach(source, prepared.url, prepared.kind, allowSwitch)
     } catch (error) {
       if (!attempt.signal.aborted) {
         this.handleFailure(error instanceof RetryAfterError ? error.delayMs : undefined)
@@ -233,7 +243,7 @@ export class Transport {
   }
 
   /** Binds listeners to the active source, including polyfills without currentTarget. */
-  protected attach(source: StreamSource, url: string, kind: StreamKind): void {
+  protected attach(source: StreamSource, url: string, kind: StreamKind, allowSwitch: boolean): void {
     const connection: Connection = {
       source,
       opened: false,
@@ -247,15 +257,16 @@ export class Transport {
       },
       error: event => {
         if (this.connection === connection && !isMessage(event)) {
+          const delay = 'retryAfterMs' in event && typeof event.retryAfterMs === 'number' ? event.retryAfterMs : undefined
           if (!connection.opened && !connection.attached) {
             const status = 'status' in event && typeof event.status === 'number' ? event.status
               : 'code' in event && typeof event.code === 'number' ? event.code
                 : undefined
             const code = 'code' in event && typeof event.code === 'string' ? event.code : undefined
-            this.onPreOpenError?.(url, status, code, kind)
+            this.handlePreOpenFailure(url, status, code, kind, allowSwitch, delay)
+          } else {
+            this.handleFailure(delay)
           }
-          const delay = 'retryAfterMs' in event && typeof event.retryAfterMs === 'number' ? event.retryAfterMs : undefined
-          this.handleFailure(delay)
         }
       },
       message: event => {
@@ -269,6 +280,27 @@ export class Transport {
     source.addEventListener('error', connection.error)
     for (const event of this.events) {
       source.addEventListener(event, connection.message)
+    }
+  }
+
+  /** Applies the client's pre-open decision before scheduling ordinary backoff. */
+  protected handlePreOpenFailure(
+    url: string,
+    status: number | undefined,
+    code: string | undefined,
+    kind: StreamKind,
+    allowSwitch: boolean,
+    delay?: number,
+    openingThrew = false,
+  ): void {
+    const decision = this.onPreOpenError?.(url, status, code, kind, openingThrew)
+    if (decision === 'stop') {
+      this.close()
+    } else if (decision === 'switch' && allowSwitch) {
+      this.close()
+      void this.open(false)
+    } else {
+      this.handleFailure(delay)
     }
   }
 

@@ -28,6 +28,8 @@ const news = murmur.channel('news')
 news.listen('.updated', data => console.log(data))
 ```
 
+Use `streamFetch` to customize the fetch transport. Tools that wrap global `fetch` see a long-lived streaming response when the client uses the default implementation.
+
 ## Laravel Echo
 
 Install Murmur and Laravel Echo 2.6.3 or a later 2.x release.

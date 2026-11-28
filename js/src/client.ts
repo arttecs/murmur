@@ -273,6 +273,12 @@ export class Murmur {
   /** Whether the client has permanently selected EventSource. */
   protected eventSourcePinned = false
 
+  /** Whether an EventSource announcement promoted the next attempt to fetch. */
+  protected promotedToFetch = false
+
+  /** Whether the current subscriptions fit in an EventSource URL. */
+  protected eventSourceFits = true
+
   /** The private credentials sent on the current attempt. */
   protected attemptTokens = new Set<string>()
 
@@ -300,10 +306,14 @@ export class Murmur {
     this.streamMaxFailures = options.streamMaxFailures ?? 8
     validateFailureLimit(this.streamMaxFailures, 'streamMaxFailures')
 
-    this.autoTransport = (options.transport ?? 'auto') === 'auto' && options.EventSource === undefined &&
+    const transport = options.transport === undefined ? 'auto' : options.transport
+    if (transport !== 'auto' && transport !== 'fetch' && transport !== 'eventsource') {
+      throw new RangeError('transport must be auto, fetch or eventsource')
+    }
+    this.autoTransport = transport === 'auto' && options.EventSource === undefined &&
       typeof (options.streamFetch ?? globalThis.fetch) === 'function' &&
       typeof ReadableStream === 'function' && typeof TextDecoder === 'function' && typeof AbortController === 'function'
-    this.nextTransport = options.transport === 'fetch' || this.autoTransport ? 'fetch' : 'eventsource'
+    this.nextTransport = transport === 'fetch' || this.autoTransport ? 'fetch' : 'eventsource'
 
     this.transport = new Transport(
       this.retryOptions,
@@ -313,7 +323,10 @@ export class Murmur {
         this.openTransport = kind
         this.capabilities.clear()
         if (event === 'connected') {
-          if (kind === 'fetch') this.fetchOpened = true
+          if (kind === 'fetch') {
+            this.fetchOpened = true
+            this.promotedToFetch = false
+          }
           this.counts.connections++
         } else {
           this.attemptSubscriptions = []
@@ -321,7 +334,7 @@ export class Murmur {
         }
         this.emit(event)
       },
-      (url, status, code, kind) => this.handlePreOpenError(url, status, code, kind),
+      (url, status, code, kind, openingThrew) => this.handlePreOpenError(url, status, code, kind, openingThrew),
     )
   }
 
@@ -531,19 +544,32 @@ export class Murmur {
   }
 
   /** Selects the next transport and preserves credential failure handling. */
-  protected handlePreOpenError(_url: string, status: number | undefined, code: string | undefined, kind: StreamKind): void {
+  protected handlePreOpenError(
+    _url: string, status: number | undefined, code: string | undefined, kind: StreamKind, openingThrew: boolean,
+  ): 'switch' | 'stop' | undefined {
+    if (kind === 'fetch' && (status === 400 || status === 413)) {
+      this.attemptSubscriptions = []
+      this.reportPreparation('failed')
+      this.emit('error', new Error(`Murmur stream request failed with HTTP ${status}.`))
+      return 'stop'
+    }
+
     const originRejected = status === 403 && code === 'origin_not_allowed'
+    if (!originRejected) this.refreshAfterPreOpenError(status)
     if (this.autoTransport && !this.eventSourcePinned) {
-      if (kind === 'fetch' && (status === 404 || status === 405 || originRejected)) {
-        this.eventSourcePinned = true
-        this.nextTransport = 'eventsource'
-        return
+      const legacyResponse = status === 404 || status === 405 || originRejected
+      const networkFailure = status === undefined && (!this.fetchOpened || this.promotedToFetch)
+      if (kind === 'fetch' && (legacyResponse || networkFailure || openingThrew) && typeof globalThis.EventSource === 'function') {
+        this.eventSourcePinned = legacyResponse || this.promotedToFetch
+        if (this.eventSourceFits || this.eventSourcePinned) this.nextTransport = 'eventsource'
+        if (this.eventSourceFits) return 'switch'
       }
-      if (!this.fetchOpened && status === undefined && typeof globalThis.EventSource === 'function') {
-        this.nextTransport = kind === 'fetch' ? 'eventsource' : 'fetch'
+      if (kind === 'eventsource' && networkFailure) {
+        this.nextTransport = 'fetch'
+        return 'switch'
       }
     }
-    if (!originRejected) this.refreshAfterPreOpenError(status)
+    return undefined
   }
 
   /** Builds a stream request for the current subscriptions. */
@@ -574,7 +600,19 @@ export class Murmur {
     const subscriptions = [...this.channels.values()].filter(({ channel }) => !this.deniedTopics.has(channel.name))
     const fresh = lastEventId === undefined ? [] : topics.filter(topic => this.topics.get(topic)?.pending)
     this.attemptTokens = tokens
-    if (this.nextTransport === 'fetch') {
+    const eventSourceUrl = new URL(url)
+    eventSourceUrl.searchParams.set('topics', topics.join(','))
+    if (tokens.size > 0) {
+      eventSourceUrl.searchParams.set('token', [...tokens].join(','))
+    }
+    const largestAttempt = new URL(eventSourceUrl)
+    largestAttempt.searchParams.set('connection', reservedConnectionId)
+    largestAttempt.searchParams.set('lastEventId', reservedCursor)
+    largestAttempt.searchParams.set('fresh', topics.join(','))
+    this.eventSourceFits = new TextEncoder().encode(largestAttempt.pathname + largestAttempt.search).length <= requestTargetBudget
+
+    const eventSourceAvailable = typeof (this.options.EventSource ?? globalThis.EventSource) === 'function'
+    if (this.nextTransport === 'fetch' || (this.autoTransport && (!this.eventSourceFits || !eventSourceAvailable))) {
       this.attemptSubscriptions = subscriptions
       return {
         url: url.href,
@@ -593,15 +631,13 @@ export class Murmur {
       }
     }
 
-    url.searchParams.set('topics', topics.join(','))
-    if (tokens.size > 0) {
-      url.searchParams.set('token', [...tokens].join(','))
+    if (!eventSourceAvailable) {
+      this.reportPreparation('failed')
+      this.emit('error', new Error('Murmur EventSource is unavailable.'))
+      return
     }
-    const largestAttempt = new URL(url)
-    largestAttempt.searchParams.set('connection', reservedConnectionId)
-    largestAttempt.searchParams.set('lastEventId', reservedCursor)
-    largestAttempt.searchParams.set('fresh', topics.join(','))
-    if (new TextEncoder().encode(largestAttempt.pathname + largestAttempt.search).length > requestTargetBudget) {
+
+    if (!this.eventSourceFits) {
       this.reportPreparation('failed')
       this.emit('error', new Error(
         `Murmur subscription URL exceeds the request budget with ${privateTopics.length} private channels requested. Use a multi-topic token for large private subscriptions or reduce the topic list.`,
@@ -609,11 +645,11 @@ export class Murmur {
       return
     }
 
-    if (lastEventId !== undefined) url.searchParams.set('lastEventId', lastEventId)
-    if (this.connectionId !== undefined) url.searchParams.set('connection', this.connectionId)
-    if (fresh.length > 0) url.searchParams.set('fresh', fresh.join(','))
+    if (lastEventId !== undefined) eventSourceUrl.searchParams.set('lastEventId', lastEventId)
+    if (this.connectionId !== undefined) eventSourceUrl.searchParams.set('connection', this.connectionId)
+    if (fresh.length > 0) eventSourceUrl.searchParams.set('fresh', fresh.join(','))
     this.attemptSubscriptions = subscriptions
-    return eventSourceAttempt(url.href, this.options.EventSource, this.options.withCredentials ?? false)
+    return eventSourceAttempt(eventSourceUrl.href, this.options.EventSource, this.options.withCredentials ?? false)
   }
 
   /** Reports a shared connection preparation state to the connector. */
@@ -860,7 +896,8 @@ export class Murmur {
       }
     }
     if (this.autoTransport && !this.eventSourcePinned && this.openTransport === 'eventsource') {
-      this.nextTransport = this.capabilities.has('post') ? 'fetch' : 'eventsource'
+      this.promotedToFetch = this.capabilities.has('post')
+      this.nextTransport = this.promotedToFetch ? 'fetch' : 'eventsource'
       this.eventSourcePinned = !('capabilities' in announcement)
     }
     this.connectionId = announcement.connection_id

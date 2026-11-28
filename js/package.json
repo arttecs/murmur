@@ -46,7 +46,8 @@
     "prepack": "npm run build",
     "test": "vitest run",
     "test:integration": "vitest run --config vitest.integration.config.ts",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test:types": "npm run build && tsc --ignoreConfig --noEmit --target ES2022 --module NodeNext --skipLibCheck false declarations-consumer.ts"
   },
   "devDependencies": {
     "eventsource": "^5.1.5",
