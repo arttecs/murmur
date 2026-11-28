@@ -1,10 +1,13 @@
 <?php
 
+use Arttecs\Murmur\Console\Commands\ServeCommand;
 use Arttecs\Murmur\Contracts\EventLog;
 use Arttecs\Murmur\MurmurManager;
 use Arttecs\Murmur\MurmurServiceProvider;
 use Arttecs\Murmur\Server\EventId;
 use Arttecs\Murmur\Server\Log\MemoryEventLog;
+use Arttecs\Murmur\Server\ServerConfig;
+use Arttecs\Murmur\Tests\Support\InMemorySubscriptionRelay;
 use Arttecs\Murmur\Tests\Support\MetricsTestServiceProvider;
 use Illuminate\Support\ServiceProvider;
 use Orchestra\Testbench\Foundation\Application as Testbench;
@@ -19,8 +22,31 @@ require dirname(__DIR__, 2).'/vendor/autoload.php';
 /** @internal */
 class ServeWorkersTestServiceProvider extends ServiceProvider
 {
+    /** Bind worker two to a test port when deterministic placement is required. */
+    public function register(): void
+    {
+        if (getenv('MURMUR_TEST_SECOND_PORT')) {
+            $this->app->bind(ServeCommand::class, fn () => new class extends ServeCommand
+            {
+                /** Assign a separate port on platforms that do not balance SO_REUSEPORT. */
+                public function makeConfig(): ServerConfig
+                {
+                    $config = parent::makeConfig();
+                    if ($this->internalWorkerIndex() === 2) {
+                        return new ServerConfig(...array_replace(get_object_vars($config), ['port' => (int) getenv('MURMUR_TEST_SECOND_PORT')]));
+                    }
+
+                    return $config;
+                }
+            });
+        }
+    }
+
     public function boot(MurmurManager $manager): void
     {
+        if (getenv('MURMUR_TEST_APPLICATION_RELAY')) {
+            $manager->relayUsing(fn () => new InMemorySubscriptionRelay);
+        }
         config(['logging.channels.throwing-test' => ['driver' => 'throwing-test']]);
         $this->app['log']->extend('throwing-test', fn () => new class extends AbstractLogger
         {
@@ -96,6 +122,10 @@ class ServeWorkersTestServiceProvider extends ServiceProvider
             touch($directory.'/pid-'.getmypid());
             file_put_contents($directory.'/index-'.$index, (string) getmypid());
             file_put_contents($directory.'/env-'.getmypid(), app()->environment());
+            if ($index === '2' && is_file($directory.'/stop-before-bootstrap')) {
+                unlink($directory.'/stop-before-bootstrap');
+                posix_kill(getmypid(), SIGSTOP);
+            }
         });
     }
 }
