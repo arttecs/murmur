@@ -33,6 +33,7 @@ readonly class ServerConfig
      * @param  int  $subscriptionChangesPerMinute  Maximum burst and refill per minute for a connection.
      * @param  float  $relayTimeoutSeconds  Maximum time to wait for a relay reply, in seconds.
      * @param  int  $relaySendsPerMinute  Node-wide burst and refill per minute for relay sends.
+     * @param  bool  $reusePort  Allow supervised server workers to bind the same address.
      *
      * @throws InvalidArgumentException
      */
@@ -63,6 +64,7 @@ readonly class ServerConfig
         public int $subscriptionChangesPerMinute = 120,
         public float $relayTimeoutSeconds = 2.0,
         public int $relaySendsPerMinute = 6000,
+        public bool $reusePort = false,
     ) {
         Secret::assertValid($secret);
 

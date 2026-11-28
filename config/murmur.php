@@ -34,6 +34,8 @@ return [
         'host' => (string) env('MURMUR_HOST', '127.0.0.1'),
         /** TCP port to listen on. Change this if the default port is in use. */
         'port' => (int) env('MURMUR_PORT', 8080),
+        /** Server processes sharing a port. Connection, socket, and other server limits apply per process. */
+        'workers' => env('MURMUR_WORKERS', 1),
         /**
          * Listen backlog, capped by net.core.somaxconn (Linux) or kern.ipc.somaxconn (macOS).
          */
