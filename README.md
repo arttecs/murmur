@@ -82,6 +82,12 @@ Read the [Murmur documentation](https://murmur.arttecs.com/docs/).
 - [Migrating from Laravel Reverb](https://murmur.arttecs.com/docs/migrate-from-reverb/)
 - [Compatibility and public API](https://murmur.arttecs.com/docs/compatibility/)
 
+## Presence wire frames
+
+A `presence-*` subscription requires a token carrying a member. With presence enabled, `murmur.connected` advertises the `presence` capability. A successful subscription receives an unnumbered `murmur.presence.members` frame containing `topic`, `members`, and `position`. Replace the local member list with the snapshot. Apply numbered `murmur.presence.joined` and `murmur.presence.left` events for that topic in ID order when their IDs exceed `position`. Each new snapshot replaces the list, including after replay.
+
+An unnumbered `murmur.presence.failed` frame contains `topic` and `reason` (`full` or `unavailable`). The event subscription stays open. The server retries an unavailable store while the subscription remains active.
+
 ## Changelog
 
 See the [changelog](CHANGELOG.md).
