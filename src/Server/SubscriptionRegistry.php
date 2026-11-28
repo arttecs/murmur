@@ -138,7 +138,7 @@ class SubscriptionRegistry
 
         $stream = $this->streams[$handle];
         $connection = $stream['connection'];
-        $coverage = static::mergeCoverage($stream['coverage'], $grants, $now, $this->config->presenceMaxMemberBytes);
+        $coverage = static::mergeCoverage($stream['coverage'], $grants, $now, $this->config->presenceMaxMemberBytes, $stream['topics']);
         [$topics, $denied, $expiresAt] = static::partition(array_values(array_unique($topics)), $coverage, $this->config->presence);
 
         if ($topics === []) {
@@ -190,8 +190,10 @@ class SubscriptionRegistry
      * @param  list<Grant>  $grants
      * @return array<string, array{topic: string, expiry: int, member: ?Member}>
      */
-    protected static function mergeCoverage(array $coverage, array $grants, float $now, int $maxMemberBytes): array
+    protected static function mergeCoverage(array $coverage, array $grants, float $now, int $maxMemberBytes, array $active = []): array
     {
+        $incoming = [];
+        $active = array_fill_keys($active, true);
         $coverage = array_filter($coverage, fn (array $grant): bool => $grant['expiry'] > $now);
 
         foreach ($grants as $grant) {
@@ -210,7 +212,18 @@ class SubscriptionRegistry
                     } catch (\InvalidArgumentException) {
                         continue;
                     }
-                    $member = $coverage[$topic]['member'] ?? $grant->member;
+                    $prior = $coverage[$topic]['member'] ?? null;
+                    if (! isset($active[$topic]) && ! isset($incoming[$topic]) && $prior?->id !== $grant->member->id) {
+                        unset($coverage[$topic]);
+                        $prior = null;
+                    }
+
+                    $member = $prior ?? $grant->member;
+                    if (! isset($active[$topic]) && $member->id !== $grant->member->id) {
+                        continue;
+                    }
+
+                    $incoming[$topic] = true;
                 }
 
                 $coverage[$topic] = ['topic' => $topic, 'expiry' => max($coverage[$topic]['expiry'] ?? 0, $grant->expiresAt), 'member' => $member];

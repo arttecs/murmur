@@ -317,3 +317,26 @@ it('rejects a tokenless POST and omits the capability when presence is disabled'
 
     expect($h->postStream('{"topics":["presence-room"]}')->status())->toBe(401);
 });
+
+it('uses the new credential when a removed topic is added for a different member', function () {
+    $h = ServerHarness::start(['presenceLeaveGraceSeconds' => 5]);
+    $issuer = new TokenIssuer('test-secret-with-at-least-32-bytes');
+    $a = $issuer->issue(['presence-room'], 60, ['id' => 'a']);
+    $b = $issuer->issue(['presence-room'], 60, ['id' => 'b']);
+    $reader = SseReader::open($h->url("/sse?topics=news,presence-room&token={$a}"));
+    $reader->next();
+    $control = json_decode($reader->next()['data'], true)['control'];
+    $reader->attached();
+    expect(array_column(json_decode(presenceFrame($reader, 'members')['data'], true)['members'], 'id'))->toBe(['a']);
+
+    $change = fn (array $body) => await((new Browser)->post(
+        $h->url('/sse/subscriptions'),
+        ['Authorization' => 'Bearer '.$control],
+        json_encode($body, JSON_THROW_ON_ERROR),
+    ));
+
+    $change(['rev' => 1, 'topics' => ['news', 'presence-room'], 'tokens' => [$b]]);
+    $change(['rev' => 2, 'topics' => ['news']]);
+    $change(['rev' => 3, 'topics' => ['news', 'presence-room'], 'tokens' => [$b]]);
+    expect(array_column(json_decode(presenceFrame($reader, 'members')['data'], true)['members'], 'id'))->toBe(['b']);
+});

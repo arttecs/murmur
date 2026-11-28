@@ -44,7 +44,8 @@ class PresenceTracker
     {
         $key = spl_object_id($connection);
         foreach ($this->entries[$key] ?? [] as $topic => $state) {
-            if ($state->wanted && ! in_array($topic, $topics, true)) {
+            if (! in_array($topic, $topics, true)) {
+                $state->replacement = null;
                 $this->drop($state);
             }
         }
@@ -56,7 +57,16 @@ class PresenceTracker
 
             if (isset($this->entries[$key][$topic])) {
                 $state = $this->entries[$key][$topic];
-                if (! $state->wanted) {
+                if (! $state->wanted && $state->replacement === null) {
+                    if ($state->member->id !== $members[$topic]->id) {
+                        $state->replacement = $members[$topic];
+                        $state->due = true;
+                        $this->cancel($state);
+                        $this->run($state);
+
+                        continue;
+                    }
+
                     $state->wanted = true;
                     $state->due = false;
                     $state->refresh = true;
@@ -67,15 +77,14 @@ class PresenceTracker
                 continue;
             }
 
-            $state = new PresenceEntry($connection, $topic, $this->node.'.'.$connection->handle, $members[$topic]);
-            $this->entries[$key][$topic] = $state;
-            $this->run($state);
+            $this->start($connection, $topic, $members[$topic]);
         }
     }
 
     public function detach(HeldConnection $connection, string $reason): void
     {
         foreach ($this->entries[spl_object_id($connection)] ?? [] as $state) {
+            $state->replacement = null;
             if ($reason === 'shutdown') {
                 $this->forget($state);
 
@@ -150,6 +159,13 @@ class PresenceTracker
         });
     }
 
+    private function start(HeldConnection $connection, string $topic, Member $member): void
+    {
+        $state = new PresenceEntry($connection, $topic, $this->node.'.'.$connection->handle, $member);
+        $this->entries[spl_object_id($connection)][$topic] = $state;
+        $this->run($state);
+    }
+
     private function drop(PresenceEntry $state): void
     {
         if (! $state->wanted) {
@@ -196,6 +212,9 @@ class PresenceTracker
                         $this->run($state);
                     } else {
                         $this->forget($state);
+                        if ($state->replacement !== null && ! $this->closed && ! $state->connection->isClosed()) {
+                            $this->start($state->connection, $state->topic, $state->replacement);
+                        }
                     }
                 }, function (Throwable $error) use ($state): void {
                     $state->busy = false;
