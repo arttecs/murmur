@@ -20,17 +20,50 @@ class PendingRequests
     /** Active requests by their opaque identifier. */
     protected array $pending = [];
 
+    /** Relay requests waiting for space in the outbound pipe. */
+    protected array $queued = [];
+
     /** Create a request tracker on the worker loop. */
-    public function __construct(protected LoopInterface $loop, protected Channel $channel) {}
+    public function __construct(protected LoopInterface $loop, protected Channel $channel)
+    {
+        $channel->onDrain($this->flush(...));
+    }
+
+    /** Retry queued requests in order when space becomes available. */
+    protected function flush(): void
+    {
+        foreach ($this->queued as $request => [$frame, $deadline]) {
+            if ($deadline <= hrtime(true)) {
+                unset($this->queued[$request]);
+
+                continue;
+            }
+            if (! $this->channel->sendFrame($frame)) {
+                return;
+            }
+            unset($this->queued[$request]);
+        }
+    }
 
     /**
      * Resolve null if the request cannot be sent, or the supplied fallback if
      * a sent request loses its channel or expires without a validated reply.
      */
-    public function send(array $message, float $timeout, callable $accept, mixed $lost = null, ?int $maxPending = null): PromiseInterface
+    public function send(array $message, float $timeout, callable $accept, mixed $lost = null, ?int $maxPending = null, bool $waitForDrain = false): PromiseInterface
     {
-        if (! $this->channel->writable() || ! is_finite($timeout) || $timeout <= 0 || ($maxPending !== null && count($this->pending) >= $maxPending)) {
+        if (! $this->channel->writable() || ! is_finite($timeout) || $timeout <= 0) {
             return resolve(null);
+        }
+
+        if ($maxPending !== null && count($this->pending) >= $maxPending) {
+            if (! $waitForDrain) {
+                return resolve(null);
+            }
+
+            $deferred = new Deferred;
+            $this->loop->addTimer($timeout, fn () => $deferred->resolve(null));
+
+            return $deferred->promise();
         }
 
         try {
@@ -44,11 +77,19 @@ class PendingRequests
         $this->pending[$request] = [$deferred, $timer, $accept, $lost];
 
         try {
-            if (! $this->channel->send($message + ['request' => $request])) {
+            $message += ['request' => $request];
+            if ($waitForDrain) {
+                $frame = Channel::encode($message);
+                if ($this->channel->fits($frame) && ($this->queued !== [] || ! $this->channel->sendFrame($frame))) {
+                    $this->queued[$request] = [$frame, $message['deadline']];
+                }
+            } elseif (! $this->channel->send($message)) {
                 $this->settle($request, null);
             }
         } catch (Throwable) {
-            $this->settle($request, null);
+            if (! $waitForDrain) {
+                $this->settle($request, null);
+            }
         }
 
         return $deferred->promise();
@@ -90,7 +131,7 @@ class PendingRequests
         }
 
         [$deferred, $timer] = $this->pending[$request];
-        unset($this->pending[$request]);
+        unset($this->pending[$request], $this->queued[$request]);
         $this->loop->cancelTimer($timer);
         $deferred->resolve($value);
     }

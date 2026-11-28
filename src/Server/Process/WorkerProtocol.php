@@ -20,15 +20,21 @@ class WorkerProtocol
      * Bound the publish payload, batch metadata and subscription relay envelopes.
      *
      * Compact reserialization may expand short exponent notation into decimal.
-     * Each batch topic also needs its escaped name, assigned ID and delimiters.
+     * The fixed allowance covers outer headers and envelope fields. A batch needs
+     * up to five times the incoming body for reserialized data, plus each topic
+     * at two bytes per input byte, its assigned ID and JSON delimiters.
+     * A relay has a requested topic list and up to three grants per connection
+     * topic slot, one active and two spare. Each grant has one escaped topic,
+     * JSON field names and delimiters, and a numeric expiration. Replies have
+     * at most two topic lists.
      */
-    public static function frameLimit(int $payloadBytes, int $subscriptionBytes, int $publishTopics, int $connectionTopics): int
+    public static function frameLimit(int $payloadBytes, int $publishTopics, int $connectionTopics): int
     {
         $cap = intdiv(PHP_INT_MAX, 4);
         $batchTopic = 2 * Topic::MAX_BYTES + 48;
-        $relayTopic = 4 * (6 * Topic::MAX_BYTES + 80);
+        $relayTopic = (2 * Topic::MAX_BYTES + 3) + 3 * (2 * Topic::MAX_BYTES + 56);
         $batch = 5 * min($payloadBytes, intdiv($cap, 5)) + $batchTopic * min($publishTopics, intdiv($cap, $batchTopic));
-        $relay = max(6 * min($subscriptionBytes, intdiv($cap, 6)), $relayTopic * min($connectionTopics, intdiv($cap, $relayTopic)));
+        $relay = $relayTopic * min($connectionTopics, intdiv($cap, $relayTopic));
 
         return 4096 + max($batch, $relay);
     }

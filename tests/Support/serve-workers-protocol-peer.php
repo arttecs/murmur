@@ -14,7 +14,7 @@ require dirname(__DIR__, 2).'/vendor/autoload.php';
 $index = (int) (new ArgvInput)->getParameterOption('--internal-worker');
 $directory = getenv('MURMUR_TEST_WORKERS');
 $loop = Loop::get();
-$channel = Channel::inherited($loop, WorkerProtocol::frameLimit(65536, 32768, 100, 50));
+$channel = Channel::inherited($loop, WorkerProtocol::frameLimit(65536, 100, 50));
 $relay = new ChannelSubscriptionRelay($channel, $loop);
 $log = new ReplicaEventLog(100);
 $bus = new WorkerBus($channel, $loop, $log, $relay);
@@ -51,7 +51,7 @@ $loop->addPeriodicTimer(0.01, static function () use ($index, $directory, $relay
     ];
     foreach ($requests as $file => $request) {
         if (is_file($directory.'/'.$file) && unlink($directory.'/'.$file)) {
-            $relay->send($target, $request(), 20)->then(static function ($result) use ($directory, $file): void {
+            $relay->send($target, $request(), $file === 'hold' ? 20 : 0.25)->then(static function ($result) use ($directory, $file): void {
                 file_put_contents($directory.'/'.$file.'-result', json_encode($result, JSON_THROW_ON_ERROR));
             });
         }

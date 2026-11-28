@@ -21,7 +21,7 @@ use function React\Promise\resolve;
 class ChannelSubscriptionRelay implements SubscriptionRelay
 {
     /** Maximum outstanding relay requests per incarnation. */
-    protected const MAX_PENDING = 32;
+    protected const MAX_PENDING = 1000;
 
     /** Track outgoing subscription changes. */
     protected PendingRequests $requests;
@@ -63,8 +63,9 @@ class ChannelSubscriptionRelay implements SubscriptionRelay
             ['type' => 'relay_send', 'node' => $node, 'body' => $request,
                 'deadline' => hrtime(true) + (int) min(PHP_INT_MAX / 2, $timeoutSeconds * 1e9)],
             $timeoutSeconds,
-            static fn (array $message): bool => ($message['node'] ?? null) === $node,
+            static fn (array $message): bool => ($message['node'] ?? null) === $node && ($message['busy'] ?? false) !== true,
             maxPending: self::MAX_PENDING,
+            waitForDrain: true,
         );
     }
 

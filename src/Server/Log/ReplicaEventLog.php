@@ -71,7 +71,14 @@ class ReplicaEventLog extends MemoryEventLog
     /** Apply a wire batch with one shared decoded payload. */
     public function applyBatch(array $message): void
     {
-        foreach (WorkerProtocol::events($message) ?? [] as $event) {
+        $events = WorkerProtocol::events($message);
+        if ($events === null) {
+            ErrorReporter::report(new RuntimeException('The Murmur replica could not decode a supervisor batch.'));
+
+            return;
+        }
+
+        foreach ($events as $event) {
             $this->apply($event);
         }
     }

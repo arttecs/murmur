@@ -6,6 +6,7 @@ use Arttecs\Murmur\Server\Event;
 use Arttecs\Murmur\Server\Log\ReplicaEventLog;
 use Arttecs\Murmur\Server\Relay\ChannelSubscriptionRelay;
 use React\EventLoop\LoopInterface;
+use React\Promise\Deferred;
 use React\Promise\PromiseInterface;
 use RuntimeException;
 
@@ -27,6 +28,12 @@ class WorkerBus
 
     /** The tracker for publisher acknowledgements. */
     protected PendingRequests $requests;
+
+    /** Whether a replay barrier is waiting for the supervisor. */
+    protected bool $barrierInFlight = false;
+
+    /** Waiters admitted since the current barrier was sent. */
+    protected ?Deferred $pendingBarrier = null;
 
     /** Wire the worker's replica and optional relay to the channel. */
     public function __construct(
@@ -50,22 +57,37 @@ class WorkerBus
     /**
      * Send all validated topics with the common payload in one frame.
      *
+     * A client hint budgets 80% for acceptance and 90% for answering, measured
+     * from when the worker received the request. Both budgets are capped.
+     *
      * @param  non-empty-array<array-key, Event>  $events
-     * @return PromiseInterface<list<string>|504|null>
+     * @return PromiseInterface<list<string>|503|504|null>
      */
-    public function publish(array $events): PromiseInterface
+    public function publish(array $events, ?int $timeoutMs = null, ?int $started = null): PromiseInterface
     {
         $event = reset($events);
         $count = count($events);
 
+        $data = json_encode($event->data, JSON_THROW_ON_ERROR | JSON_PRESERVE_ZERO_FRACTION | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_LINE_TERMINATORS);
+        $now = hrtime(true);
+        $started ??= $now;
+        $deadline = $timeoutMs === null ? $now + self::PUBLISH_DEADLINE_NS
+            : $started + min(self::PUBLISH_DEADLINE_NS, (int) ($timeoutMs * 800_000.0));
+        $timeout = $timeoutMs === null ? self::PUBLISH_TIMEOUT
+            : min(self::PUBLISH_TIMEOUT, $timeoutMs * 0.0009) - ($now - $started) / 1e9;
+
         return $this->requests->send([
             'type' => 'publish',
-            'deadline' => hrtime(true) + self::PUBLISH_DEADLINE_NS,
+            'deadline' => $deadline,
             'topics' => array_map(static fn (Event $event): string => $event->topic, array_values($events)),
             'name' => $event->name,
-            'data' => json_encode($event->data, JSON_THROW_ON_ERROR | JSON_PRESERVE_ZERO_FRACTION | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_LINE_TERMINATORS),
+            'data' => $data,
             'except' => $event->except,
-        ], self::PUBLISH_TIMEOUT, static function (array $message) use ($count): bool {
+        ], $timeout, static function (array $message) use ($count): bool {
+            if (($message['type'] ?? null) === 'rejected') {
+                return true;
+            }
+
             $ids = $message['ids'] ?? null;
             if (! is_array($ids) || ! array_is_list($ids) || count($ids) !== $count) {
                 return false;
@@ -81,20 +103,40 @@ class WorkerBus
             }
 
             return true;
-        }, lost: 504);
+        }, lost: 504, maxPending: 2048);
     }
 
     /** Wait for all batches committed before the supervisor receives the barrier. */
     protected function barrier(): PromiseInterface
     {
-        return $this->requests->send(
+        $waiter = $this->pendingBarrier ??= new Deferred;
+        $this->sendBarrier();
+
+        return $waiter->promise();
+    }
+
+    /** Send the next barrier once the current generation has settled. */
+    protected function sendBarrier(): void
+    {
+        if ($this->barrierInFlight || $this->pendingBarrier === null) {
+            return;
+        }
+
+        $waiter = $this->pendingBarrier;
+        $this->pendingBarrier = null;
+        $this->barrierInFlight = true;
+        $this->requests->send(
             ['type' => 'barrier'],
             $this->barrierTimeout,
             static fn (array $message): bool => ($message['type'] ?? null) === 'barrier_done',
-        )->then(static function (?bool $arrived): void {
-            if ($arrived !== true) {
-                throw new RuntimeException('The Murmur replica could not synchronize replay.');
+        )->then(function (?bool $arrived) use ($waiter): void {
+            if ($arrived === true) {
+                $waiter->resolve(null);
+            } else {
+                $waiter->reject(new RuntimeException('The Murmur replica could not synchronize replay.'));
             }
+            $this->barrierInFlight = false;
+            $this->sendBarrier();
         });
     }
 
@@ -110,6 +152,8 @@ class WorkerBus
             $this->log->finishBootstrap();
         } elseif ($type === 'published') {
             $this->requests->receive($message, $message['ids'] ?? null);
+        } elseif ($type === 'rejected') {
+            $this->requests->receive($message, 503);
         } elseif ($type === 'barrier_done') {
             $this->requests->receive($message, true);
         } else {

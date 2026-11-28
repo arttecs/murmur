@@ -3,6 +3,7 @@
 namespace Arttecs\Murmur\Server\Process;
 
 use Closure;
+use JsonException;
 use SplQueue;
 
 /**
@@ -21,14 +22,23 @@ class WorkerOutput
     /** The byte length of the relay queue. */
     protected int $relayBytes = 0;
 
-    /** Maximum queued position markers per worker. */
+    /** Maximum queued publish acknowledgements per worker. */
     protected const MARKER_LIMIT = 1024;
 
     /** Relay messages served before the event log. */
     protected SplQueue $relays;
 
-    /** Ordered acknowledgements and barriers. */
-    protected SplQueue $markers;
+    /** The newest barrier, which supersedes any older expired barrier. */
+    protected ?array $barrier = null;
+
+    /** Publish acknowledgements ordered by log position. */
+    protected SplQueue $publishes;
+
+    /** Compact rejections for publishes that were never appended. */
+    protected SplQueue $rejections;
+
+    /** Whether the worker has completed bootstrap and bound its listener. */
+    protected bool $ready = false;
 
     /** Next batch to send. */
     protected ?int $cursor = null;
@@ -49,7 +59,8 @@ class WorkerOutput
         protected Closure $kill,
     ) {
         $this->relays = new SplQueue;
-        $this->markers = new SplQueue;
+        $this->publishes = new SplQueue;
+        $this->rejections = new SplQueue;
         $channel->onDrain(function (): void {
             $this->blockedAt = null;
             $this->pump();
@@ -60,7 +71,11 @@ class WorkerOutput
     /** Enqueue a relay message if it fits in the bounded control queue. */
     public function relay(array $message, bool $failure = false): bool
     {
-        $frame = Channel::encode($message);
+        try {
+            $frame = Channel::encode($message);
+        } catch (JsonException) {
+            return false;
+        }
         $length = strlen($frame);
         if ((! $failure && $this->relayBytes + $length > max(self::RELAY_BYTES, $length))
             || $this->relays->count() >= ($failure ? self::RELAY_LIMIT : intdiv(self::RELAY_LIMIT, 2))
@@ -78,16 +93,47 @@ class WorkerOutput
     /** Enqueue a marker to follow all batches up to the given position. */
     public function mark(int $position, array $message, bool $publish = false): void
     {
-        if ($this->markers->count() < self::MARKER_LIMIT) {
-            $this->markers->enqueue([$position, Channel::encode($message), $publish]);
-            $this->pump();
+        $marker = [$position, Channel::encode($message)];
+        if ($publish) {
+            $this->publishes->enqueue($marker);
+        } else {
+            $this->barrier = $marker;
+        }
+        $this->pump();
+    }
+
+    /** Check whether another publish acknowledgement can be tracked. */
+    public function canPublish(): bool
+    {
+        return $this->publishes->count() < self::MARKER_LIMIT;
+    }
+
+    /** Send a compact response for a publish that was never appended. */
+    public function reject(string $request): void
+    {
+        $this->rejections->enqueue(Channel::encode(['type' => 'rejected', 'request' => $request]));
+        $this->pump();
+    }
+
+    /** Start monitoring pipe progress once the server is ready. */
+    public function ready(): void
+    {
+        $this->ready = true;
+        $this->rearmProgress(hrtime(true));
+    }
+
+    /** Allow a blocked pipe time to drain after monitoring was interrupted. */
+    public function rearmProgress(int $now): void
+    {
+        if ($this->blockedAt !== null) {
+            $this->blockedAt = $now;
         }
     }
 
     /** Replace a worker whose writer has stopped draining. */
     public function checkProgress(int $now, float $timeout): void
     {
-        if ($this->blockedAt !== null && $now - $this->blockedAt >= $timeout * 1e9) {
+        if ($this->ready && $this->blockedAt !== null && $now - $this->blockedAt >= $timeout * 1e9) {
             ($this->kill)('worker channel stopped making progress');
             $this->channel->close();
         }
@@ -113,23 +159,27 @@ class WorkerOutput
             return $frame;
         }
 
-        if (! $this->needsBatch && $this->cursor !== null && ! $this->markers->isEmpty() && $this->markers->bottom()[0] <= $this->cursor) {
-            return $this->markers->dequeue()[1];
+        if (! $this->rejections->isEmpty()) {
+            return $this->rejections->dequeue();
         }
 
         [$oldest, $floor] = $this->log->start();
         if ($this->cursor === null || $this->cursor < $oldest) {
-            $skipped = new SplQueue;
-            foreach ($this->markers as [$position, $frame, $publish]) {
-                if (! $publish || $position > $oldest) {
-                    $skipped->enqueue([$position, $frame, $publish]);
-                }
-            }
-            $this->markers = $skipped;
             $this->needsBatch = $this->cursor !== null;
             $this->cursor = $oldest;
 
             return Channel::encode(['type' => 'reset', 'floor' => $floor]);
+        }
+
+        if (! $this->publishes->isEmpty() && $this->publishes->bottom()[0] <= $this->cursor) {
+            return $this->publishes->dequeue()[1];
+        }
+
+        if (! $this->needsBatch && $this->barrier !== null && $this->barrier[0] <= $this->cursor) {
+            [, $frame] = $this->barrier;
+            $this->barrier = null;
+
+            return $frame;
         }
 
         $frame = $this->log->frame($this->cursor);
