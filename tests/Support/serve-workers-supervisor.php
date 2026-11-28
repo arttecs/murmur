@@ -1,6 +1,6 @@
 <?php
 
-use Arttecs\Murmur\Server\Log\MemoryEventLog;
+use Arttecs\Murmur\Server\Process\BatchLog;
 use Arttecs\Murmur\Server\Process\Sequencer;
 use Arttecs\Murmur\Server\Process\Supervisor;
 use Arttecs\Murmur\Server\Process\WorkerProtocol;
@@ -12,9 +12,9 @@ $port = (int) $argv[1];
 $command = escapeshellarg(PHP_BINARY).' '.escapeshellarg(__DIR__.'/serve-workers-artisan.php')." murmur:serve --port={$port}";
 $report = static fn (string $message) => fwrite(STDOUT, $message.PHP_EOL);
 
-$pending = getenv('MURMUR_TEST_PENDING_BYTES');
-$sequencer = $pending
-    ? new Sequencer(new MemoryEventLog(100), 100, WorkerProtocol::frameLimit(65536, 32768), (int) $pending)
+$stall = getenv('MURMUR_TEST_STALL_SECONDS');
+$sequencer = $stall
+    ? new Sequencer(new BatchLog(100), 100, WorkerProtocol::frameLimit(65536, 32768, 100, 50), (float) $stall)
     : null;
 if ($sequencer !== null) {
     $command .= ' --internal-memory=100';

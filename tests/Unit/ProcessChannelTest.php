@@ -67,3 +67,24 @@ it('rejects inherited descriptors that are regular files', function () {
         proc_close($process);
     }
 })->skip(PHP_OS_FAMILY === 'Windows');
+
+it('reads a length-prefixed raw payload at the exact frame limit and rejects excess bytes', function () {
+    $input = new ThroughStream;
+    $output = new ThroughStream;
+    $wire = Channel::encode(['type' => 'batch', 'data' => "{\n\"word\":\"日本\"\n}"]);
+    $channel = new Channel($input, $output, strlen($wire));
+    $messages = [];
+    $channel->receive(function (array $message) use (&$messages): void {
+        $messages[] = $message;
+    });
+
+    foreach (str_split($wire, 3) as $bytes) {
+        $input->write($bytes);
+    }
+    expect(array_column($messages, 'data'))->toBe(["{\n\"word\":\"日本\"\n}"])
+        ->and($channel->send(['type' => 'batch', 'data' => str_repeat('x', strlen($wire))]))->toBeFalse()
+        ->and($channel->writable())->toBeTrue();
+
+    $input->write('{"type":"batch","bytes":'.strlen($wire)."}\n");
+    expect($channel->writable())->toBeFalse();
+});

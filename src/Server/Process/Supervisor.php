@@ -269,9 +269,14 @@ class Supervisor
         $channel = $this->sequencer === null
             ? new Channel($process->pipes[Channel::OUTPUT], $process->pipes[Channel::INPUT])
             : new Channel($process->pipes[Channel::OUTPUT], $process->pipes[Channel::INPUT], $this->sequencer->frameLimit());
-        $worker = $this->sequencer?->attach($channel, $kill);
+        try {
+            $worker = $this->sequencer?->attach($channel, $kill);
+        } catch (Throwable $error) {
+            $worker = null;
+            $kill('could not attach its channel: '.$error->getMessage());
+        }
         $channel->receive(function (array $message) use ($index, $worker, &$failure): void {
-            if ($this->stopping || $failure !== null) {
+            if ($failure !== null) {
                 return;
             }
 
@@ -279,7 +284,7 @@ class Supervisor
                 $this->sequencer->receive($worker, $message);
             }
 
-            if (isset($this->ready[$index]) || ($message['type'] ?? null) !== 'ready'
+            if ($this->stopping || isset($this->ready[$index]) || ($message['type'] ?? null) !== 'ready'
                 || ! is_string($message['address'] ?? null)) {
                 return;
             }
@@ -341,6 +346,8 @@ class Supervisor
      */
     protected function pollExitedChildren(): void
     {
+        $this->sequencer?->checkProgress();
+
         if (getmypid() === 1) {
             $this->reapChildren();
         }

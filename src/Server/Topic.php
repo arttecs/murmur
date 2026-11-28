@@ -9,12 +9,15 @@ namespace Arttecs\Murmur\Server;
  */
 class Topic
 {
+    /** Maximum length of a topic in bytes. */
+    public const MAX_BYTES = 200;
+
     /**
      * Determine if the given topic name is valid.
      */
     public static function isValid(string $name): bool
     {
-        return preg_match('/\A[^\x00-\x20\x7F,]{1,200}\z/', $name) === 1 && preg_match('//u', $name) === 1;
+        return preg_match('/\A[^\x00-\x20\x7F,]{1,'.self::MAX_BYTES.'}\z/', $name) === 1 && preg_match('//u', $name) === 1;
     }
 
     /**

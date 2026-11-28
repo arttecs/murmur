@@ -23,20 +23,30 @@ class PendingRequests
     /** Create a request tracker on the worker loop. */
     public function __construct(protected LoopInterface $loop, protected Channel $channel) {}
 
-    /** Send a request and resolve null if no validated reply arrives. */
-    public function send(array $message, float $timeout, callable $accept): PromiseInterface
+    /**
+     * Resolve null if the request cannot be sent, or the supplied fallback if
+     * a sent request loses its channel or expires without a validated reply.
+     */
+    public function send(array $message, float $timeout, callable $accept, mixed $lost = null, ?int $maxPending = null): PromiseInterface
     {
-        if (! $this->channel->writable() || ! is_finite($timeout) || $timeout <= 0) {
+        if (! $this->channel->writable() || ! is_finite($timeout) || $timeout <= 0 || ($maxPending !== null && count($this->pending) >= $maxPending)) {
             return resolve(null);
         }
 
-        $request = bin2hex(random_bytes(16));
-        $deferred = new Deferred(fn () => $this->settle($request, null));
+        try {
+            $request = bin2hex(random_bytes(16));
+        } catch (Throwable) {
+            return resolve(null);
+        }
+
+        $deferred = new Deferred(fn () => $this->settle($request, $lost));
         $timer = $this->deadline($request, hrtime(true) / 1e9 + $timeout, $timeout);
-        $this->pending[$request] = [$deferred, $timer, $accept];
+        $this->pending[$request] = [$deferred, $timer, $accept, $lost];
 
         try {
-            $this->channel->send($message + ['request' => $request]);
+            if (! $this->channel->send($message + ['request' => $request])) {
+                $this->settle($request, null);
+            }
         } catch (Throwable) {
             $this->settle($request, null);
         }
@@ -59,7 +69,7 @@ class PendingRequests
                 return;
             }
 
-            $this->settle($request, null);
+            $this->settle($request, $this->pending[$request][3] ?? null);
         });
     }
 
@@ -85,11 +95,11 @@ class PendingRequests
         $deferred->resolve($value);
     }
 
-    /** Resolve every outstanding operation as unavailable. */
+    /** Settle every sent request using its configured fallback. */
     public function close(): void
     {
         foreach (array_keys($this->pending) as $request) {
-            $this->settle($request, null);
+            $this->settle($request, $this->pending[$request][3] ?? null);
         }
     }
 }

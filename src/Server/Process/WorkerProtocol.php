@@ -2,6 +2,7 @@
 
 namespace Arttecs\Murmur\Server\Process;
 
+use Arttecs\Murmur\Server\ConnectionId;
 use Arttecs\Murmur\Server\Event;
 use Arttecs\Murmur\Server\EventId;
 use Arttecs\Murmur\Server\Topic;
@@ -9,29 +10,27 @@ use InvalidArgumentException;
 use JsonException;
 
 /**
- * Encode event data without changing JSON objects into arrays.
+ * Size worker frames and validate publish metadata and assigned batches.
  *
  * @internal
  */
 class WorkerProtocol
 {
-    /** Allow for JSON re-escaping and metadata, including subscription relay envelopes. */
-    public static function frameLimit(int $payloadBytes, int $subscriptionBytes): int
+    /**
+     * Bound the publish payload, batch metadata and subscription relay envelopes.
+     *
+     * Compact reserialization may expand short exponent notation into decimal.
+     * Each batch topic also needs its escaped name, assigned ID and delimiters.
+     */
+    public static function frameLimit(int $payloadBytes, int $subscriptionBytes, int $publishTopics, int $connectionTopics): int
     {
-        return 65_536 + 12 * min(max($payloadBytes, $subscriptionBytes), intdiv(intdiv(PHP_INT_MAX, 2) - 65_536, 12));
-    }
+        $cap = intdiv(PHP_INT_MAX, 4);
+        $batchTopic = 2 * Topic::MAX_BYTES + 48;
+        $relayTopic = 4 * (6 * Topic::MAX_BYTES + 80);
+        $batch = 5 * min($payloadBytes, intdiv($cap, 5)) + $batchTopic * min($publishTopics, intdiv($cap, $batchTopic));
+        $relay = max(6 * min($subscriptionBytes, intdiv($cap, 6)), $relayTopic * min($connectionTopics, intdiv($cap, $relayTopic)));
 
-    /** Serialize an assigned event. */
-    public static function eventFrame(Event $event): string
-    {
-        return Channel::encode([
-            'type' => 'event',
-            'topic' => $event->topic,
-            'name' => $event->name,
-            'data' => json_encode($event->data, JSON_THROW_ON_ERROR),
-            'except' => $event->except,
-            'id' => (string) $event->id,
-        ]);
+        return 4096 + max($batch, $relay);
     }
 
     /** Decode an assigned ID from an untrusted frame. */
@@ -40,34 +39,52 @@ class WorkerProtocol
         return is_string($value) ? EventId::tryParse($value) : null;
     }
 
-    /** Validate and expand one compact publish batch or one assigned event. */
-    public static function events(array $message, bool $assigned, int $maxTopics = 1): ?array
+    /** Validate shared metadata without inspecting the opaque event payload. */
+    public static function validBatch(array $message, int $maxTopics): bool
     {
-        $topics = $assigned ? [$message['topic'] ?? null] : ($message['topics'] ?? null);
+        $topics = $message['topics'] ?? null;
         $name = $message['name'] ?? null;
-        $data = $message['data'] ?? null;
         $except = $message['except'] ?? null;
-        $id = self::id($message['id'] ?? null);
 
         if (! is_array($topics) || ! array_is_list($topics) || $topics === [] || count($topics) > $maxTopics
-            || ! is_string($name) || ! ($assigned ? Event::isValidName($name) : Event::isPublishableName($name)) || ! is_string($data)
-            || ($except !== null && ! is_string($except)) || ($assigned && $id === null)) {
+            || ! is_string($name) || ! Event::isPublishableName($name) || ! is_string($message['data'] ?? null)
+            || ($except !== null && (! is_string($except) || ! ConnectionId::isValid($except)))) {
+            return false;
+        }
+
+        $seen = [];
+        foreach ($topics as $topic) {
+            if (! is_string($topic) || ! Topic::isValid($topic) || isset($seen[$topic])) {
+                return false;
+            }
+            $seen[$topic] = true;
+        }
+
+        return true;
+    }
+
+    /** Decode one shared data value and expand the assigned batch on the replica. */
+    public static function events(array $message): ?array
+    {
+        $topics = $message['topics'] ?? null;
+        $ids = $message['ids'] ?? null;
+        if (! is_array($topics) || ! is_array($ids) || ! array_is_list($ids) || count($ids) !== count($topics)
+            || ! self::validBatch($message, count($topics))) {
             return null;
         }
 
         try {
-            $data = json_decode($data, false, 512, JSON_THROW_ON_ERROR);
-            json_encode($data, JSON_THROW_ON_ERROR);
+            $data = json_decode($message['data'], false, 512, JSON_THROW_ON_ERROR);
             $events = [];
-            foreach ($topics as $topic) {
-                if (! is_string($topic) || ! Topic::isValid($topic) || isset($events[$topic])) {
+            foreach ($topics as $index => $topic) {
+                $id = self::id($ids[$index]);
+                if ($id === null) {
                     return null;
                 }
-
-                $events[$topic] = new Event($topic, $name, $data, $id, $except);
+                $events[] = new Event($topic, $message['name'], $data, $id, $message['except'] ?? null);
             }
 
-            return array_values($events);
+            return $events;
         } catch (InvalidArgumentException|JsonException) {
             return null;
         }

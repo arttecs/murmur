@@ -2,13 +2,17 @@
 
 namespace Arttecs\Murmur\Server\Log;
 
+use Arttecs\Murmur\Server\ErrorReporter;
 use Arttecs\Murmur\Server\Event;
 use Arttecs\Murmur\Server\EventId;
+use Arttecs\Murmur\Server\Process\WorkerProtocol;
+use Closure;
 use InvalidArgumentException;
 use LogicException;
 use React\Promise\Deferred;
 use React\Promise\PromiseInterface;
 use RuntimeException;
+use Throwable;
 
 /**
  * Keep the supervisor's history using its assigned identifiers.
@@ -20,11 +24,57 @@ class ReplicaEventLog extends MemoryEventLog
     /** The latest position applied to the replica. */
     protected ?EventId $position = null;
 
-    /** Whether the initial history and queued catch-up frames have arrived. */
+    /** Whether the initial cursor has reached the head of the batch log. */
     protected bool $bootstrapped = false;
 
     /** A waiter for the end of bootstrap, allocated only when needed. */
     protected ?Deferred $bootstrap = null;
+
+    /** Request synchronization when a replay cursor is ahead of this replica. */
+    protected ?Closure $barrier = null;
+
+    /** Register the supervisor barrier transport. */
+    public function setBarrier(Closure $barrier): void
+    {
+        $this->barrier = $barrier;
+    }
+
+    /** Synchronize with the supervisor before sampling a potentially stale tail. */
+    public function since(EventId $after, array $topics, int $limit, ?callable $filter = null): PromiseInterface
+    {
+        if ($this->barrier !== null && ($this->position === null || $after->compare($this->position) > 0)) {
+            return ($this->barrier)()->then(fn () => parent::since($after, $topics, $limit, $filter));
+        }
+
+        return parent::since($after, $topics, $limit, $filter);
+    }
+
+    /** Discard the old ring and notify live clients of a lost range. */
+    public function reset(EventId $floor): void
+    {
+        if ($this->closed) {
+            return;
+        }
+
+        $this->position = $this->floor = $floor;
+        $this->events = $this->topicPositions = $this->topicHeads = [];
+        $this->next = $this->sequence = 0;
+        foreach ($this->bootstrapped ? $this->gapListeners : [] as $listener) {
+            try {
+                $listener();
+            } catch (Throwable $error) {
+                ErrorReporter::report($error);
+            }
+        }
+    }
+
+    /** Apply a wire batch with one shared decoded payload. */
+    public function applyBatch(array $message): void
+    {
+        foreach (WorkerProtocol::events($message) ?? [] as $event) {
+            $this->apply($event);
+        }
+    }
 
     /** Set the capacity without allocating an ID generator. */
     public function __construct(int $capacity)
@@ -35,14 +85,6 @@ class ReplicaEventLog extends MemoryEventLog
 
         $this->capacity = $capacity;
         $this->floor = new EventId(0, 0);
-    }
-
-    /** Set the initial replay floor exactly once. */
-    public function initialize(EventId $floor): void
-    {
-        if (! $this->closed && $this->position === null) {
-            $this->position = $this->floor = $floor;
-        }
     }
 
     /** Accept only assigned events in strictly increasing order. */
@@ -77,7 +119,7 @@ class ReplicaEventLog extends MemoryEventLog
         return $this->bootstrapped && parent::healthy();
     }
 
-    /** Release listeners and fail any wait for an incomplete snapshot. */
+    /** Release listeners and fail any wait for initial catch-up. */
     public function close(): void
     {
         parent::close();

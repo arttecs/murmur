@@ -2,68 +2,80 @@
 
 namespace Arttecs\Murmur\Server\Process;
 
-use Arttecs\Murmur\Server\Log\MemoryEventLog;
 use Closure;
-use Generator;
-use JsonException;
 
 /**
- * Own event sequencing and route traffic among inherited worker channels.
+ * Sequence event batches and route controls among worker incarnations.
  *
  * @internal
  */
 class Sequencer
 {
-    /** Default live queue budget per worker. */
-    protected const PENDING_BYTES = 8_388_608;
+    /** Maximum time a backpressured worker may go without a drain. */
+    protected const STALL_SECONDS = 30.0;
 
-    /** Output streams keyed by unique worker incarnation. */
+    /** Output streams keyed by worker incarnation. */
     protected array $outputs = [];
 
-    /** Address registered by each worker incarnation. */
+    /** Registered relay addresses keyed by worker incarnation. */
     protected array $nodes = [];
 
-    /** Set the authoritative log and framing limits. */
+    /** Active relay routes keyed by origin and request. */
+    protected array $routes = [];
+
+    /** Last assigned incarnation number. */
+    protected int $incarnation = 0;
+
+    /** Configure the batch log and worker channel. */
     public function __construct(
-        protected MemoryEventLog $log,
+        protected BatchLog $log,
         protected int $maxTopics,
         protected int $frameLimit,
-        protected ?int $pendingBytes = null,
+        protected float $stallSeconds = self::STALL_SECONDS,
     ) {}
 
-    /** Get the maximum accepted line length. */
+    /** Get the maximum accepted frame length. */
     public function frameLimit(): int
     {
         return $this->frameLimit;
     }
 
-    /** Capture the history and register the live destination in the same loop callback. */
+    /** Start a worker at the oldest retained batch. */
     public function attach(Channel $channel, Closure $kill): string
     {
-        $worker = bin2hex(random_bytes(16));
-        [$floor, $events] = $this->log->snapshot();
-        $this->outputs[$worker] = new WorkerOutput(
-            $channel,
-            $this->snapshot((string) $floor, $events),
-            $this->pendingBytes ?? max(self::PENDING_BYTES, 2 * $this->frameLimit),
-            $kill,
-        );
+        $worker = sprintf('%032x', ++$this->incarnation);
+        $this->outputs[$worker] = new WorkerOutput($channel, $this->log, $kill);
+        $channel->onClose(fn () => $this->detach($worker));
 
         return $worker;
     }
 
-    /** Release the output and relay address belonging to a departed worker. */
+    /** Resolve calls to a departed worker and release its routes. */
     public function detach(string $worker): void
     {
-        unset($this->outputs[$worker], $this->nodes[$worker]);
+        unset($this->outputs[$worker], $this->nodes[$worker], $this->routes[$worker]);
+        foreach ($this->routes as $origin => $requests) {
+            foreach ($requests as $request => [$target, $node]) {
+                if ($target === $worker) {
+                    $this->result($origin, $request, $node, null);
+                }
+            }
+        }
     }
 
-    /** Encode the snapshot one frame at a time as the pipe can accept it. */
-    protected function snapshot(string $floor, Generator $events): Generator
+    /** Replace stalled workers and discard expired relay routes. */
+    public function checkProgress(): void
     {
-        yield Channel::encode(['type' => 'snapshot', 'floor' => $floor]);
-        foreach ($events as $event) {
-            yield WorkerProtocol::eventFrame($event);
+        $now = hrtime(true);
+        foreach ($this->outputs as $output) {
+            $output->checkProgress($now, $this->stallSeconds);
+        }
+        foreach ($this->routes as $origin => $requests) {
+            foreach ($requests as $request => [, , $deadline]) {
+                if ($deadline <= $now) {
+                    unset($this->routes[$origin][$request]);
+                }
+            }
         }
     }
 
@@ -73,55 +85,59 @@ class Sequencer
         $type = $message['type'] ?? null;
         $node = $message['node'] ?? null;
         $request = $message['request'] ?? null;
+        $output = $this->outputs[$worker] ?? null;
+        if ($output === null) {
+            return;
+        }
 
         if ($type === 'register' && WorkerProtocol::node($node)) {
             $this->nodes[$worker] = $node;
         } elseif ($type === 'unregister') {
             unset($this->nodes[$worker]);
-        } elseif ($type === 'publish' && WorkerProtocol::token($request)) {
-            $events = WorkerProtocol::events($message, false, $this->maxTopics);
-            if ($events !== null) {
-                $this->publish($worker, $request, $events);
+        } elseif (! WorkerProtocol::token($request)) {
+            return;
+        } elseif ($type === 'publish' && is_int($message['deadline'] ?? null)
+            && WorkerProtocol::validBatch($message, $this->maxTopics) && hrtime(true) < $message['deadline']) {
+            $ids = $this->log->append($message, $this->frameLimit);
+            if ($ids === null) {
+                return;
             }
-        } elseif ($type === 'relay_send' && WorkerProtocol::token($request) && WorkerProtocol::node($node)
-            && is_array($message['body'] ?? null)) {
+
+            $output->mark($this->log->head(), ['type' => 'published', 'request' => $request, 'ids' => $ids], true);
+            foreach ($this->outputs as $destination) {
+                $destination->pump();
+            }
+        } elseif ($type === 'barrier') {
+            $output->mark($this->log->head(), ['type' => 'barrier_done', 'request' => $request]);
+        } elseif ($type === 'relay_send' && WorkerProtocol::node($node) && is_array($message['body'] ?? null)
+            && is_int($message['deadline'] ?? null) && $message['deadline'] > hrtime(true)) {
             $target = array_search($node, $this->nodes, true);
-            if ($target === false) {
-                $this->send($worker, ['type' => 'relay_result', 'request' => $request, 'node' => $node, 'body' => null]);
-            } else {
-                $this->send($target, ['type' => 'relay_call', 'request' => $request, 'origin' => $worker, 'node' => $node, 'body' => $message['body']]);
+            if ($target !== false) {
+                $this->routes[$worker][$request] = [$target, $node, $message['deadline']];
             }
-        } elseif ($type === 'relay_reply' && WorkerProtocol::token($request) && WorkerProtocol::token($message['origin'] ?? null)
-            && WorkerProtocol::node($node) && $node === ($this->nodes[$worker] ?? null) && is_array($message['body'] ?? null)) {
-            $this->send($message['origin'], ['type' => 'relay_result', 'request' => $request, 'node' => $node, 'body' => $message['body']]);
+            if ($target === false || ! ($this->outputs[$target] ?? null)?->relay([
+                'type' => 'relay_call', 'request' => $request, 'origin' => $worker, 'node' => $node, 'body' => $message['body'],
+            ])) {
+                $this->result($worker, $request, $node, null);
+            }
+        } elseif ($type === 'relay_reply' && WorkerProtocol::token($message['origin'] ?? null)) {
+            $origin = $message['origin'];
+            $route = $this->routes[$origin][$request] ?? null;
+            if ($route !== null && $route[0] === $worker) {
+                $this->result($origin, $request, $route[1], is_array($message['body'] ?? null) ? $message['body'] : null);
+            }
         }
     }
 
-    /** Append and broadcast the validated batch before acknowledging its origin. */
-    protected function publish(string $worker, string $request, array $events): void
+    /** Complete one routed call, using a compact failure if its result cannot fit. */
+    protected function result(string $origin, string $request, string $node, ?array $body): void
     {
-        $ids = [];
-        $assigned = array_map($this->log->append(...), $events);
-        foreach ($assigned as $event) {
-            $ids[] = (string) $event->id;
-            $frame = WorkerProtocol::eventFrame($event);
-            foreach ($this->outputs as $output) {
-                $output->send($frame);
-            }
-        }
-
-        $this->send($worker, ['type' => 'published', 'request' => $request, 'ids' => $ids]);
-    }
-
-    /** Send a control frame to a single connected worker. */
-    protected function send(string $worker, array $message): void
-    {
-        try {
-            $frame = Channel::encode($message);
-            if (strlen($frame) - 1 <= $this->frameLimit) {
-                ($this->outputs[$worker] ?? null)?->send($frame);
-            }
-        } catch (JsonException) {
+        unset($this->routes[$origin][$request]);
+        $output = $this->outputs[$origin] ?? null;
+        $message = ['type' => 'relay_result', 'request' => $request, 'node' => $node, 'body' => $body];
+        if ($output !== null && ($body === null || ! $output->relay($message))) {
+            $message['body'] = null;
+            $output->relay($message, true);
         }
     }
 }

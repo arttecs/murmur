@@ -10,7 +10,7 @@ use React\Stream\WritableStreamInterface;
 use RuntimeException;
 
 /**
- * Exchange newline-delimited JSON messages over two inherited pipes.
+ * Exchange JSON headers and optional raw payloads over two inherited pipes.
  *
  * @internal
  */
@@ -22,21 +22,31 @@ class Channel
     /** Descriptor written by the serving child. */
     public const OUTPUT = 4;
 
-    /** Maximum length of a single wire message in bytes. */
-    protected const MAX_LINE_BYTES = 65_536;
+    /** Default control frame limit, including the newline after a 64 KiB header. */
+    protected const MAX_FRAME_BYTES = 65_537;
 
-    /** The incomplete line carried over from the previous chunk. */
+    /** Byte budget for queued writes on a supervised in-memory worker. */
+    protected ?int $backlogLimit = null;
+
+    /** Bytes submitted since the last drain. */
+    protected int $bufferedBytes = 0;
+
+    /** The incomplete frame carried over from the previous chunk. */
     protected string $buffer = '';
 
     /** Wrap the readable and writable ends of a channel. */
     public function __construct(
         protected ReadableStreamInterface $input,
         protected WritableStreamInterface $output,
-        protected int $maxLineBytes = self::MAX_LINE_BYTES,
-    ) {}
+        protected int $maxFrameBytes = self::MAX_FRAME_BYTES,
+    ) {
+        $output->on('drain', function (): void {
+            $this->bufferedBytes = 0;
+        });
+    }
 
     /** Open and verify the channel inherited by the serving child. */
-    public static function inherited(LoopInterface $loop, int $maxLineBytes = self::MAX_LINE_BYTES): self
+    public static function inherited(LoopInterface $loop, ?int $maxFrameBytes = null): self
     {
         $input = @fopen('php://fd/'.self::INPUT, 'rb');
         $output = @fopen('php://fd/'.self::OUTPUT, 'wb');
@@ -53,43 +63,63 @@ class Channel
             throw new RuntimeException('The inherited Murmur server worker channel requires pipes on descriptors 3 and 4.');
         }
 
-        return new self(new ReadableResourceStream($input, $loop), new WritableResourceStream($output, $loop), $maxLineBytes);
+        return new self(
+            new ReadableResourceStream($input, $loop),
+            new WritableResourceStream($output, $loop, $maxFrameBytes === null ? null : 1),
+            $maxFrameBytes ?? self::MAX_FRAME_BYTES,
+        );
     }
 
-    /** Decode complete messages and close the channel on an oversized line. */
+    /** Read a header and its declared number of raw payload bytes. */
     public function receive(callable $listener, ?callable $overflow = null): void
     {
-        $this->input->on('data', function (string $chunk) use ($listener, $overflow): void {
-            $lines = explode("\n", $chunk);
-            $tail = array_pop($lines);
-
-            foreach ($lines as $line) {
-                if (strlen($this->buffer) + strlen($line) > $this->maxLineBytes) {
-                    if ($overflow !== null) {
-                        $overflow();
+        $header = null;
+        $length = 0;
+        $this->input->on('data', function (string $chunk) use ($listener, $overflow, &$header, &$length): void {
+            $this->buffer .= $chunk;
+            while ($this->buffer !== '' || $header !== null) {
+                if ($header === null) {
+                    $newline = strpos($this->buffer, "\n");
+                    if (($newline === false ? strlen($this->buffer) : $newline) >= $this->maxFrameBytes) {
+                        break;
                     }
-                    $this->close();
+                    if ($newline === false) {
+                        return;
+                    }
 
+                    $header = json_decode(substr($this->buffer, 0, $newline), true);
+                    $this->buffer = substr($this->buffer, $newline + 1);
+                    if (! is_array($header)) {
+                        $header = null;
+
+                        continue;
+                    }
+
+                    $length = array_key_exists('bytes', $header) ? $header['bytes'] : 0;
+                    if (! is_int($length) || $length < 0 || $length > $this->maxFrameBytes - $newline - 1) {
+                        break;
+                    }
+                }
+
+                if (strlen($this->buffer) < $length) {
                     return;
                 }
 
-                $message = json_decode($this->buffer.$line, true);
-                $this->buffer = '';
-                if (is_array($message)) {
-                    $listener($message);
+                $message = $header;
+                if (array_key_exists('bytes', $header)) {
+                    $message['data'] = substr($this->buffer, 0, $length);
+                    $this->buffer = substr($this->buffer, $length);
                 }
+                $header = null;
+                $listener($message);
             }
 
-            if (strlen($this->buffer) + strlen($tail) > $this->maxLineBytes) {
+            if ($this->buffer !== '' || $header !== null) {
                 if ($overflow !== null) {
                     $overflow();
                 }
                 $this->close();
-
-                return;
             }
-
-            $this->buffer .= $tail;
         });
     }
 
@@ -107,22 +137,61 @@ class Channel
         $this->output->on('close', $notify);
     }
 
-    /** Write one JSON message to the channel. */
-    public function send(array $message): void
+    /** Limit aggregate worker writes, allowing one legal frame to use the pipe on its own. */
+    public function limitBacklog(int $bytes): void
     {
-        $this->write(self::encode($message));
+        $this->backlogLimit = $bytes;
     }
 
-    /** Encode a complete frame for reuse across channels. */
+    /** Send a message if it fits and the outbound buffer has room. */
+    public function send(array $message): bool
+    {
+        $frame = self::encode($message);
+
+        $length = strlen($frame);
+        if (! $this->writable() || ! $this->fits($frame)
+            || ($this->backlogLimit !== null && $this->bufferedBytes + $length > max($this->backlogLimit, $length))) {
+            return false;
+        }
+
+        $this->write($frame);
+
+        return true;
+    }
+
+    /** Encode a header followed by an optional opaque JSON payload. */
     public static function encode(array $message): string
     {
-        return json_encode($message, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE)."\n";
+        $data = $message['data'] ?? null;
+        if ($data !== null) {
+            unset($message['data']);
+            $message['bytes'] = strlen($data);
+        }
+
+        return json_encode($message, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE)."\n".$data;
     }
 
-    /** Write a frame and report whether the pipe can accept more. */
+    /** Check the wire length of a complete frame. */
+    public function fits(string $frame): bool
+    {
+        return strlen($frame) <= $this->maxFrameBytes;
+    }
+
+    /** Write a checked frame and report whether the pipe can accept more. */
     public function write(string $frame): bool
     {
-        return $this->output->write($frame);
+        if (! $this->fits($frame)) {
+            return false;
+        }
+
+        $this->bufferedBytes += strlen($frame);
+
+        $ready = $this->output->write($frame);
+        if ($ready) {
+            $this->bufferedBytes = 0;
+        }
+
+        return $ready;
     }
 
     /** Continue sending when the pipe drains its backpressure buffer. */
