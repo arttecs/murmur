@@ -121,6 +121,16 @@ class ServerHarness
     }
 
     /**
+     * Open an SSE subscription with a JSON body.
+     *
+     * @param  array<string, string>  $headers
+     */
+    public function postStream(string $body, array $headers = []): SseReader
+    {
+        return SseReader::open($this->url('/sse'), $headers + ['Content-Type' => 'application/json'], 'POST', $body);
+    }
+
+    /**
      * Poll health until it shows the expected connection count or the deadline passes.
      */
     public function pollHealth(int $connections, float $timeout = 1.0): ResponseInterface

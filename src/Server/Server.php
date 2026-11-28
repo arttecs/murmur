@@ -5,6 +5,7 @@ namespace Arttecs\Murmur\Server;
 use Arttecs\Murmur\Contracts\EventLog;
 use Arttecs\Murmur\Contracts\SubscriptionAuthorizer;
 use Arttecs\Murmur\Server\Auth\JwtSubscriptionAuthorizer;
+use Arttecs\Murmur\Server\Http\Cors;
 use Arttecs\Murmur\Server\Http\PublishHandler;
 use Arttecs\Murmur\Server\Http\SseHandler;
 use Arttecs\Murmur\Server\Log\MemoryEventLog;
@@ -240,6 +241,8 @@ class Server
                 $response = match ($route) {
                     'POST /publish' => $publish === null ? new Response(404) : $publish($request),
                     'GET /sse' => $this->shutdown === null ? $sse($request, $client) : new Response(503),
+                    'POST /sse' => $sse($request, $client),
+                    'OPTIONS /sse', 'OPTIONS /sse/subscriptions' => Cors::preflight($request, $this->config),
                     'GET /ready' => $this->readinessResponse(),
                     'GET /health' => new Response(200, ['Content-Type' => 'application/json'], json_encode([
                         'status' => 'ok',
@@ -380,11 +383,11 @@ class Server
 
         if ($route === 'POST /publish') {
             $this->metrics->increment('murmur_publish_requests_total', labels: ['status' => (string) $status]);
-        } elseif ($route === 'GET /sse' && $status >= 400) {
+        } elseif (in_array($route, ['GET /sse', 'POST /sse'], true) && $status >= 400) {
             $this->metrics->increment('murmur_connections_rejected_total', labels: ['status' => (string) $status]);
         }
 
-        if (in_array($route, ['GET /sse', 'GET /health', 'GET /ready'], true)) {
+        if (in_array($route, ['GET /sse', 'POST /sse', 'GET /health', 'GET /ready'], true)) {
             $response = $response->withHeader('X-Murmur-Protocol', (string) static::PROTOCOL);
         }
 
@@ -421,7 +424,7 @@ class Server
     {
         $response = $response->withHeader('Connection', 'close');
 
-        if (! in_array('*', $this->config->allowedOrigins, true)) {
+        if (! in_array('*', $this->config->allowedOrigins, true) && ! in_array('Origin', $response->getHeader('Vary'), true)) {
             $response = $response->withAddedHeader('Vary', 'Origin');
         }
 

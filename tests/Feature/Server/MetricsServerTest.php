@@ -52,7 +52,7 @@ it('tracks events, connections, output bytes and gauges for a listening server',
     expect($initial['murmur_memory_peak_bytes'])->toBeGreaterThanOrEqual($initial['murmur_memory_bytes']);
 
     $id = str_repeat('a', 32);
-    $connected = "event: murmur.connected\ndata: {\"connection_id\":\"{$id}\",\"protocol\":1}\n\n";
+    $connected = "event: murmur.connected\ndata: {\"connection_id\":\"{$id}\",\"protocol\":1,\"capabilities\":[\"post\"]}\n\n";
     $reader = SseReader::open($h->url('/sse?topics=news,weather&connection='.$id));
     expect($reader->start()['retry'])->toBe('3000');
     $open = serverMetricValues($h);
@@ -120,7 +120,7 @@ it('counts the bytes in a heartbeat without treating it as an event', function (
     $log = new MemoryEventLog(ids: new EventIdGenerator(fn (): int => 1000));
     $h = ServerHarness::start(['heartbeatSeconds' => 0.1], $log);
     $id = str_repeat('a', 32);
-    $connected = "event: murmur.connected\ndata: {\"connection_id\":\"{$id}\",\"protocol\":1}\n\n";
+    $connected = "event: murmur.connected\ndata: {\"connection_id\":\"{$id}\",\"protocol\":1,\"capabilities\":[\"post\"]}\n\n";
     $reader = SseReader::open($h->url('/sse?topics=news&connection='.$id));
     expect($reader->start()['retry'])->toBe('3000');
 
@@ -145,7 +145,7 @@ it('counts replayed events and gap frames at the time they are written', functio
     $h = ServerHarness::start(log: $log);
     $event = $log->append(new Event('news', 'retained'));
     $id = str_repeat('a', 32);
-    $connected = "event: murmur.connected\ndata: {\"connection_id\":\"{$id}\",\"protocol\":1}\n\n";
+    $connected = "event: murmur.connected\ndata: {\"connection_id\":\"{$id}\",\"protocol\":1,\"capabilities\":[\"post\"]}\n\n";
     $reader = SseReader::open($h->url('/sse?topics=news&connection='.$id), ['Last-Event-ID' => '1-0']);
 
     expect($reader->start(replaying: true)['retry'])->toBe('3000');
