@@ -270,7 +270,7 @@ it('bounds a reap pass, retains the fence, and detects a return after partial re
         expect(await($redis->hget($prefix.'node:old', 'epoch')))->toBe('0');
         await($old->join('presence-1', 'old.entry', new Member('old')));
         $rejoined = await($old->heartbeat());
-        expect($rejoined)->not->toBe($returned);
+        expect($rejoined)->toBe((string) ((int) $returned + 1));
         expect(await($old->heartbeat()))->toBe($rejoined);
     } finally {
         await($old->close());
