@@ -25,9 +25,9 @@ class JwtSubscriptionAuthorizer implements SubscriptionAuthorizer
     /**
      * Create an authorizer using the server's shared secret.
      */
-    public function __construct(#[SensitiveParameter] string $secret)
+    public function __construct(#[SensitiveParameter] string $secret, int $presenceMaxMemberBytes = Member::DEFAULT_MAX_BYTES)
     {
-        $this->tokens = new TokenVerifier($secret);
+        $this->tokens = new TokenVerifier($secret, presenceMaxMemberBytes: $presenceMaxMemberBytes);
     }
 
     /**
@@ -40,7 +40,7 @@ class JwtSubscriptionAuthorizer implements SubscriptionAuthorizer
                 return $this->tokens->verify($token);
             }
 
-            if (array_filter($topics, Topic::isPrivate(...)) !== []) {
+            if (array_filter($topics, Topic::requiresToken(...)) !== []) {
                 throw new InvalidToken('A private subscription requires a token.');
             }
 

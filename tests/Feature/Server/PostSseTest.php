@@ -69,7 +69,7 @@ it('announces the post capability in murmur.connected', function () {
     $r = ServerHarness::start()->postStream(json_encode(['topics' => ['news'], 'connection' => $id]));
     expect($r->status())->toBe(200);
     $r->next();
-    expect($r->nextRaw())->toMatch('/\Aevent: murmur\.connected\ndata: \{"connection_id":"'.$id.'","protocol":1,"capabilities":\["post"\],"heartbeat":20,"control":"v1\.[0-9a-f]{16}\.[0-9a-f]{32}\.[A-Za-z0-9_-]{43}"\}\z/');
+    expect($r->nextRaw())->toMatch('/\Aevent: murmur\.connected\ndata: \{"connection_id":"'.$id.'","protocol":1,"capabilities":\["post","presence"\],"heartbeat":20,"control":"v1\.[0-9a-f]{16}\.[0-9a-f]{32}\.[A-Za-z0-9_-]{43}"\}\z/');
 });
 
 it('advertises the configured heartbeat interval on both stream endpoints', function (string $method) {

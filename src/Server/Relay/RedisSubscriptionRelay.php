@@ -80,13 +80,13 @@ class RedisSubscriptionRelay implements SubscriptionRelay
      * @param  ?LoopInterface  $loop  Event loop.
      * @param  int  $maxTopicsPerConnection  Maximum topics used to size relay envelopes.
      */
-    public function __construct(protected string $redisUrl, protected string $prefix = 'murmur:relay', ?LoopInterface $loop = null, int $maxTopicsPerConnection = 50)
+    public function __construct(protected string $redisUrl, protected string $prefix = 'murmur:relay', ?LoopInterface $loop = null, int $maxTopicsPerConnection = 50, int $presenceMaxMemberBytes = 2048)
     {
         if (preg_match('/\A[^\p{Z}\p{C}\s]+\z/u', $prefix) !== 1) {
             throw new InvalidArgumentException('The Redis subscription relay prefix must be nonempty and contain no whitespace or control characters.');
         }
 
-        $this->maxMessageBytes = 4096 + 4 * 1280 * $maxTopicsPerConnection;
+        $this->maxMessageBytes = 4096 + (4 * 1280 + 3 * ($presenceMaxMemberBytes + 10)) * $maxTopicsPerConnection;
         $this->loop = $loop ?? Loop::get();
     }
 
@@ -250,7 +250,7 @@ class RedisSubscriptionRelay implements SubscriptionRelay
         }
 
         try {
-            $data = strlen($message) <= $this->maxMessageBytes ? json_decode($message, true, 16) : null;
+            $data = strlen($message) <= $this->maxMessageBytes ? json_decode($message, true, 512) : null;
             $type = $data['type'] ?? null;
             $id = $data['id'] ?? null;
             $from = $data['from'] ?? null;
@@ -266,6 +266,15 @@ class RedisSubscriptionRelay implements SubscriptionRelay
                 }
 
                 return;
+            }
+
+            if (is_array($payload['grants'] ?? null)) {
+                $decoded = json_decode($message);
+                foreach ($payload['grants'] as $index => $grant) {
+                    if (is_array($grant) && array_key_exists('member', $grant)) {
+                        $payload['grants'][$index]['member'] = $decoded->payload->grants[$index]->member ?? null;
+                    }
+                }
             }
 
             $reply = ($this->handler)($payload);

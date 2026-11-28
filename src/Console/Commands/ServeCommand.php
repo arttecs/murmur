@@ -14,6 +14,7 @@ use Arttecs\Murmur\Server\PeriodicTimer;
 use Arttecs\Murmur\Server\Process\Channel;
 use Arttecs\Murmur\Server\Process\Supervisor;
 use Arttecs\Murmur\Server\Presence\RedisPresenceKeys;
+use Arttecs\Murmur\Server\Presence\RedisPresenceStore;
 use Arttecs\Murmur\Server\Server;
 use Arttecs\Murmur\Server\ServerConfig;
 use Arttecs\Murmur\Worker\LifecycleConfig;
@@ -168,6 +169,15 @@ class ServeCommand extends Command
                 $manager->subscriptionAuthorizer(),
                 $recorder,
                 $relay,
+                config('murmur.driver') === 'redis' ? fn (string $node) => new RedisPresenceStore(
+                    config('murmur.redis.url'),
+                    MurmurServiceProvider::fullStreamKey(),
+                    $node,
+                    (int) config('murmur.server.log_size'),
+                    $config->presenceMaxMembers,
+                    $config->presenceMaxMemberBytes,
+                    $loop,
+                ) : null,
             );
             $manager->callServingCallbacks($server, $loop);
 

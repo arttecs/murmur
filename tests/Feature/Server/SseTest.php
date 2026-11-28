@@ -139,7 +139,7 @@ it('releases the connection when the client disconnects', function () {
 });
 
 it('releases the TCP socket when a non-reading subscriber is evicted', function () {
-    $h = ServerHarness::start(['maxBufferBytes' => 65536]);
+    $h = ServerHarness::start(['maxBufferBytes' => 65536, 'presence' => false]);
     $client = $h->subscribeWithoutReading('/sse?topics=news');
 
     try {
@@ -313,7 +313,7 @@ it('rejects malformed connection identifiers', function (string $query) {
 })->with(['connection=', 'connection=short', 'connection='.str_repeat('A', 32), 'connection='.str_repeat('a', 32).'%0A', 'connection[]=id']);
 
 it('excludes matching connections in live and replay delivery without charging them for the frames', function () {
-    $h = ServerHarness::start(['maxBufferBytes' => 512]);
+    $h = ServerHarness::start(['maxBufferBytes' => 512, 'presence' => false]);
     $id = str_repeat('a', 32);
     $path = '/sse?topics=news&connection='.$id;
     $first = $h->log->append(new Event('news', 'cursor'));

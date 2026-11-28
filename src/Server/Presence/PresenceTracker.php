@@ -1,0 +1,299 @@
+<?php
+
+namespace Arttecs\Murmur\Server\Presence;
+
+use Arttecs\Murmur\Server\Auth\Member;
+use Arttecs\Murmur\Server\ErrorReporter;
+use Arttecs\Murmur\Server\Http\HeldConnection;
+use Arttecs\Murmur\Server\Metrics;
+use React\EventLoop\LoopInterface;
+use React\EventLoop\TimerInterface;
+use Throwable;
+
+/**
+ * Reconcile connection topic changes with the presence store.
+ *
+ * @internal
+ */
+class PresenceTracker
+{
+    private array $entries = [];
+
+    private ?TimerInterface $heartbeat = null;
+
+    private bool $closed = false;
+
+    private bool $checking = false;
+
+    private bool $heartbeatUncertain = false;
+
+    public function __construct(
+        private PresenceStore $store,
+        private LoopInterface $loop,
+        private string $node,
+        private float $grace,
+        private int $maxMemberBytes,
+        private Metrics $metrics,
+    ) {
+        if (! $store instanceof MemoryPresenceStore) {
+            $this->heartbeat = $loop->addPeriodicTimer(5, $this->check(...));
+        }
+    }
+
+    public function update(HeldConnection $connection, array $topics, array $members): void
+    {
+        $key = spl_object_id($connection);
+        foreach ($this->entries[$key] ?? [] as $topic => $state) {
+            if ($state->wanted && ! in_array($topic, $topics, true)) {
+                $this->drop($state);
+            }
+        }
+
+        foreach ($topics as $topic) {
+            if (! ($members[$topic] ?? null) instanceof Member) {
+                continue;
+            }
+
+            if (isset($this->entries[$key][$topic])) {
+                $state = $this->entries[$key][$topic];
+                if (! $state->wanted) {
+                    $state->wanted = true;
+                    $state->due = false;
+                    $state->refresh = true;
+                    $this->cancel($state);
+                    $this->run($state);
+                }
+
+                continue;
+            }
+
+            $state = new PresenceEntry($connection, $topic, $this->node.'.'.$connection->handle, $members[$topic]);
+            $this->entries[$key][$topic] = $state;
+            $this->run($state);
+        }
+    }
+
+    public function detach(HeldConnection $connection, string $reason): void
+    {
+        foreach ($this->entries[spl_object_id($connection)] ?? [] as $state) {
+            if ($reason === 'shutdown') {
+                $this->forget($state);
+
+                continue;
+            }
+
+            $this->drop($state);
+        }
+    }
+
+    public function count(): int
+    {
+        $count = 0;
+        foreach ($this->entries as $topics) {
+            foreach ($topics as $state) {
+                $count += (int) $state->joined;
+            }
+        }
+
+        return $count;
+    }
+
+    public function close(): void
+    {
+        $this->closed = true;
+        if ($this->heartbeat !== null) {
+            $this->loop->cancelTimer($this->heartbeat);
+        }
+
+        foreach ($this->entries as $topics) {
+            foreach ($topics as $state) {
+                if (! $state->wanted && $this->store instanceof MemoryPresenceStore) {
+                    $this->store->leave($state->topic, $state->entry)->catch(ErrorReporter::report(...));
+                }
+                $this->forget($state);
+            }
+        }
+
+        $this->store->close()->catch(ErrorReporter::report(...));
+    }
+
+    public function check(): void
+    {
+        if ($this->closed || $this->checking) {
+            return;
+        }
+
+        $this->checking = true;
+        $this->store->heartbeat()->then(function (bool $known) {
+            if ($this->closed) {
+                return null;
+            }
+
+            if (! $known || $this->heartbeatUncertain) {
+                $this->heartbeatUncertain = false;
+                foreach ($this->entries as $topics) {
+                    foreach ($topics as $state) {
+                        if ($state->wanted) {
+                            $state->refresh = true;
+                            $this->run($state);
+                        }
+                    }
+                }
+            }
+
+            return $this->store->reap();
+        }, function (Throwable $error): void {
+            $this->heartbeatUncertain = true;
+            ErrorReporter::report($error);
+        })->catch(ErrorReporter::report(...))->finally(function (): void {
+            $this->checking = false;
+        });
+    }
+
+    private function drop(PresenceEntry $state): void
+    {
+        if (! $state->wanted) {
+            return;
+        }
+
+        $state->wanted = false;
+        $state->refresh = false;
+        $this->cancel($state);
+        if ($this->grace === 0.0) {
+            $state->due = true;
+            $this->loop->futureTick(fn () => $this->run($state));
+
+            return;
+        }
+
+        $state->timer = $this->loop->addTimer($this->grace, function () use ($state): void {
+            $state->timer = null;
+            $state->due = true;
+            $this->run($state);
+        });
+    }
+
+    private function run(PresenceEntry $state): void
+    {
+        if ($this->closed || $state->busy || $state->forgotten) {
+            return;
+        }
+
+        if (! $state->connection->isAttached() && $state->wanted) {
+            return;
+        }
+
+        if (! $state->wanted) {
+            if ($state->due) {
+                $state->busy = true;
+                $this->store->leave($state->topic, $state->entry)->then(function () use ($state): void {
+                    $state->busy = false;
+                    if ($state->joined) {
+                        $this->metrics->increment('murmur_presence_leaves_total');
+                    }
+                    $state->joined = false;
+                    if ($state->wanted) {
+                        $this->run($state);
+                    } else {
+                        $this->forget($state);
+                    }
+                }, function (Throwable $error) use ($state): void {
+                    $state->busy = false;
+                    ErrorReporter::report($error);
+                    $this->retry($state);
+                });
+            }
+
+            return;
+        }
+
+        if (! $state->refresh) {
+            return;
+        }
+
+        $state->refresh = false;
+        $state->busy = true;
+        $connection = $state->connection;
+        $connection->holdPresence();
+
+        $this->store->join($state->topic, $state->entry, $state->member)->then(function (PresenceSnapshot|PresenceFailure $result) use ($state): void {
+            if ($result instanceof PresenceSnapshot) {
+                if (! $state->joined && ! $state->forgotten) {
+                    $this->metrics->increment('murmur_presence_joins_total');
+                }
+                $state->joined = true;
+                $state->backoff = 0.25;
+                if ($state->wanted && ! $state->forgotten) {
+                    $this->frame($state, 'members', [
+                        'members' => array_map(fn (Member $member) => $member->claim($this->maxMemberBytes), $result->members),
+                        'position' => $result->position === null ? null : (string) $result->position,
+                    ]);
+                }
+            } elseif ($state->wanted && ! $state->forgotten) {
+                $state->joined = false;
+                $this->failed($state, $result->value);
+            }
+        }, function (Throwable $error) use ($state): void {
+            ErrorReporter::report($error);
+            if ($state->wanted && ! $state->forgotten) {
+                $this->failed($state, 'unavailable');
+                $this->retry($state);
+            }
+        })->finally(function () use ($state, $connection): void {
+            $connection->releasePresence();
+            $state->busy = false;
+            $this->run($state);
+        })->catch(ErrorReporter::report(...));
+    }
+
+    public function attached(HeldConnection $connection): void
+    {
+        foreach ($this->entries[spl_object_id($connection)] ?? [] as $state) {
+            $this->run($state);
+        }
+    }
+
+    private function failed(PresenceEntry $state, string $reason): void
+    {
+        $this->metrics->increment('murmur_presence_failures_total', labels: ['reason' => $reason]);
+        $this->frame($state, 'failed', ['reason' => $reason]);
+    }
+
+    private function frame(PresenceEntry $state, string $type, array $data): void
+    {
+        $state->connection->send('event: murmur.presence.'.$type."\ndata: ".json_encode(['topic' => $state->topic] + $data, JSON_THROW_ON_ERROR)."\n\n");
+    }
+
+    private function retry(PresenceEntry $state): void
+    {
+        if ($this->closed || $state->forgotten || $state->timer !== null) {
+            return;
+        }
+
+        $state->timer = $this->loop->addTimer($state->backoff, function () use ($state): void {
+            $state->timer = null;
+            $state->refresh = $state->wanted;
+            $this->run($state);
+        });
+        $state->backoff = min(5.0, $state->backoff * 2);
+    }
+
+    private function cancel(PresenceEntry $state): void
+    {
+        if ($state->timer !== null) {
+            $this->loop->cancelTimer($state->timer);
+            $state->timer = null;
+        }
+    }
+
+    private function forget(PresenceEntry $state): void
+    {
+        $state->forgotten = true;
+        $this->cancel($state);
+        $key = spl_object_id($state->connection);
+        unset($this->entries[$key][$state->topic]);
+        if (($this->entries[$key] ?? []) === []) {
+            unset($this->entries[$key]);
+        }
+    }
+}

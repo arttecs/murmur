@@ -7,6 +7,7 @@ use Arttecs\Murmur\Contracts\SubscriptionRelay;
 use Arttecs\Murmur\Exceptions\InvalidToken;
 use Arttecs\Murmur\Server\Auth\ControlCredential;
 use Arttecs\Murmur\Server\Auth\Grant;
+use Arttecs\Murmur\Server\Auth\Member;
 use Arttecs\Murmur\Server\ChangeResult;
 use Arttecs\Murmur\Server\ErrorReporter;
 use Arttecs\Murmur\Server\Metrics;
@@ -171,12 +172,14 @@ class SubscriptionChangeHandler
         $checkedTopics = $topics;
 
         if ($tokens === []) {
-            $checkedTopics = array_values(array_filter($topics, fn (string $topic): bool => ! Topic::isPrivate($topic)));
+            $checkedTopics = array_values(array_filter($topics, fn (string $topic): bool => ! Topic::requiresToken($topic)));
             $tokens = $checkedTopics === [] ? [] : [null];
         }
 
         $authorization = all(array_map(
-            fn (?string $token): PromiseInterface => resolve(null)->then(fn () => $this->authorizer->authorize($token, $checkedTopics)),
+            fn (?string $token): PromiseInterface => resolve(null)->then(fn () => $this->authorizer->authorize($token, $checkedTopics)->then(
+                fn (Grant $grant): Grant => $token === null && $grant->member !== null ? new Grant($grant->topics, $grant->expiresAt) : $grant,
+            )),
             $tokens,
         ));
         $decision = new Deferred(function (callable $resolve) use ($authorization): void {
@@ -245,8 +248,19 @@ class SubscriptionChangeHandler
     protected function send(string $node, string $handle, int $rev, array $topics, array $grants, array $headers, ConnectionInterface $client): PromiseInterface
     {
         $coverage = [];
+        $members = [];
         foreach ($grants as $grant) {
             foreach ($grant->topics as $topic) {
+                if (Topic::isPresence($topic)) {
+                    if ($grant->member === null) {
+                        continue;
+                    }
+                    try {
+                        $members[$topic] ??= $grant->member->claim($this->config->presenceMaxMemberBytes);
+                    } catch (InvalidArgumentException) {
+                        continue;
+                    }
+                }
                 $coverage[$topic] = max($coverage[$topic] ?? 0, $grant->expiresAt);
             }
         }
@@ -256,7 +270,8 @@ class SubscriptionChangeHandler
         $coverage = array_intersect_key($coverage, $active + array_slice($spare, 0, 2 * $this->config->maxTopicsPerConnection, true));
         $wire = [];
         foreach ($coverage as $topic => $expiry) {
-            $wire[] = ['topics' => [(string) $topic], 'expires_at' => $expiry];
+            $wire[] = ['topics' => [(string) $topic], 'expires_at' => $expiry]
+                + (isset($members[$topic]) ? ['member' => $members[$topic]] : []);
         }
         $request = $this->envelope->request($this->registry->node, $node, ['handle' => $handle, 'rev' => $rev, 'topics' => $topics, 'grants' => $wire]);
         $timeout = $this->config->relayTimeoutSeconds;
@@ -346,7 +361,10 @@ class SubscriptionChangeHandler
             }
 
             $remaining -= count($covered);
-            $grants[] = new Grant($covered, $expiry);
+            $member = array_key_exists('member', $grant)
+                ? Member::fromClaim($grant['member'], $this->config->presenceMaxMemberBytes)
+                : null;
+            $grants[] = new Grant($covered, $expiry, $member);
         }
 
         if (! ($this->accepting)()) {

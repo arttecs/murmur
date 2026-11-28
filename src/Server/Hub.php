@@ -2,6 +2,8 @@
 
 namespace Arttecs\Murmur\Server;
 
+use Arttecs\Murmur\Server\Http\HeldConnection;
+use Arttecs\Murmur\Server\Presence\PresenceTracker;
 use Arttecs\Murmur\Server\Sse\Frame;
 use InvalidArgumentException;
 use SplObjectStorage;
@@ -54,6 +56,7 @@ class Hub
         protected ?Metrics $metrics = null,
         protected ?LifecycleRecorder $lifecycle = null,
         int $heartbeatSlices = 1,
+        protected ?PresenceTracker $presence = null,
     ) {
         if ($heartbeatSlices < 1) {
             throw new InvalidArgumentException('The hub needs at least one heartbeat slice.');
@@ -71,7 +74,7 @@ class Hub
      *
      * @param  array<array-key, string>  $topics
      */
-    public function attach(Connection $connection, array $topics): void
+    public function attach(Connection $connection, array $topics, array $members = []): void
     {
         if ($connection->isClosed()) {
             return;
@@ -97,6 +100,9 @@ class Hub
             $connection->onClose(function (string $reason) use ($connection): void {
                 $this->recordClose($connection, $reason);
                 $this->detach($connection);
+                if ($connection instanceof HeldConnection) {
+                    $this->presence?->detach($connection, $reason);
+                }
             });
 
             if ($this->lifecycle !== null) {
@@ -115,9 +121,18 @@ class Hub
             $this->topics[$topic][$connection] = null;
         }
 
+        if ($connection instanceof HeldConnection) {
+            $this->presence?->update($connection, $topics, $members);
+        }
+
         if ($change !== []) {
             $this->recordLifecycle($connection, $topics, $change);
         }
+    }
+
+    public function attached(HeldConnection $connection): void
+    {
+        $this->presence?->attached($connection);
     }
 
     /**

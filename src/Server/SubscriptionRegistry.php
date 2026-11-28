@@ -4,6 +4,7 @@ namespace Arttecs\Murmur\Server;
 
 use Arttecs\Murmur\Server\Auth\ControlCredential;
 use Arttecs\Murmur\Server\Auth\Grant;
+use Arttecs\Murmur\Server\Auth\Member;
 use Arttecs\Murmur\Server\Http\HeldConnection;
 use Arttecs\Murmur\Server\Sse\Frame;
 use Closure;
@@ -22,7 +23,7 @@ class SubscriptionRegistry
     /**
      * Open streams indexed by their server-generated handle.
      *
-     * @var array<string, array{connection: HeldConnection, topics: list<string>, coverage: array<string, int>, rev: int, expiry: SubscriptionExpiry}>
+     * @var array<string, array{connection: HeldConnection, topics: list<string>, coverage: array<string, array{topic: string, expiry: int, member: ?Member}>, rev: int, expiry: SubscriptionExpiry}>
      */
     protected array $streams = [];
 
@@ -40,8 +41,9 @@ class SubscriptionRegistry
         protected ServerConfig $config,
         protected Hub $hub,
         protected LoopInterface $loop,
+        ?string $node = null,
     ) {
-        $this->node = bin2hex(random_bytes(8));
+        $this->node = $node ?? bin2hex(random_bytes(8));
         $this->limiter = new RateLimiter($config->subscriptionChangesPerMinute);
     }
 
@@ -54,12 +56,12 @@ class SubscriptionRegistry
      */
     public function register(HeldConnection $connection, array $topics, array $grants, Closure $expire): string
     {
-        $handle = bin2hex(random_bytes(16));
+        $handle = $connection->handle;
         $expiry = new SubscriptionExpiry($this->loop, $expire);
         $rev = 0;
         $topics = array_values(array_unique($topics));
-        $coverage = static::mergeCoverage([], $grants, 0);
-        $expiresAt = static::partition($topics, $coverage)[2];
+        $coverage = static::mergeCoverage([], $grants, 0, $this->config->presenceMaxMemberBytes);
+        $expiresAt = static::partition($topics, $coverage, $this->config->presence)[2];
         $coverage = $this->trimCoverage($coverage, $topics);
 
         $this->streams[$handle] = compact('connection', 'topics', 'coverage', 'rev', 'expiry');
@@ -136,8 +138,8 @@ class SubscriptionRegistry
 
         $stream = $this->streams[$handle];
         $connection = $stream['connection'];
-        $coverage = static::mergeCoverage($stream['coverage'], $grants, $now);
-        [$topics, $denied, $expiresAt] = static::partition(array_values(array_unique($topics)), $coverage);
+        $coverage = static::mergeCoverage($stream['coverage'], $grants, $now, $this->config->presenceMaxMemberBytes);
+        [$topics, $denied, $expiresAt] = static::partition(array_values(array_unique($topics)), $coverage, $this->config->presence);
 
         if ($topics === []) {
             return new ChangeResult(422, ['error' => 'invalid_token']);
@@ -147,7 +149,7 @@ class SubscriptionRegistry
         $expiresAt = SubscriptionExpiry::deadline($expiresAt, $now);
         $expiry = $stream['expiry'];
         $this->streams[$handle] = compact('connection', 'topics', 'coverage', 'rev', 'expiry');
-        $this->hub->attach($connection, $topics);
+        $this->hub->attach($connection, $topics, array_column($coverage, 'member', 'topic'));
         $expiry->schedule($expiresAt);
 
         $position = $this->hub->position();
@@ -172,23 +174,25 @@ class SubscriptionRegistry
      *
      * @param  list<string>  $topics
      * @param  list<Grant>  $grants
-     * @return array{list<string>, list<string>, ?int}
+     * @return array{list<string>, list<string>, ?int, array<string, ?Member>}
      */
-    public static function coverage(array $topics, array $grants): array
+    public static function coverage(array $topics, array $grants, bool $presence = true, int $maxMemberBytes = Member::DEFAULT_MAX_BYTES): array
     {
-        return static::partition($topics, static::mergeCoverage([], $grants, 0));
+        $coverage = static::mergeCoverage([], $grants, 0, $maxMemberBytes);
+
+        return [...static::partition($topics, $coverage, $presence), array_column($coverage, 'member', 'topic')];
     }
 
     /**
      * Retain the latest unexpired grant per topic.
      *
-     * @param  array<string, int>  $coverage
+     * @param  array<string, array{topic: string, expiry: int, member: ?Member}>  $coverage
      * @param  list<Grant>  $grants
-     * @return array<string, int>
+     * @return array<string, array{topic: string, expiry: int, member: ?Member}>
      */
-    protected static function mergeCoverage(array $coverage, array $grants, float $now): array
+    protected static function mergeCoverage(array $coverage, array $grants, float $now, int $maxMemberBytes): array
     {
-        $coverage = array_filter($coverage, fn (int $expiry): bool => $expiry > $now);
+        $coverage = array_filter($coverage, fn (array $grant): bool => $grant['expiry'] > $now);
 
         foreach ($grants as $grant) {
             if ($grant->expiresAt <= $now) {
@@ -196,7 +200,20 @@ class SubscriptionRegistry
             }
 
             foreach ($grant->topics as $topic) {
-                $coverage[$topic] = max($coverage[$topic] ?? 0, $grant->expiresAt);
+                $member = null;
+                if (Topic::isPresence($topic)) {
+                    if ($grant->member === null) {
+                        continue;
+                    }
+                    try {
+                        $grant->member->claim($maxMemberBytes);
+                    } catch (\InvalidArgumentException) {
+                        continue;
+                    }
+                    $member = $coverage[$topic]['member'] ?? $grant->member;
+                }
+
+                $coverage[$topic] = ['topic' => $topic, 'expiry' => max($coverage[$topic]['expiry'] ?? 0, $grant->expiresAt), 'member' => $member];
             }
         }
 
@@ -206,9 +223,9 @@ class SubscriptionRegistry
     /**
      * Preserve subscribed coverage and keep the longest-lived spare entries.
      *
-     * @param  array<string, int>  $coverage
+     * @param  array<string, array{topic: string, expiry: int, member: ?Member}>  $coverage
      * @param  list<string>  $topics
-     * @return array<string, int>
+     * @return array<string, array{topic: string, expiry: int, member: ?Member}>
      */
     protected function trimCoverage(array $coverage, array $topics): array
     {
@@ -219,7 +236,7 @@ class SubscriptionRegistry
 
         $active = array_intersect_key($coverage, array_flip($topics));
         $spare = array_diff_key($coverage, $active);
-        uasort($spare, fn (int $left, int $right): int => $right <=> $left);
+        uasort($spare, fn (array $left, array $right): int => $right['expiry'] <=> $left['expiry']);
 
         return $active + array_slice($spare, 0, $cap - count($active), true);
     }
@@ -228,24 +245,24 @@ class SubscriptionRegistry
      * Partition requested topics by coverage and find the earliest deadline.
      *
      * @param  list<string>  $topics
-     * @param  array<string, int>  $coverage
+     * @param  array<string, array{topic: string, expiry: int, member: ?Member}>  $coverage
      * @return array{list<string>, list<string>, ?int}
      */
-    protected static function partition(array $topics, array $coverage): array
+    protected static function partition(array $topics, array $coverage, bool $presence): array
     {
         $accepted = [];
         $denied = [];
         $expiresAt = null;
 
         foreach ($topics as $topic) {
-            if (Topic::isPrivate($topic)) {
-                if (! isset($coverage[$topic])) {
+            if (Topic::requiresToken($topic)) {
+                if (! isset($coverage[$topic]) || (! $presence && Topic::isPresence($topic))) {
                     $denied[] = $topic;
 
                     continue;
                 }
 
-                $expiresAt = min($expiresAt ?? $coverage[$topic], $coverage[$topic]);
+                $expiresAt = min($expiresAt ?? $coverage[$topic]['expiry'], $coverage[$topic]['expiry']);
             }
 
             $accepted[] = $topic;

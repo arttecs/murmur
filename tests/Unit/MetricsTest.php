@@ -21,6 +21,8 @@ it('declares zero value counters in order and reads gauges on each snapshot', fu
         'murmur_replay_failures_total',
         'murmur_replayed_events_total',
         'murmur_gaps_total',
+        'murmur_presence_joins_total',
+        'murmur_presence_leaves_total',
         'murmur_relay_timeouts_total',
         'murmur_event_loop_lag_exceeded_total',
         'murmur_lifecycle_dropped_total',
@@ -29,7 +31,7 @@ it('declares zero value counters in order and reads gauges on each snapshot', fu
         'murmur_errors_total',
         'murmur_connections',
     ]);
-    expect(array_column($snapshot, 'value'))->toBe([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+    expect(array_column($snapshot, 'value'))->toBe([...array_fill(0, 18, 0), 2]);
     expect($snapshot[0])->toBe([
         'name' => 'murmur_connections_opened_total',
         'type' => 'counter',
