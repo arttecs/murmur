@@ -2,3 +2,10 @@ import type * as Murmur from '@arttecs/murmur'
 import type * as Echo from '@arttecs/murmur/echo'
 
 export type PublicEntries = [typeof Murmur, typeof Echo]
+
+/** Uses the live subscription options and counters through the published declarations. */
+export function verifyLiveSubscriptionTypes(options: Murmur.MurmurOptions, client: Murmur.Murmur): number {
+  options.subscriptionTimeoutMs = 5000
+  const { subscriptionChanges, subscriptionFallbacks } = client.stats()
+  return subscriptionChanges + subscriptionFallbacks
+}

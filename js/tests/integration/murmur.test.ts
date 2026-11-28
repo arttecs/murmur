@@ -81,13 +81,19 @@ function client(
   attempts: Attempt[] = [],
   beforeReconnect?: () => Promise<void>,
   origin?: string,
+  onChange?: (response: Response) => void,
 ): Murmur {
   /** Records and forwards an SSE request with an independently interruptible signal. */
   const observe: typeof fetch = async (input, request) => {
+    const url = new URL(input instanceof Request ? input.url : input)
+    if (url.pathname.endsWith('/subscriptions')) {
+      const response = await fetch(input, request)
+      onChange?.(response.clone())
+      return response
+    }
     if (beforeReconnect && attempts.length > 0) {
       await beforeReconnect()
     }
-    const url = new URL(input instanceof Request ? input.url : input)
     const parameters = new URLSearchParams(url.search)
     if (request?.method === 'POST') {
       const body = JSON.parse(String(request.body))
@@ -310,11 +316,53 @@ describe.each(['fetch', 'eventsource'] as const)('Murmur client and PHP server (
 
     expect(received.mock.calls).toEqual([[{ phase: 'initial' }], [{ phase: 'missed' }], [{ phase: 'live again' }]])
     expect(disconnected).toHaveBeenCalledExactlyOnceWith()
-    expect(requests).toEqual([{ channel_name: topic }, { channel_name: topic, socket_id: m.socketId() }])
+    expect(requests).toEqual([
+      { channel_name: topic },
+      { channel_name: topic, socket_id: m.socketId() },
+      { channel_name: topic, socket_id: m.socketId() },
+    ])
     expect(attempts.map(attempt => attempt.status)).toEqual([200, 200])
     expect(attempts[1]?.parameters.get('token')).not.toBe(attempts[0]?.parameters.get('token'))
     expect(attempts[1]?.parameters.get('lastEventId')).toBe(firstId)
     expect(m.stats()).toMatchObject({ connections: 2, events: 3, lastEventId: lastId })
+  })
+
+  it('joins a private topic, renews across its original expiry, and leaves without replacing the stream', async () => {
+    const topic = `private-live-${kind}`
+    const attempts: Attempt[] = []
+    const changes: Response[] = []
+    const tokens: ReturnType<typeof tokenFor>[] = []
+    const m = client(kind, {
+      tokenRefreshMarginSeconds: 1,
+      authorizer: async topics => {
+        const grant = tokenFor(topics, tokens.length === 0 ? 3 : 60)
+        tokens.push(grant)
+        return grant
+      },
+    }, attempts, undefined, undefined, response => changes.push(response))
+    const attached = vi.fn()
+    m.on('attached', attached)
+    const received = vi.fn()
+    const retained = vi.fn()
+    m.channel(`keep-${kind}`).listen('.updated', retained)
+    await vi.waitFor(() => expect(attached).toHaveBeenCalledOnce(), waitOptions)
+    const joined = vi.fn()
+    m.private(`live-${kind}`).listen('.updated', received).onAttached(joined)
+    await vi.waitFor(() => expect(joined).toHaveBeenCalledOnce(), waitOptions)
+    await publish(murmur.address, topic, 'updated', 'first')
+    await vi.waitFor(() => expect(received).toHaveBeenCalledExactlyOnceWith('first'), waitOptions)
+    await vi.waitUntil(() => tokens.length === 2 && Date.now() / 1000 > tokens[0]!.expires_at, waitOptions)
+    await publish(murmur.address, topic, 'updated', 'renewed')
+    await vi.waitFor(() => expect(received).toHaveBeenLastCalledWith('renewed'), waitOptions)
+    m.leave(`live-${kind}`)
+    await vi.waitFor(() => expect(changes).toHaveLength(3), waitOptions)
+    expect(changes.map(response => response.status)).toEqual([200, 200, 200])
+    expect(await changes[2]?.json()).toMatchObject({ topics: [`keep-${kind}`], expires_at: null })
+    expect(m.stats().subscriptionChanges).toBe(3)
+    await publish(murmur.address, `keep-${kind}`, 'updated', 'still connected')
+    await vi.waitFor(() => expect(retained).toHaveBeenCalledExactlyOnceWith('still connected'), waitOptions)
+    expect(attempts.map(({ status }) => status)).toEqual([200])
+    expect(m.stats().subscriptionFallbacks).toBe(0)
   })
 
   it('skips pre-join history and replays outage events after a new channel attaches', async () => {
@@ -332,18 +380,18 @@ describe.each(['fetch', 'eventsource'] as const)('Murmur client and PHP server (
     const beforeJoin = await publish(murmur.address, 'second-join', 'updated', 'before join')
     m.channel('second-join').listen('.updated', second)
     await vi.waitFor(() => expect(m.stats().lastEventId).toBe(beforeJoin), waitOptions)
-    expect(attempts[1]?.parameters.get('fresh')).toBe('second-join')
+    expect(attempts).toHaveLength(1)
     expect(second).not.toHaveBeenCalled()
 
-    attempts[1]?.interrupt()
+    attempts[0]?.interrupt()
     await vi.waitFor(() => expect(disconnected).toHaveBeenCalledExactlyOnceWith(), waitOptions)
     const duringOutage = await publish(murmur.address, 'second-join', 'updated', 'during outage')
-    expect(attempts).toHaveLength(2)
+    expect(attempts).toHaveLength(1)
 
     await vi.waitFor(() => expect(second).toHaveBeenCalledExactlyOnceWith('during outage'), waitOptions)
-    expect(attempts).toHaveLength(3)
-    expect(attempts[2]?.parameters.has('fresh')).toBe(false)
-    expect(attempts[2]?.parameters.get('lastEventId')).toBe(beforeJoin)
+    expect(attempts).toHaveLength(2)
+    expect(attempts[1]?.parameters.has('fresh')).toBe(false)
+    expect(attempts[1]?.parameters.get('lastEventId')).toBe(beforeJoin)
     expect(m.stats().lastEventId).toBe(duringOutage)
 
     await publish(murmur.address, 'second-join', 'updated', 'live again')
@@ -556,4 +604,56 @@ describe('automatic transport negotiation', () => {
     await publish(murmur.address, topic, 'update', 'ready')
     await vi.waitFor(() => expect(received).toHaveBeenCalledExactlyOnceWith('ready'), waitOptions)
   })
+})
+
+it('reconnects a live join as fresh when the attach-position heartbeat is lost', async () => {
+  const requests: RequestInit[] = []
+  let holdFrames = false
+  let interrupt = () => {}
+  const changed = vi.fn()
+  const m = client('fetch', {
+    retryMs: 20,
+    streamFetch: async (input, init) => {
+      const url = new URL(String(input))
+      if (url.pathname.endsWith('/subscriptions')) {
+        const response = await fetch(input, init)
+        changed(response.status)
+        return response
+      }
+
+      requests.push(init ?? {})
+      const controller = new AbortController()
+      interrupt = () => controller.abort()
+      const signal = init?.signal ? AbortSignal.any([init.signal, controller.signal]) : controller.signal
+      const response = await fetch(input, { ...init, signal })
+      if (requests.length !== 1) return response
+      const body = response.body?.pipeThrough(new TransformStream({
+        transform(chunk, output) {
+          if (!holdFrames) output.enqueue(chunk)
+        },
+      }))
+      return new Response(body, { status: response.status, headers: response.headers })
+    },
+  })
+  const attached = vi.fn()
+  const joined = vi.fn()
+  const received = vi.fn()
+  m.on('attached', attached)
+  m.channel('interrupted-initial').listen('.updated', received)
+  await vi.waitFor(() => expect(attached).toHaveBeenCalledOnce(), waitOptions)
+  const initial = await publish(murmur.address, 'interrupted-initial', 'updated', 'initial')
+  await vi.waitFor(() => expect(received).toHaveBeenCalledExactlyOnceWith('initial'), waitOptions)
+  holdFrames = true
+  await publish(murmur.address, 'interrupted-join', 'updated', 'before join')
+  const added = vi.fn()
+  m.channel('interrupted-join').listen('.updated', added).onAttached(joined)
+  await vi.waitFor(() => expect(changed).toHaveBeenCalledExactlyOnceWith(200), waitOptions)
+  expect(m.stats().lastEventId).toBe(initial)
+  expect(joined).not.toHaveBeenCalled()
+  interrupt()
+  await vi.waitFor(() => expect(joined).toHaveBeenCalledOnce(), waitOptions)
+  expect(requests).toHaveLength(2)
+  expect(JSON.parse(String(requests[1]?.body)).fresh).toEqual(['interrupted-join'])
+  await publish(murmur.address, 'interrupted-join', 'updated', 'after reconnect')
+  await vi.waitFor(() => expect(added).toHaveBeenCalledExactlyOnceWith('after reconnect'), waitOptions)
 })

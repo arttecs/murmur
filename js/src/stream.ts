@@ -131,7 +131,7 @@ export class MurmurStream {
 
   /** Delivers control events or unwrapped data. */
   protected receive(event: string, data: string): void {
-    if (event === 'murmur.connected' || event === 'murmur.attached') {
+    if (event === 'murmur.connected' || event === 'murmur.attached' || event === 'murmur.heartbeat') {
       return
     }
     if (event === 'murmur.end') {

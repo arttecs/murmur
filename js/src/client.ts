@@ -4,7 +4,8 @@ import { Channel, type ChannelListeners } from './channel.js'
 import { parseEnvelope } from './envelope.js'
 import { invokeListener } from './invoke-listener.js'
 import { MurmurStream, type StreamOptions } from './stream.js'
-import { eventSourceAttempt, RetryAfterError, Transport, type StreamAttempt, type StreamKind, validateRetryOptions, type RetryOptions } from './transport.js'
+import { SubscriptionSync, waitForSubscriptionRetry } from './subscription-sync.js'
+import { eventSourceAttempt, isLaterEventId, RetryAfterError, Transport, type StreamAttempt, type StreamKind, validateRetryOptions, type RetryOptions } from './transport.js'
 
 /** Configures the built-in authorization request. */
 export interface AuthOptions {
@@ -54,8 +55,11 @@ export interface MurmurOptions extends Partial<RetryOptions> {
   /** Selects the transport for multiplexed streams. Defaults to auto. */
   transport?: 'auto' | 'fetch' | 'eventsource'
 
-  /** The fetch implementation used for stream requests. */
+  /** The fetch implementation used for stream and subscription change requests. */
   streamFetch?: typeof fetch
+
+  /** The subscription change request deadline in milliseconds. Defaults to 5000. */
+  subscriptionTimeoutMs?: number
 
   /** The fetch implementation used for authorization requests. */
   fetch?: typeof fetch
@@ -89,6 +93,12 @@ export interface MurmurStats {
 
   /** The number of token authorization attempts that failed before cancellation. */
   tokenFailures: number
+
+  /** The number of subscription change requests sent. */
+  subscriptionChanges: number
+
+  /** The number of subscription changes that fell back to reconnecting. */
+  subscriptionFallbacks: number
 
   /** The number of currently joined channels. */
   channels: number
@@ -220,6 +230,10 @@ export class Murmur {
     gaps: 0,
     tokenRequests: 0,
     tokenFailures: 0,
+    /** Subscription change requests sent on an attached connection. */
+    subscriptionChanges: 0,
+    /** Changes recovered by replacing the connection. */
+    subscriptionFallbacks: 0,
   }
 
   /** The time the last valid shared data event was received. */
@@ -288,8 +302,45 @@ export class Murmur {
   /** The transport of the currently open stream. */
   protected openTransport?: StreamKind
 
+  /** Sends changes for the active control credential. */
+  private readonly subscriptionSync: SubscriptionSync
+
+  /** Cancels outstanding work for the attached stream. */
+  private liveSession?: AbortController
+
+  /** Whether a subscription update is running for this stream. */
+  private syncing = false
+
+  /** Whether the desired set changed since the last sync started. */
+  private syncDirty = false
+
+  /** Whether the current grants need renewal. */
+  private renewalDue = false
+
+  /** Disables live requests for an origin rejected by the endpoint. */
+  private liveDisabled = false
+
+  /** Schedules renewal of the active grants. */
+  private renewalTimer?: ReturnType<typeof setTimeout>
+
+  /** The last announced expiry of the current private grants. */
+  private renewalExpiry: number | null = null
+
+  /** Live joins waiting for the stream cursor to reach their attach position. */
+  private readonly liveConfirmations = new Map<Subscription, string | null>()
+
   /** Creates a client for the given streaming endpoint. */
   public constructor(protected readonly options: MurmurOptions) {
+    const timeoutMs = options.subscriptionTimeoutMs ?? 5000
+    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+      throw new RangeError('subscriptionTimeoutMs must be finite and greater than zero')
+    }
+    this.subscriptionSync = new SubscriptionSync({
+      fetch: (input, init) => options.streamFetch ? options.streamFetch(input, init) : globalThis.fetch(input, init),
+      url: options.url,
+      timeoutMs,
+      credentials: options.withCredentials ? 'include' : 'same-origin',
+    })
     const retryMs = options.retryMs ?? 3000
     this.retryOptions = {
       retryMs,
@@ -329,6 +380,7 @@ export class Murmur {
           }
           this.counts.connections++
         } else {
+          this.resetLiveSession()
           this.attemptSubscriptions = []
           this.counts.disconnections++
         }
@@ -394,6 +446,7 @@ export class Murmur {
       return
     }
 
+    this.liveConfirmations.delete(subscription)
     subscription.channel.detach()
     this.channels.delete(key)
     const topic = subscription.channel.name
@@ -471,6 +524,7 @@ export class Murmur {
   /** Closes channels and streams and cancels outstanding connection attempts. */
   public close(): void {
     this.closed = true
+    this.resetLiveSession()
     this.transport.close()
     for (const stream of this.streams) {
       stream.close()
@@ -511,6 +565,12 @@ export class Murmur {
 
   /** Applies channel changes together when the current tick ends. */
   protected scheduleConnection(): void {
+    if (this.channels.size > 0 && this.liveSession && !this.liveDisabled) {
+      this.syncDirty = true
+      this.queueSubscriptionSync()
+      return
+    }
+    this.resetLiveSession()
     this.transport.cancelPending()
     if (this.channels.size === 0) {
       this.attemptSubscriptions = []
@@ -530,6 +590,134 @@ export class Murmur {
         this.reportPreparation('connecting')
       }
     })
+  }
+
+  /** Invalidates control work before the stream is replaced or closed. */
+  private resetLiveSession(): void {
+    this.liveSession?.abort()
+    this.liveSession = undefined
+    this.subscriptionSync.reset(undefined)
+    this.syncing = false
+    this.syncDirty = false
+    this.renewalDue = false
+    clearTimeout(this.renewalTimer)
+    this.renewalExpiry = null
+    this.liveConfirmations.clear()
+  }
+
+  /** Coalesces changes and gives an outstanding request or retry precedence. */
+  private queueSubscriptionSync(): void {
+    const session = this.liveSession
+    if (!session || this.syncing) return
+    this.syncing = true
+    queueMicrotask(() => {
+      if (!session.signal.aborted) void this.syncSubscriptions(session.signal)
+    })
+  }
+
+  /** Sends the desired set and processes follow-up changes on the same stream. */
+  private async syncSubscriptions(signal: AbortSignal): Promise<void> {
+    let refreshed = false
+    let changed = false
+    let retry = false
+    let renewing = false
+    try {
+      while ((this.syncDirty || this.renewalDue || retry) && !signal.aborted) {
+        changed ||= this.syncDirty
+        this.syncDirty = false
+        const forceRefresh = this.renewalDue
+        renewing ||= forceRefresh
+        this.renewalDue = false
+        retry = false
+        const subscriptions = [...this.channels.values()]
+        const requested = [...new Set(subscriptions.map(({ channel }) => channel.name))]
+        const privateTopics = requested.filter(topic => topic.startsWith(privatePrefix) && !this.deniedTopics.has(topic))
+        await this.authorize(privateTopics, signal, forceRefresh)
+        signal.throwIfAborted()
+        const topics = requested.filter(topic => !this.deniedTopics.has(topic) && this.topics.has(topic))
+        if (topics.length === 0) {
+          this.resetLiveSession()
+          this.scheduleConnection()
+          return
+        }
+        const tokens = new Set(topics.flatMap(topic => (this.cachedTokens.get(topic) ?? []).map(({ token }) => token)))
+        this.counts.subscriptionChanges++
+        const result = await this.subscriptionSync.send(topics, [...tokens], signal)
+        signal.throwIfAborted()
+        if (result.kind === 'applied') {
+          this.deny(result.denied.filter(topic => this.topics.has(topic)), 403)
+          signal.throwIfAborted()
+          const active = new Set(result.topics)
+          for (const subscription of subscriptions) {
+            const topic = subscription.channel.name
+            if (active.has(topic) && this.topics.get(topic) === subscription.topic &&
+              subscription.topic.pending && !this.liveConfirmations.has(subscription)) {
+              this.liveConfirmations.set(subscription, result.position)
+            }
+          }
+          if (!renewing || this.renewalExpiry !== result.expiresAt) this.scheduleRenewal(result.expiresAt)
+          this.confirmLiveJoins()
+          changed = false
+          refreshed = false
+          renewing = false
+        } else if (result.kind === 'retry') {
+          retry = true
+          await waitForSubscriptionRetry(result.delayMs, signal)
+        } else if (result.kind === 'stale' || (result.kind === 'invalid_token' && !refreshed)) {
+          if (result.kind === 'invalid_token') {
+            refreshed = true
+            for (const topic of privateTopics) this.cachedTokens.delete(topic)
+          }
+          retry = true
+        } else {
+          this.liveDisabled ||= result.kind === 'reconnect' && result.originRejected === true
+          if (changed || this.syncDirty) this.fallbackSubscriptionSync()
+          return
+        }
+      }
+    } catch {
+      if (!signal.aborted && (changed || this.syncDirty)) this.fallbackSubscriptionSync()
+    } finally {
+      if (!signal.aborted) this.syncing = false
+    }
+  }
+
+  /** Reopens the stream, preserving unconfirmed joins for the fresh list. */
+  private fallbackSubscriptionSync(): void {
+    this.counts.subscriptionFallbacks++
+    this.resetLiveSession()
+    this.scheduleConnection()
+  }
+
+  /** Schedules renewal before the deadline, reserving half a short lease for delivery. */
+  private scheduleRenewal(expiresAt: number | null): void {
+    clearTimeout(this.renewalTimer)
+    this.renewalExpiry = expiresAt
+    if (expiresAt === null || this.liveDisabled) return
+    const remaining = expiresAt * 1000 - Date.now()
+    if (remaining <= 0) return
+    const delay = remaining <= this.tokenRefreshMarginSeconds * 1000
+      ? remaining / 2
+      : remaining - this.tokenRefreshMarginSeconds * 1000
+    this.renewalTimer = setTimeout(() => {
+      if (delay > 2 ** 31 - 1) {
+        this.scheduleRenewal(expiresAt)
+        return
+      }
+      this.renewalDue = true
+      this.queueSubscriptionSync()
+    }, Math.min(delay, 2 ** 31 - 1))
+  }
+
+  /** Confirms live joins only when their attach positions are safe to resume from. */
+  private confirmLiveJoins(): void {
+    const cursor = this.transport.replayCursor
+    for (const [subscription, position] of this.liveConfirmations) {
+      if (position !== null && (cursor === undefined || isLaterEventId(position, cursor))) continue
+      this.liveConfirmations.delete(subscription)
+      subscription.topic.pending = false
+      subscription.channel.attachmentConfirmed()
+    }
   }
 
   /** Synchronizes the stream's named events with the active channel listeners. */
@@ -555,6 +743,7 @@ export class Murmur {
     }
 
     const originRejected = status === 403 && code === 'origin_not_allowed'
+    if (originRejected && this.autoTransport) this.liveDisabled = true
     if (!originRejected) this.refreshAfterPreOpenError(status)
     if (this.autoTransport && !this.eventSourcePinned) {
       const legacyResponse = status === 404 || status === 405 || originRejected
@@ -660,10 +849,10 @@ export class Murmur {
   }
 
   /** Reuses valid credentials and authorizes missing private topics. */
-  protected async authorize(topics: string[], signal: AbortSignal): Promise<void> {
+  protected async authorize(topics: string[], signal: AbortSignal, renewing = false): Promise<void> {
     const minimumExpiry = Date.now() / 1000 + this.tokenRefreshMarginSeconds
     const missing = topics.filter(topic =>
-      !this.cachedTokens.get(topic)?.every(({ expires_at }) => expires_at > minimumExpiry),
+      renewing || !this.cachedTokens.get(topic)?.every(({ expires_at }) => expires_at > minimumExpiry),
     )
     if (missing.length === 0) {
       return
@@ -671,7 +860,7 @@ export class Murmur {
 
     const { authorizer } = this.options
     if (authorizer) {
-      await this.authorizeTopics(topics, signal, () => authorizer([...topics], signal), true)
+      await this.authorizeTopics(topics, signal, () => authorizer([...topics], signal), true, renewing)
       return
     }
 
@@ -679,7 +868,7 @@ export class Murmur {
     await Promise.all(Array.from({ length: Math.min(authorizationConcurrency, missing.length) }, async () => {
       for (const topic of remaining) {
         signal.throwIfAborted()
-        await this.authorizeTopics([topic], signal, () => this.requestToken(topic, signal), false)
+        await this.authorizeTopics([topic], signal, () => this.requestToken(topic, signal), false, renewing)
       }
     }))
   }
@@ -690,6 +879,7 @@ export class Murmur {
     signal: AbortSignal,
     request: () => Promise<unknown>,
     acceptsArray: boolean,
+    renewing = false,
   ): Promise<void> {
     this.counts.tokenRequests++
     const startedAt = Date.now() / 1000
@@ -720,7 +910,7 @@ export class Murmur {
       }
 
       const minimumExpiry = Math.max(startedAt, Date.now() / 1000)
-      const denied = acceptsArray ? topics.filter(topic =>
+      const denied = acceptsArray || renewing ? topics.filter(topic =>
         !this.cachedTokens.get(topic)?.every(({ expires_at }) => expires_at > minimumExpiry),
       ) : topics
       this.deny(denied, error.status)
@@ -735,7 +925,7 @@ export class Murmur {
         : tokens
       if (covering.length > 0) {
         this.cachedTokens.set(topic, covering)
-      } else {
+      } else if (!renewing || !this.cachedTokens.get(topic)?.some(({ expires_at }) => expires_at > Date.now() / 1000)) {
         uncovered.push(topic)
       }
     }
@@ -823,6 +1013,8 @@ export class Murmur {
 
   /** Dispatches a stream event to its channel or emits a gap notification. */
   protected receive(event: string, data: string): void {
+    this.confirmLiveJoins()
+    if (event === 'murmur.heartbeat') return
     if (event === 'murmur.connected') {
       this.receiveConnection(data)
       return
@@ -865,6 +1057,14 @@ export class Murmur {
     for (const { topic } of attached) {
       topic.pending = false
     }
+    if (this.subscriptionSync.available && !this.liveDisabled) {
+      this.liveSession ??= new AbortController()
+      const expiries = attached
+        .map(({ channel }) => this.cachedTokens.get(channel.name))
+        .filter(tokens => tokens !== undefined)
+        .map(tokens => Math.max(...tokens.map(({ expires_at }) => expires_at)))
+      if (expiries.length > 0) this.scheduleRenewal(Math.min(...expiries))
+    }
     for (const { channel } of attached) {
       channel.attachmentConfirmed()
     }
@@ -899,6 +1099,9 @@ export class Murmur {
       this.promotedToFetch = this.capabilities.has('post')
       this.nextTransport = this.promotedToFetch ? 'fetch' : 'eventsource'
       this.eventSourcePinned = !('capabilities' in announcement)
+    }
+    if (!this.liveSession && typeof (this.options.streamFetch ?? globalThis.fetch) === 'function') {
+      this.subscriptionSync.reset('control' in announcement && typeof announcement.control === 'string' ? announcement.control : undefined)
     }
     this.connectionId = announcement.connection_id
     if (announcement.protocol !== 1 && !this.protocolMismatchReported) {
