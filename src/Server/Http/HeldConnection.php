@@ -62,18 +62,18 @@ class HeldConnection extends Connection
     }
 
     /**
-     * Use a comment when held or when the hub is behind this connection's cursor.
+     * Use an unnumbered heartbeat when held or when the hub is behind this connection's cursor.
      */
-    public function sendHeartbeat(EventId $position, string $frame, string $comment): void
+    public function sendHeartbeat(EventId $position, string $frame, string $fallback): void
     {
         if ($this->held !== null || ($this->lastWrittenId !== null && $position->compare($this->lastWrittenId) < 0)) {
-            $this->send($comment);
+            $this->send($fallback);
 
             return;
         }
 
         $this->lastWrittenId = $position;
-        parent::sendHeartbeat($position, $frame, $comment);
+        parent::sendHeartbeat($position, $frame, $fallback);
     }
 
     /**

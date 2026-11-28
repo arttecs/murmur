@@ -114,7 +114,7 @@ it('sends heartbeats', function () {
     $h = ServerHarness::start(['heartbeatSeconds' => 0.05]);
     $r = SseReader::open($h->url('/sse?topics=news'));
     $r->start();
-    expect($r->next()['comment'])->toBe('ping');
+    expect($r->next())->toMatchArray(['event' => 'murmur.heartbeat', 'id' => null, 'data' => '{}']);
 });
 
 it('closes the connection when its token expires', function () {
