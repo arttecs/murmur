@@ -1,11 +1,16 @@
 <?php
 
+use Arttecs\Murmur\Server\Auth\Member;
 use Arttecs\Murmur\Server\Event;
 use Arttecs\Murmur\Server\EventId;
 use Arttecs\Murmur\Server\Http\HeldConnection;
 use Arttecs\Murmur\Server\Log\MemoryEventLog;
+use Arttecs\Murmur\Server\Metrics;
+use Arttecs\Murmur\Server\Presence\MemoryPresenceStore;
+use Arttecs\Murmur\Server\Presence\PresenceTracker;
 use Arttecs\Murmur\Server\Replay;
 use Arttecs\Murmur\Server\Sse\Frame;
+use React\EventLoop\Loop;
 use React\Stream\ThroughStream;
 
 beforeEach(function () {
@@ -118,6 +123,7 @@ it('delivers the next memory event even when the cursor is ahead of the log', fu
     $tail = $empty ? null : $log->append(new Event('news', 'old'))->id;
     $cursor = new EventId(999999999999999999, 0);
     $connection = new HeldConnection($this->stream, cursor: $cursor);
+    $store->join('presence-room', 'node.'.$connection->handle, new Member('observer'));
     $log->subscribe($connection->sendEvent(...));
 
     $replay = React\Async\await($log->since($cursor, ['news'], 1000));
@@ -175,3 +181,55 @@ it('steps over undispatched history and releases newer held events exactly once'
         Frame::event($live),
     ]);
 });
+
+it('caps the transition count for a snapshot blocked on drain', function (int $transitions) {
+    $log = new MemoryEventLog;
+    $loop = Loop::get();
+    $connection = new class($this->stream, 65536) extends HeldConnection
+    {
+        public bool $blocked = false;
+
+        public function sendImmediately(string $frame): void
+        {
+            parent::sendImmediately($frame);
+            if (! $this->blocked && str_contains($frame, '"more":true')) {
+                $this->blocked = true;
+                $this->bufferedBytes = 32768;
+            }
+        }
+    };
+    $metrics = new Metrics;
+    $store = new MemoryPresenceStore($log, 100);
+    $tracker = new PresenceTracker($store, $loop, 'node', 0, 2048, $metrics);
+    for ($i = 0; $i < 8; $i++) {
+        $store->join('presence-room', 'other.'.$i, new Member((string) $i, str_repeat('x', 1500)));
+    }
+    $store->join('presence-room', 'node.'.$connection->handle, new Member('observer'));
+    $log->subscribe($connection->sendEvent(...));
+    $connection->release();
+    $tracker->update($connection, ['presence-room'], ['presence-room' => new Member('observer')]);
+    $snapshots = fn () => array_values(array_map(
+        fn (string $frame) => json_decode(explode("\ndata: ", $frame, 2)[1], true),
+        array_filter($this->frames, fn (string $frame) => str_starts_with($frame, 'event: murmur.presence.members')),
+    ));
+    expect($snapshots())->toHaveCount(1);
+    $first = $snapshots()[0];
+
+    for ($i = 0; $i < $transitions; $i++) {
+        $log->append(new Event('presence-room', 'murmur.presence.joined', ['id' => 'live']));
+    }
+    $this->stream->emit('drain');
+
+    if ($transitions > 512) {
+        expect($snapshots())->toBe([$first]);
+        \React\Async\delay(0.3);
+        expect($snapshots()[1]['part'])->toBe(0);
+        expect($snapshots()[1]['position'])->not->toBe($first['position']);
+        expect($metrics->value('murmur_presence_failures_total', ['reason' => 'churn']))->toBe(1);
+    } else {
+        expect($snapshots()[1]['position'])->toBe($first['position']);
+    }
+    $last = array_slice($snapshots(), -1)[0];
+    expect($last)->not->toHaveKey('more');
+    $tracker->close();
+})->with([512, 513]);

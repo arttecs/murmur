@@ -5,7 +5,7 @@ All notable changes to this project are documented in this file. The format is b
 ## Unreleased
 
 ### Added
-
+- Send presence snapshots in ordered parts capped at 65,536 bytes or one eighth of the connection buffer, whichever is smaller. Clients retain 1,024 presence events per topic and reapply events newer than the snapshot position after the final part. The server restarts snapshots that would exceed 512 intervening transitions, leaving half the client tail as margin.
 - Support signed presence subscriptions with the HTTP and Redis drivers. A member's info is fixed when the member joins a channel and updates only after the member has fully left. Renewal tokens keep the identity of an already subscribed member.
 - Configure presence with `MURMUR_PRESENCE`, `MURMUR_PRESENCE_MAX_MEMBERS`, `MURMUR_PRESENCE_MAX_MEMBER_BYTES`, and `MURMUR_PRESENCE_LEAVE_GRACE`. With Redis presence enabled, the full stream key must contain a non-empty hash tag or no braces. The server's Redis credentials need `EVALSHA`, `EVAL`, `TIME`, `XADD`, `XREVRANGE`, `HGET`, `HSET`, `HDEL`, `HKEYS`, `HGETALL`, `HVALS`, `HLEN`, `HINCRBY`, `SADD`, `SREM`, `SCARD`, `SRANDMEMBER`, `ZADD`, `ZSCORE`, `ZRANGEBYSCORE`, and `ZREM`.
 
@@ -26,7 +26,6 @@ All notable changes to this project are documented in this file. The format is b
 - Dispatch a `SubscriptionsChanged` event when an active stream changes topics and lifecycle events are enabled.
 
 ### Changed
-
 - `presence-*` topics now require a signed token with a member. Previously, the server accepted them as public topics.
 
 - Send unnumbered `murmur.heartbeat` events in place of SSE comments on idle streams and on streams that are held or behind the log.

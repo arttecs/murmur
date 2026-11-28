@@ -130,11 +130,6 @@ class Hub
         }
     }
 
-    public function attached(HeldConnection $connection): void
-    {
-        $this->presence?->attached($connection);
-    }
-
     /**
      * Record the close of an attached connection.
      */

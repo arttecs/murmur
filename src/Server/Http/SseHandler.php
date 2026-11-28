@@ -172,6 +172,9 @@ class SseHandler
 
         $connection = new HeldConnection($stream, $this->config->maxBufferBytes, $cursor, $this->metrics, $id);
 
+        $replayTopics = $cursor === null ? [] : array_values(array_diff($topics, $fresh));
+        $snapshot = $this->replay($connection, $cursor, $replayTopics);
+
         $this->hub->attach($connection, $topics, $members);
         $connection->onClose(function () use ($client): void {
             if ($client->isWritable()) {
@@ -189,9 +192,6 @@ class SseHandler
             $connection->onClose(fn () => $expiry->schedule(null));
             $expiry->schedule($expiresAt);
         }
-
-        $replayTopics = $cursor === null ? [] : array_values(array_diff($topics, $fresh));
-        $snapshot = $this->replay($connection, $cursor, $replayTopics);
 
         $this->loop->futureTick(function () use ($connection, $snapshot, $endStream, $fresh, $control): void {
             if ($connection->isClosed()) {
@@ -218,7 +218,6 @@ class SseHandler
                 }
 
                 $connection->release($replay, $fresh);
-                $this->hub->attached($connection);
             })->catch(function (Throwable $error) use ($endStream): void {
                 $this->reportReplayFailure($error);
                 $endStream('error');

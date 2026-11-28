@@ -4,6 +4,7 @@ namespace Arttecs\Murmur\Server;
 
 use Arttecs\Murmur\Server\Auth\Secret;
 use Arttecs\Murmur\Server\Http\Origin;
+use Arttecs\Murmur\Server\Presence\PresenceFrames;
 use InvalidArgumentException;
 use SensitiveParameter;
 
@@ -12,11 +13,6 @@ use SensitiveParameter;
  */
 readonly class ServerConfig
 {
-    /**
-     * Bound the SSE frame, topic escaping, JSON envelope, and stream position.
-     */
-    private const PRESENCE_SNAPSHOT_OVERHEAD = 1400;
-
     /**
      * The normalized origins allowed to open a subscription.
      *
@@ -133,12 +129,12 @@ readonly class ServerConfig
             throw new InvalidArgumentException('The presenceMaxMembers and presenceMaxMemberBytes settings must be at least 1 and 64 respectively.');
         }
 
-        if ($presence && ($presenceMaxMembers * ($presenceMaxMemberBytes + 1) + self::PRESENCE_SNAPSHOT_OVERHEAD) * 2 >= $maxBufferBytes) {
-            throw new InvalidArgumentException('The presenceMaxMembers and presenceMaxMemberBytes settings must fit a presence snapshot in less than half of maxBufferBytes.');
+        if ($presence && $presenceMaxMemberBytes > PresenceFrames::chunkBytes($maxBufferBytes) - PresenceFrames::OVERHEAD) {
+            throw new InvalidArgumentException('MURMUR_MAX_BUFFER_BYTES must fit one MURMUR_PRESENCE_MAX_MEMBER_BYTES (presenceMaxMemberBytes) member plus framing in a presence chunk. Set MURMUR_PRESENCE=false to disable presence.');
         }
 
-        if (! is_finite($presenceLeaveGraceSeconds) || $presenceLeaveGraceSeconds < 0) {
-            throw new InvalidArgumentException('The presenceLeaveGraceSeconds setting must be non-negative and finite.');
+        if (! is_finite($presenceLeaveGraceSeconds) || $presenceLeaveGraceSeconds < 0 || $presenceLeaveGraceSeconds > 3600) {
+            throw new InvalidArgumentException('The presenceLeaveGraceSeconds setting must be between 0 and 3600 seconds.');
         }
 
         if ($backlog > 65535) {

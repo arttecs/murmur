@@ -6,6 +6,7 @@ use Arttecs\Murmur\Server\Connection;
 use Arttecs\Murmur\Server\Event;
 use Arttecs\Murmur\Server\EventId;
 use Arttecs\Murmur\Server\Metrics;
+use Arttecs\Murmur\Server\Presence\PresenceFrames;
 use Arttecs\Murmur\Server\Replay;
 use Arttecs\Murmur\Server\Sse\Frame;
 use React\Stream\WritableStreamInterface;
@@ -19,29 +20,54 @@ class HeldConnection extends Connection
 {
     public readonly string $handle;
 
-    private int $presenceHolds = 0;
+    /** @var list<callable(): bool> */
+    private array $presenceQueue = [];
 
-    private int $presenceBytes = 0;
+    /** @var array<string, int> */
+    private array $presenceCounts = [];
 
-    private array $presenceEvents = [];
+    private bool $announcedAttachment = false;
 
-    public function holdPresence(): void
+    /** Start counting presence transitions actually written for this topic. */
+    public function samplePresence(string $topic): void
     {
-        $this->presenceHolds++;
+        $this->presenceCounts[$topic] = 0;
     }
 
-    public function releasePresence(): void
+    /** Read the conservative number of transitions since the current join. */
+    public function presenceCount(string $topic): int
     {
-        if (--$this->presenceHolds !== 0) {
-            return;
+        return $this->presenceCounts[$topic] ?? 0;
+    }
+
+    /** Stop counting transitions after the join or subscription ends. */
+    public function forgetPresence(string $topic): void
+    {
+        unset($this->presenceCounts[$topic]);
+    }
+
+    /** Get the largest presence frame this connection can send. */
+    public function presenceChunkBytes(): int
+    {
+        return PresenceFrames::chunkBytes($this->maxBufferBytes);
+    }
+
+    /** Queue a frame producer to resume after attachment and writable drain. */
+    public function queuePresence(callable $produce): void
+    {
+        if (! $this->isClosed()) {
+            $this->presenceQueue[] = $produce;
+            $this->flushPresence();
         }
+    }
 
-        $events = $this->presenceEvents;
-        $this->presenceEvents = [];
-        $this->presenceBytes = 0;
-
-        foreach ($events as [$event, $frame]) {
-            $this->sendEvent($event, $frame);
+    /** Write queued chunks while the connection can accept them. */
+    protected function flushPresence(): void
+    {
+        while ($this->announcedAttachment && ! $this->isClosed() && $this->bufferedBytes < $this->maxBufferBytes / 2 && $this->presenceQueue !== []) {
+            if ($this->presenceQueue[0]()) {
+                array_shift($this->presenceQueue);
+            }
         }
     }
 
@@ -74,6 +100,7 @@ class HeldConnection extends Connection
     ) {
         $this->handle = bin2hex(random_bytes(16));
         parent::__construct($stream, $maxBufferBytes, $metrics, $id);
+        $stream->on('drain', $this->flushPresence(...));
     }
 
     /**
@@ -95,7 +122,7 @@ class HeldConnection extends Connection
      */
     public function sendHeartbeat(EventId $position, string $frame, string $fallback): void
     {
-        if ($this->presenceHolds !== 0 || $this->held !== null || ($this->lastWrittenId !== null && $position->compare($this->lastWrittenId) < 0)) {
+        if ($this->held !== null || ($this->lastWrittenId !== null && $position->compare($this->lastWrittenId) < 0)) {
             $this->send($fallback);
 
             return;
@@ -113,22 +140,6 @@ class HeldConnection extends Connection
     public function sendEvent(Event $event, ?string $frame = null): void
     {
         if ($this->excludes($event)) {
-            return;
-        }
-
-        if ($this->presenceHolds !== 0) {
-            $frame ??= Frame::event($event);
-            $this->presenceBytes += strlen($frame);
-            if ($this->presenceBytes > $this->maxBufferBytes / 2) {
-                $this->presenceEvents = [];
-                $this->metrics?->increment('murmur_slow_consumers_total');
-                $this->close('slow_consumer');
-
-                return;
-            }
-
-            $this->presenceEvents[] = [$event, $frame];
-
             return;
         }
 
@@ -226,6 +237,8 @@ class HeldConnection extends Connection
         }
 
         $this->sendImmediately(Frame::attached($this->lastWrittenId));
+        $this->announcedAttachment = true;
+        $this->flushPresence();
 
         for ($index = 0; isset($this->held[$index]); $index++) {
             $item = $this->held[$index];
@@ -240,6 +253,7 @@ class HeldConnection extends Connection
 
         $this->held = null;
         $this->heldBytes = 0;
+        $this->flushPresence();
     }
 
     /**
@@ -263,6 +277,9 @@ class HeldConnection extends Connection
 
         $frame ??= Frame::event($event);
         $this->lastWrittenId = $event->id ?? $this->lastWrittenId;
+        if (isset($this->presenceCounts[$event->topic]) && in_array($event->name, ['murmur.presence.joined', 'murmur.presence.left'], true)) {
+            $this->presenceCounts[$event->topic]++;
+        }
         $this->writeEventFrame($frame, $replayed);
     }
 
@@ -292,8 +309,8 @@ class HeldConnection extends Connection
     {
         $this->held = null;
         $this->heldBytes = 0;
-        $this->presenceEvents = [];
-        $this->presenceBytes = 0;
+        $this->presenceQueue = [];
+        $this->presenceCounts = [];
 
         parent::close($reason);
     }

@@ -139,7 +139,7 @@ it('releases the connection when the client disconnects', function () {
 });
 
 it('releases the TCP socket when a non-reading subscriber is evicted', function () {
-    $h = ServerHarness::start(['maxBufferBytes' => 65536, 'presence' => false]);
+    $h = ServerHarness::start(['maxBufferBytes' => 65536]);
     $client = $h->subscribeWithoutReading('/sse?topics=news');
 
     try {

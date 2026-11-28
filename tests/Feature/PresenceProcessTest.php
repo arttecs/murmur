@@ -29,14 +29,14 @@ it('reaps the presence of a killed serving process', function () {
         $reader->next();
         $connected = json_decode($reader->next()['data'], true);
         $reader->attached();
-        expect($reader->next()['event'])->toBe('murmur.presence.members');
+        $initial = [$reader->next()['event'], $reader->next()['event']];
+        expect($initial)->toEqualCanonicalizing(['murmur.presence.members', 'murmur.presence.joined']);
 
         return [$reader, explode('.', $connected['control'])[1]];
     };
 
     try {
         [$observer] = $subscribe($observerServer->url(''), 'observer');
-        expect($observer->next()['event'])->toBe('murmur.presence.joined');
         $process->start();
         waitForMetricsCondition(fn () => str_contains($process->getOutput(), 'Murmur is listening'), $process);
         [, $killed] = $subscribe("http://127.0.0.1:{$port}", 'killed');
