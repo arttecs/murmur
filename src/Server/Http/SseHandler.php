@@ -201,7 +201,7 @@ class SseHandler
                 return;
             }
 
-            $connection->sendImmediately(Frame::connected($connection->id, $control));
+            $connection->sendImmediately(Frame::connected($connection->id, $this->config->heartbeatSeconds, $control));
 
             if ($connection->isClosed()) {
                 return;

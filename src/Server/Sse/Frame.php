@@ -59,9 +59,9 @@ class Frame
     /**
      * Announce the connection ID, capabilities, and optional control credential without setting a replay cursor.
      */
-    public static function connected(string $id, ?string $control = null): string
+    public static function connected(string $id, float $heartbeat, ?string $control = null): string
     {
-        $data = ['connection_id' => $id, 'protocol' => Server::PROTOCOL, 'capabilities' => ['post']];
+        $data = ['connection_id' => $id, 'protocol' => Server::PROTOCOL, 'capabilities' => ['post'], 'heartbeat' => $heartbeat];
 
         if ($control !== null) {
             $data['control'] = $control;
