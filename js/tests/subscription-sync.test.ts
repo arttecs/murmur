@@ -47,5 +47,62 @@ it.each(['network', 'timeout', 'body timeout'])('falls back on %s', async failur
     url: 'https://example.test/sse', timeoutMs: 5, credentials: 'same-origin',
   })
   sync.reset('key')
+  expect(await sync.send(['news'], [], new AbortController().signal)).toEqual({ kind: 'reconnect', transportFailed: true })
+})
+
+it.each([['500', 60_000], ['invalid', 1000]])('bounds Retry-After %s', async (header, delayMs) => {
+  const sync = new SubscriptionSync({
+    fetch: async () => new Response(null, { status: 429, headers: { 'Retry-After': header } }),
+    url: 'https://example.test/sse', timeoutMs: 100, credentials: 'same-origin',
+  })
+  sync.reset('key')
+  expect(await sync.send(['news'], [], new AbortController().signal)).toEqual({ kind: 'retry', delayMs })
+})
+
+it.each([' '.repeat(65_537) + '{"topics":[],"denied":[],"expires_at":null,"position":null}', '{'])(
+  'rejects an oversized or malformed reply %#', async body => {
+    const sync = new SubscriptionSync({
+      fetch: async () => new Response(body),
+      url: 'https://example.test/sse', timeoutMs: 100, credentials: 'same-origin',
+    })
+    sync.reset('key')
+    expect(await sync.send(['news'], [], new AbortController().signal)).toEqual({ kind: 'reconnect' })
+  },
+)
+
+it('starts revisions at one on each connection and ignores stale replies from previous connections', async () => {
+  let resolveOld!: (response: Response) => void
+  const fetch = vi.fn<typeof globalThis.fetch>()
+    .mockImplementationOnce(() => new Promise(resolve => { resolveOld = resolve }))
+    .mockImplementation(async () => new Response(null, { status: 404 }))
+  const sync = new SubscriptionSync({ fetch, url: 'https://example.test/sse', timeoutMs: 100, credentials: 'include' })
+  const signal = new AbortController().signal
+  sync.reset('key')
+  const old = sync.send(['news'], [], signal)
+  sync.reset('key')
+  await sync.send(['news'], [], signal)
+  resolveOld(Response.json({ error: 'stale_revision', rev: 42 }, { status: 409 }))
+  expect(await old).toEqual({ kind: 'stale', rev: 42 })
+  await sync.send(['news'], [], signal)
+  expect(fetch.mock.calls.map(([, init]) => JSON.parse(String(init?.body)).rev)).toEqual([1, 1, 2])
+})
+
+it('rejects an invalid attach position', async () => {
+  const sync = new SubscriptionSync({
+    fetch: async () => Response.json({ topics: ['news'], denied: [], expires_at: null, position: 'bad-id' }),
+    url: 'https://example.test/sse', timeoutMs: 100, credentials: 'same-origin',
+  })
+  sync.reset('key')
   expect(await sync.send(['news'], [], new AbortController().signal)).toEqual({ kind: 'reconnect' })
+})
+
+it('classifies an interrupted reply body as a transport failure', async () => {
+  const sync = new SubscriptionSync({
+    fetch: async () => new Response(new ReadableStream({
+      start(controller) { controller.error(new Error('connection dropped')) },
+    })),
+    url: 'https://example.test/sse', timeoutMs: 100, credentials: 'same-origin',
+  })
+  sync.reset('key')
+  expect(await sync.send(['news'], [], new AbortController().signal)).toEqual({ kind: 'reconnect', transportFailed: true })
 })

@@ -7,6 +7,7 @@ function harness(answer: (body: { rev: number; topics: string[]; tokens: string[
   const streams: ReadableStreamDefaultController<Uint8Array>[] = []
   const encoder = new TextEncoder()
   const change = vi.fn(answer)
+  const changeSignals: (AbortSignal | null | undefined)[] = []
   /** Emits an SSE frame on the current stream. */
   const frame = (event: string, data: unknown, id?: string) => {
     streams.at(-1)?.enqueue(encoder.encode(
@@ -16,7 +17,10 @@ function harness(answer: (body: { rev: number; topics: string[]; tokens: string[
   const opens = vi.fn()
   const streamFetch: typeof fetch = async (input, init) => {
     const body = JSON.parse(String(init?.body))
-    if (String(input).endsWith('/subscriptions')) return change(body)
+    if (String(input).endsWith('/subscriptions')) {
+      changeSignals.push(init?.signal)
+      return change(body)
+    }
     opens(body)
     return new Response(new ReadableStream({
       start(controller) {
@@ -30,7 +34,7 @@ function harness(answer: (body: { rev: number; topics: string[]; tokens: string[
   const ready = vi.fn()
   client.on(attached ? 'attached' : 'connected', ready)
   client.channel('news')
-  return { client, change, opens, ready, frame, streams }
+  return { client, change, changeSignals, opens, ready, frame, streams }
 }
 
 /** Builds an applied change reply. */
@@ -70,7 +74,8 @@ it('coalesces both batches and sends nothing after leaving the final channel', a
     await vi.waitFor(() => expect(h.change).toHaveBeenCalledOnce())
     h.client.channel('four')
     h.client.leave('three')
-    expect(h.change).toHaveBeenCalledExactlyOnceWith({ rev: 1, topics: ['news', 'one', 'three'], tokens: [] })
+    await new Promise(resolve => setTimeout(resolve, 0))
+    expect(h.change.mock.calls.map(([body]) => body)).toEqual([{ rev: 1, topics: ['news', 'one', 'three'], tokens: [] }])
     resolveChange(applied(['news', 'one', 'three']))
     await vi.waitFor(() => expect(h.change).toHaveBeenCalledTimes(2))
     expect(h.change).toHaveBeenLastCalledWith({ rev: 2, topics: ['news', 'one', 'four'], tokens: [] })
@@ -207,5 +212,387 @@ it('uses the attached stream for a join made by an attachment callback', async (
     expect(h.opens).toHaveBeenCalledOnce()
   } finally {
     h.client.close()
+  }
+})
+
+it('bypasses interrupted authorization to apply a public join', async () => {
+  const authorizer = vi.fn((_topics: string[], _signal?: AbortSignal) => new Promise<never>(() => {}))
+  const h = harness(({ topics }) => applied(topics), { authorizer })
+  try {
+    await vi.waitFor(() => expect(h.ready).toHaveBeenCalledOnce())
+    h.client.private('slow')
+    await vi.waitFor(() => expect(authorizer).toHaveBeenCalledOnce())
+    const attached = vi.fn()
+    h.client.channel('other').onAttached(attached)
+    await vi.waitFor(() => expect(attached).toHaveBeenCalledOnce())
+    await vi.waitFor(() => expect(authorizer).toHaveBeenCalledTimes(2))
+    expect(authorizer.mock.calls[0]?.[1]?.aborted).toBe(true)
+    h.client.leave('slow')
+    expect(authorizer.mock.calls[1]?.[1]?.aborted).toBe(true)
+    await new Promise(resolve => setTimeout(resolve, 0))
+    expect(h.change.mock.lastCall?.[0].topics).toEqual(['news', 'other'])
+    expect(h.change.mock.calls.every(([body]) => !body.topics.includes('private-slow'))).toBe(true)
+  } finally {
+    h.client.close()
+  }
+})
+
+it('reconnects after two stale answers', async () => {
+  const timer = vi.fn()
+  const h = harness(async () => {
+    await new Promise(resolve => setTimeout(resolve, 0))
+    return Response.json({ error: 'stale_revision', rev: 41 }, { status: 409 })
+  })
+  try {
+    await vi.waitFor(() => expect(h.ready).toHaveBeenCalledOnce())
+    h.client.channel('other')
+    setTimeout(timer, 0)
+    await vi.waitFor(() => expect(h.opens).toHaveBeenCalledTimes(2), { timeout: 300 })
+    expect(timer).toHaveBeenCalledOnce()
+    expect(h.change.mock.calls.map(([body]) => body.rev)).toEqual([1, 42])
+    expect(h.client.stats().subscriptionFallbacks).toBe(1)
+  } finally {
+    h.client.close()
+  }
+})
+
+it.each([false, true])('confirms a second name on an active topic (private first: %s)', async privateFirst => {
+  const h = harness(({ topics }) => applied(topics), {
+    authorizer: async () => ({ token: 'grant', expires_at: Date.now() / 1000 + 3600 }),
+  })
+  const join = (privateChannel: boolean) => privateChannel
+    ? h.client.private('orders') : h.client.channel('private-orders')
+  try {
+    await vi.waitFor(() => expect(h.ready).toHaveBeenCalledOnce())
+    const first = vi.fn()
+    join(privateFirst).onAttached(first)
+    await vi.waitFor(() => expect(first).toHaveBeenCalledOnce())
+    const next = vi.fn()
+    join(!privateFirst).onAttached(next)
+    await vi.waitFor(() => expect(next).toHaveBeenCalledOnce(), { timeout: 300 })
+    expect(first).toHaveBeenCalledOnce()
+    expect(h.change).toHaveBeenCalledOnce()
+  } finally {
+    h.client.close()
+  }
+})
+
+it.each(['network', 'timeout'])('disables live changes after two consecutive %s failures', async failure => {
+  const h = harness(() => failure === 'network' ? Promise.reject(new TypeError('offline'))
+    : new Promise<Response>(() => {}), { subscriptionTimeoutMs: 5 })
+  try {
+    await vi.waitFor(() => expect(h.ready).toHaveBeenCalledOnce())
+    for (const [index, topic] of ['one', 'two', 'three'].entries()) {
+      h.client.channel(topic)
+      await vi.waitFor(() => expect(h.ready).toHaveBeenCalledTimes(index + 2), { timeout: 300 })
+    }
+    expect(h.change).toHaveBeenCalledTimes(2)
+  } finally {
+    h.client.close()
+  }
+})
+
+it('sends only new grants and retries an unexpected denial once with all grants', async () => {
+  const authorizer = vi.fn(async (topics: string[]) => topics.map(topic => ({
+    token: topic, channels: [topic], expires_at: Date.now() / 1000 + (topic === 'private-one' ? 10 : 3600),
+  })))
+  const h = harness(({ topics }) => applied(topics), { authorizer })
+  const denied = vi.fn()
+  h.client.on('unauthorized', denied)
+  try {
+    await vi.waitFor(() => expect(h.ready).toHaveBeenCalledOnce())
+    const first = vi.fn()
+    h.client.private('one').onAttached(first)
+    await vi.waitFor(() => expect(first).toHaveBeenCalledOnce())
+    h.change.mockReturnValueOnce(applied(['news', 'private-two'], null, ['private-one']))
+      .mockReturnValueOnce(applied(['news', 'private-two'], null, ['private-one']))
+    h.client.private('two')
+    await vi.waitFor(() => expect(denied).toHaveBeenCalledExactlyOnceWith(403, 'one'))
+    expect(authorizer.mock.calls.map(([topics]) => topics)).toEqual([['private-one'], ['private-two']])
+    expect(h.change.mock.calls.map(([body]) => body.tokens)).toEqual([
+      ['private-one'], ['private-two'], ['private-one', 'private-two'],
+    ])
+  } finally {
+    h.client.close()
+  }
+})
+
+it('renews only the grant approaching expiry', async () => {
+  const now = Math.floor(Date.now() / 1000)
+  const authorizer = vi.fn(async (topics: string[]) => topics.map(topic => ({
+    token: topic + ':' + Date.now(), channels: [topic], expires_at: now + (topic === 'private-one' ? 60 : 3600),
+  })))
+  const h = harness(({ topics }) => applied(topics, null, [], now + 60), { authorizer, tokenRefreshMarginSeconds: 10 })
+  try {
+    await vi.waitFor(() => expect(h.ready).toHaveBeenCalledOnce())
+    vi.useFakeTimers()
+    vi.setSystemTime(now * 1000)
+    h.client.private('one')
+    h.client.private('two')
+    await vi.advanceTimersByTimeAsync(50_000)
+    expect(authorizer.mock.calls.map(([topics]) => topics)).toEqual([['private-one', 'private-two'], ['private-one']])
+    expect(h.change.mock.lastCall?.[0].tokens).toEqual(['private-one:' + (now + 50) * 1000])
+  } finally {
+    h.client.close()
+    vi.useRealTimers()
+  }
+})
+
+it('confirms immediately when the cursor is already past the attach position', async () => {
+  const h = harness(({ topics }) => applied(topics, '2-0'))
+  try {
+    await vi.waitFor(() => expect(h.ready).toHaveBeenCalledOnce())
+    h.frame('murmur.heartbeat', {}, '3-0')
+    await vi.waitFor(() => expect(h.client.stats().lastEventId).toBe('3-0'))
+    const joined = vi.fn()
+    h.client.channel('other').onAttached(joined)
+    await vi.waitFor(() => expect(joined).toHaveBeenCalledOnce(), { timeout: 300 })
+  } finally {
+    h.client.close()
+  }
+})
+
+it('aborts a dropped stream’s change and preserves the stream retry delay', async () => {
+  const h = harness(() => new Promise<Response>(() => {}), {
+    retryMs: 1000, retryJitter: 0, subscriptionTimeoutMs: 50,
+  })
+  try {
+    await vi.waitFor(() => expect(h.ready).toHaveBeenCalledOnce())
+    vi.useFakeTimers()
+    h.client.channel('other')
+    await vi.advanceTimersByTimeAsync(0)
+    expect(h.change).toHaveBeenCalledOnce()
+    h.streams[0]?.close()
+    await vi.advanceTimersByTimeAsync(999)
+    expect(h.changeSignals[0]?.aborted).toBe(true)
+    expect(h.opens).toHaveBeenCalledOnce()
+    expect(h.client.stats().subscriptionFallbacks).toBe(0)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(h.ready).toHaveBeenCalledTimes(2)
+  } finally {
+    h.client.close()
+    vi.useRealTimers()
+  }
+})
+
+it('aborts an outstanding change immediately when the client closes', async () => {
+  const h = harness(() => new Promise<Response>(() => {}))
+  try {
+    await vi.waitFor(() => expect(h.ready).toHaveBeenCalledOnce())
+    h.client.channel('other')
+    await vi.waitFor(() => expect(h.change).toHaveBeenCalledOnce())
+    h.client.close()
+    expect(h.changeSignals[0]?.aborted).toBe(true)
+  } finally {
+    h.client.close()
+  }
+})
+
+it('waits half of a short lease and stops renewing an unchanged deadline', async () => {
+  const now = Math.floor(Date.now() / 1000)
+  const authorizer = vi.fn(async () => ({ token: 'grant', expires_at: now + 60 }))
+  const h = harness(({ topics }) => applied(topics, null, [], now + 4), {
+    authorizer, tokenRefreshMarginSeconds: 10,
+  })
+  try {
+    await vi.waitFor(() => expect(h.ready).toHaveBeenCalledOnce())
+    vi.useFakeTimers()
+    vi.setSystemTime(now * 1000)
+    h.client.private('orders')
+    await vi.advanceTimersByTimeAsync(1999)
+    expect(h.change).toHaveBeenCalledOnce()
+    await vi.advanceTimersByTimeAsync(1)
+    expect(h.change).toHaveBeenCalledTimes(2)
+    await vi.advanceTimersByTimeAsync(1500)
+    expect(h.change).toHaveBeenCalledTimes(2)
+  } finally {
+    h.client.close()
+    vi.useRealTimers()
+  }
+})
+
+it('clears renewal when a stream drops', async () => {
+  const now = Math.floor(Date.now() / 1000)
+  const h = harness(({ topics }) => applied(topics, null, [], now + 4), {
+    authorizer: async () => ({ token: 'grant', expires_at: now + 60 }),
+    retryMs: 20_000, retryJitter: 0,
+  })
+  try {
+    await vi.waitFor(() => expect(h.ready).toHaveBeenCalledOnce())
+    vi.useFakeTimers()
+    vi.setSystemTime(now * 1000)
+    h.client.private('orders')
+    await vi.advanceTimersByTimeAsync(0)
+    expect(vi.getTimerCount()).toBe(1)
+    h.streams[0]?.close()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(vi.getTimerCount()).toBe(1)
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(h.change).toHaveBeenCalledOnce()
+    expect(h.opens).toHaveBeenCalledOnce()
+  } finally {
+    h.client.close()
+    vi.useRealTimers()
+  }
+})
+
+it('schedules renewal on initial attachment and keeps a still-valid grant when refresh returns none', async () => {
+  const now = Math.floor(Date.now() / 1000)
+  const authorizer = vi.fn()
+    .mockResolvedValueOnce({ token: 'grant', expires_at: now + 10 })
+    .mockResolvedValueOnce([])
+  vi.useFakeTimers()
+  vi.setSystemTime(now * 1000)
+  const h = harness(({ topics }) => applied(topics, null, [], now + 10), { authorizer })
+  try {
+    h.client.private('orders')
+    await vi.advanceTimersByTimeAsync(4999)
+    expect(h.ready).toHaveBeenCalledOnce()
+    expect(h.change).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(1)
+    expect(h.change).toHaveBeenCalledExactlyOnceWith({
+      rev: 1, topics: ['news', 'private-orders'], tokens: ['grant'],
+    })
+  } finally {
+    h.client.close()
+    vi.useRealTimers()
+  }
+})
+
+it('clamps the renewal timeout to the maximum supported delay', async () => {
+  const now = Math.floor(Date.now() / 1000)
+  const expiry = now + 3_000_000
+  vi.useFakeTimers()
+  vi.setSystemTime(now * 1000)
+  const timer = vi.spyOn(globalThis, 'setTimeout')
+  const h = harness(({ topics }) => applied(topics, null, [], expiry), {
+    authorizer: async () => ({ token: 'grant', expires_at: expiry }),
+  })
+  try {
+    h.client.private('orders')
+    await vi.advanceTimersByTimeAsync(0)
+    expect(h.ready).toHaveBeenCalledOnce()
+    expect(timer).toHaveBeenCalledWith(expect.any(Function), 2 ** 31 - 1)
+  } finally {
+    h.client.close()
+    timer.mockRestore()
+    vi.useRealTimers()
+  }
+})
+
+it('does not confirm a denied topic even if the reply also lists it as active', async () => {
+  const h = harness(({ topics }) => applied(topics, null, ['private-orders']), {
+    authorizer: async () => ({ token: 'grant', expires_at: Date.now() / 1000 + 60 }),
+  })
+  try {
+    await vi.waitFor(() => expect(h.ready).toHaveBeenCalledOnce())
+    const attached = vi.fn()
+    const denied = vi.fn()
+    h.client.private('orders').error(denied).onAttached(attached)
+    await vi.waitFor(() => expect(denied).toHaveBeenCalledExactlyOnceWith(403))
+    expect(attached).not.toHaveBeenCalled()
+  } finally {
+    h.client.close()
+  }
+})
+
+it('keeps attempting live changes after repeated 404s and after a success between failures', async () => {
+  const h = harness(({ topics }) => applied(topics))
+  h.change.mockResolvedValueOnce(new Response(null, { status: 404 }))
+    .mockResolvedValueOnce(new Response(null, { status: 404 }))
+    .mockRejectedValueOnce(new TypeError('offline'))
+    .mockImplementationOnce(({ topics }) => applied(topics))
+    .mockRejectedValueOnce(new TypeError('offline'))
+  try {
+    await vi.waitFor(() => expect(h.ready).toHaveBeenCalledOnce())
+    for (const [index, topic] of ['one', 'two', 'three'].entries()) {
+      h.client.channel(topic)
+      await vi.waitFor(() => expect(h.ready).toHaveBeenCalledTimes(index + 2))
+    }
+    const attached = vi.fn()
+    h.client.channel('four').onAttached(attached)
+    await vi.waitFor(() => expect(attached).toHaveBeenCalledOnce())
+    h.client.channel('five')
+    await vi.waitFor(() => expect(h.ready).toHaveBeenCalledTimes(5))
+    const final = vi.fn()
+    h.client.channel('six').onAttached(final)
+    await vi.waitFor(() => expect(final).toHaveBeenCalledOnce())
+    expect(h.change).toHaveBeenCalledTimes(6)
+  } finally {
+    h.client.close()
+  }
+})
+
+it('applies a public join even when renewing a private grant is blocked', async () => {
+  const now = Math.floor(Date.now() / 1000)
+  const authorizer = vi.fn()
+    .mockResolvedValueOnce({ token: 'grant', expires_at: now + 60 })
+    .mockImplementation(() => new Promise<never>(() => {}))
+  const h = harness(({ topics }) => applied(topics, null, [], now + 10), { authorizer })
+  try {
+    await vi.waitFor(() => expect(h.ready).toHaveBeenCalledOnce())
+    vi.useFakeTimers()
+    vi.setSystemTime(now * 1000)
+    h.client.private('orders')
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(authorizer).toHaveBeenCalledTimes(2)
+    const attached = vi.fn()
+    h.client.channel('other').onAttached(attached)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(attached).toHaveBeenCalledOnce()
+    expect(h.change).toHaveBeenLastCalledWith({ rev: 2, topics: ['news', 'private-orders', 'other'], tokens: [] })
+  } finally {
+    h.client.close()
+    vi.useRealTimers()
+  }
+})
+
+it('preserves the cursor barrier when an alias replaces an unconfirmed channel', async () => {
+  const h = harness(({ topics }) => applied(topics, '2-0'), {
+    authorizer: async () => ({ token: 'grant', expires_at: Date.now() / 1000 + 60 }),
+  })
+  try {
+    await vi.waitFor(() => expect(h.ready).toHaveBeenCalledOnce())
+    vi.useFakeTimers()
+    h.client.channel('private-orders')
+    await vi.advanceTimersByTimeAsync(0)
+    expect(h.change).toHaveBeenCalledOnce()
+    const attached = vi.fn()
+    h.client.private('orders').onAttached(attached)
+    h.client.leaveSubscription('private-orders', false)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(h.change).toHaveBeenCalledOnce()
+    expect(attached).not.toHaveBeenCalled()
+    h.frame('murmur.heartbeat', {}, '2-0')
+    await vi.advanceTimersByTimeAsync(0)
+    expect(attached).toHaveBeenCalledOnce()
+  } finally {
+    h.client.close()
+    vi.useRealTimers()
+  }
+})
+
+it('drops a pending confirmation if the server subsequently denies the topic', async () => {
+  const h = harness(({ topics }) => applied(topics, '2-0'), {
+    authorizer: async () => ({ token: 'grant', expires_at: Date.now() / 1000 + 60 }),
+  })
+  try {
+    await vi.waitFor(() => expect(h.ready).toHaveBeenCalledOnce())
+    vi.useFakeTimers()
+    const attached = vi.fn()
+    const denied = vi.fn()
+    h.client.private('orders').error(denied).onAttached(attached)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(h.change).toHaveBeenCalledOnce()
+    h.change.mockImplementation(() => applied(['news', 'other'], '2-0', ['private-orders']))
+    h.client.channel('other')
+    await vi.advanceTimersByTimeAsync(0)
+    expect(denied).toHaveBeenCalledExactlyOnceWith(403)
+    h.frame('murmur.heartbeat', {}, '2-0')
+    await vi.advanceTimersByTimeAsync(0)
+    expect(attached).not.toHaveBeenCalled()
+  } finally {
+    h.client.close()
+    vi.useRealTimers()
   }
 })

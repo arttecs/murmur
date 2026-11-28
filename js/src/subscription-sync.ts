@@ -35,6 +35,8 @@ export type ChangeOutcome =
     kind: 'reconnect'
     /** Whether the endpoint rejected the request origin. */
     originRejected?: true
+    /** Whether the request failed at the network or timed out. */
+    transportFailed?: true
   }
 
 /** Configures the control request. */
@@ -99,6 +101,7 @@ export class SubscriptionSync {
   /** Sends one change and classifies the response, including timeout and cancellation. */
   public async send(topics: string[], tokens: string[], signal: AbortSignal): Promise<ChangeOutcome> {
     const reconnect = { kind: 'reconnect' } as const
+    const transportFailure = { kind: 'reconnect', transportFailed: true } as const
     if (!this.control || signal.aborted) return reconnect
 
     const controller = new AbortController()
@@ -111,7 +114,7 @@ export class SubscriptionSync {
       url.pathname = url.pathname.replace(/\/$/, '') + '/subscriptions'
       for (const field of ['topics', 'token', 'connection', 'lastEventId', 'fresh']) url.searchParams.delete(field)
       const cancelled = new Promise<ChangeOutcome>(resolve => {
-        controller.signal.addEventListener('abort', () => resolve(reconnect), { once: true })
+        controller.signal.addEventListener('abort', () => resolve(signal.aborted ? reconnect : transportFailure), { once: true })
       })
       const fetch = this.options.fetch
       const result = fetch(url.href, {
@@ -128,7 +131,7 @@ export class SubscriptionSync {
       }
       return outcome
     } catch {
-      return reconnect
+      return signal.aborted ? reconnect : transportFailure
     } finally {
       clearTimeout(timer)
       signal.removeEventListener('abort', abort)
@@ -146,12 +149,19 @@ export class SubscriptionSync {
       if (response.status === 422) return { kind: 'invalid_token' }
       if (response.status === 429) {
         const delay = retryAfterDelay(response.headers.get('Retry-After'))
-        return { kind: 'retry', delayMs: Number.isFinite(delay) && delay > 0 ? delay : 1000 }
+        return { kind: 'retry', delayMs: delay > 0 ? Math.min(delay, 60_000) : 1000 }
       }
       return { kind: 'reconnect' }
     }
 
-    const reply = await this.readReply(response, signal)
+    const json = await this.readReply(response, signal)
+    if (json === undefined) return { kind: 'reconnect' }
+    let reply: unknown
+    try {
+      reply = JSON.parse(json)
+    } catch {
+      return { kind: 'reconnect' }
+    }
     if (reply === null || typeof reply !== 'object') return { kind: 'reconnect' }
     const body = reply as Record<string, unknown>
     if (response.status === 403 && body.error === 'origin_not_allowed') {
@@ -169,8 +179,8 @@ export class SubscriptionSync {
     return { kind: 'reconnect' }
   }
 
-  /** Decodes the response while allowing cancellation even with an injected fetch. */
-  private async readReply(response: Response, signal: AbortSignal): Promise<unknown> {
+  /** Reads the bounded reply while allowing cancellation even with an injected fetch. */
+  private async readReply(response: Response, signal: AbortSignal): Promise<string | undefined> {
     const reader = response.body?.getReader()
     if (!reader) return undefined
     const cancel = () => { void reader.cancel().catch(() => {}) }
@@ -178,9 +188,15 @@ export class SubscriptionSync {
     try {
       const decoder = new TextDecoder()
       let json = ''
+      let bytes = 0
       while (!signal.aborted) {
         const { done, value } = await reader.read()
-        if (done) return signal.aborted ? undefined : JSON.parse(json + decoder.decode())
+        if (done) return signal.aborted ? undefined : json + decoder.decode()
+        bytes += value.byteLength
+        if (bytes > 64 * 1024) {
+          cancel()
+          return undefined
+        }
         json += decoder.decode(value, { stream: true })
       }
     } finally {

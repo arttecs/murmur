@@ -1,6 +1,14 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import { Murmur } from '../src/client.js'
 
+/** Allows a test to start with the transport selected by an earlier fallback. */
+class EventSourceFirst extends Murmur {
+  /** Selects EventSource without pinning it. */
+  public startOnEventSource(): void {
+    this.nextTransport = 'eventsource'
+  }
+}
+
 afterEach(() => vi.unstubAllGlobals())
 
 it('uses POST in auto mode and sends large private tokens in the body', async () => {
@@ -391,6 +399,7 @@ it('falls back when opening a replacement fetch source throws synchronously', as
 })
 
 it('reports the URL budget immediately after a legacy response with oversized tokens', async () => {
+  vi.useFakeTimers()
   vi.stubGlobal('EventSource', vi.fn())
   const streamFetch = vi.fn(async () => new Response(null, { status: 404 }))
   const client = new Murmur({
@@ -403,34 +412,43 @@ it('reports the URL budget immediately after a legacy response with oversized to
   client.onConnectionPreparation(preparation)
   try {
     client.private('large')
-    await vi.waitFor(() => expect(error).toHaveBeenCalledOnce())
+    await vi.advanceTimersByTimeAsync(0)
+    expect(error).toHaveBeenCalledOnce()
     expect(preparation).toHaveBeenLastCalledWith('failed')
+    expect(streamFetch).toHaveBeenCalledOnce()
+    await vi.advanceTimersByTimeAsync(60_000)
     expect(streamFetch).toHaveBeenCalledOnce()
   } finally {
     client.close()
+    vi.useRealTimers()
   }
 })
 
 it.each(['fetch', 'eventsource'])('allows one immediate switch starting from %s', async first => {
   vi.useFakeTimers()
-  const streamFetch = vi.fn<typeof fetch>().mockRejectedValue(new TypeError('offline'))
+  const order: string[] = []
+  const streamFetch = vi.fn<typeof fetch>().mockImplementation(async () => {
+    order.push('fetch')
+    throw new TypeError('offline')
+  })
   const fallback = vi.fn(function () {
+    order.push('eventsource')
     const source = Object.assign(new EventTarget(), { close() {} })
     if (fallback.mock.calls.length < 4) Promise.resolve().then(() => source.dispatchEvent(new Event('error')))
     return source
   })
   vi.stubGlobal('EventSource', fallback)
-  const client = new Murmur({ url: 'https://example.test/sse', streamFetch, retryMs: 30_000, retryJitter: 0 })
+  const client = new EventSourceFirst({ url: 'https://example.test/sse', streamFetch, retryMs: 30_000, retryJitter: 0 })
   const disconnected = vi.fn()
   client.on('disconnected', disconnected)
   try {
+    if (first === 'eventsource') client.startOnEventSource()
     client.channel('news')
-    if (first === 'eventsource') await vi.advanceTimersByTimeAsync(30_000)
-    const before = first === 'fetch' ? 1 : 2
     await vi.advanceTimersByTimeAsync(100)
-    expect(streamFetch).toHaveBeenCalledTimes(before)
-    expect(fallback).toHaveBeenCalledTimes(before)
-    expect(disconnected).toHaveBeenCalledTimes(before)
+    expect(streamFetch).toHaveBeenCalledOnce()
+    expect(fallback).toHaveBeenCalledOnce()
+    expect(disconnected).toHaveBeenCalledOnce()
+    expect(order).toEqual(first === 'fetch' ? ['fetch', 'eventsource'] : ['eventsource', 'fetch'])
   } finally {
     client.close()
     vi.useRealTimers()
@@ -466,5 +484,24 @@ it('clears promotion after fetch opens successfully', async () => {
     expect(fallback).toHaveBeenCalledOnce()
   } finally {
     client.close()
+  }
+})
+
+it('backs off after a fetch opening error when the selected EventSource URL is too long', async () => {
+  vi.useFakeTimers()
+  vi.stubGlobal('EventSource', vi.fn())
+  const streamFetch = vi.fn<typeof fetch>().mockRejectedValue(new TypeError('offline'))
+  const client = new EventSourceFirst({
+    url: 'https://example.test/sse', streamFetch, retryMs: 30_000, retryJitter: 0,
+    authorizer: async () => ({ token: 'x'.repeat(7000), expires_at: Date.now() / 1000 + 3600 }),
+  })
+  try {
+    client.startOnEventSource()
+    client.private('news')
+    await vi.advanceTimersByTimeAsync(100)
+    expect(streamFetch).toHaveBeenCalledOnce()
+  } finally {
+    client.close()
+    vi.useRealTimers()
   }
 })

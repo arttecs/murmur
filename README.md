@@ -16,7 +16,7 @@ Murmur is a ReactPHP Server-Sent Events (SSE) server with a Laravel bridge. An S
 
 - **[No held workers.](https://murmur.arttecs.com/docs/)** Subscriptions live in one event-loop process; PHP-FPM and Octane workers stay free.
 - **[Laravel broadcasting.](https://murmur.arttecs.com/docs/broadcasting/)** A `murmur` broadcaster, private channels authorized by Laravel's own `/broadcasting/auth`, `toOthers()`, and a [Laravel Echo connector](https://murmur.arttecs.com/docs/laravel-echo/).
-- **Live channel changes.** Join and leave channels on an open connection, and renew private channel tokens without reconnecting.
+- **[Live channel changes.](https://murmur.arttecs.com/docs/wire-protocol/)** Join and leave channels on an open connection, and renew private channel tokens without reconnecting.
 - **[Replay on reconnect.](https://murmur.arttecs.com/docs/wire-protocol/#replay)** Clients resume from their last event ID, and are told when history was lost.
 - **[Scales out.](https://murmur.arttecs.com/docs/redis/)** Redis Streams share events and history across any number of Murmur nodes.
 - **[Closed by default.](https://murmur.arttecs.com/docs/security/)** Signed publishing, an empty origin allowlist, no metrics route, and optional features off until enabled.

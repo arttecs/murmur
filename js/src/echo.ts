@@ -388,7 +388,7 @@ export class MurmurConnector {
   protected track(name: string, channel: MurmurEchoChannel): void {
     if (this.active) {
       this.channels[name] = channel
-      this.setStatus('connecting')
+      if (!this.client.stats().connected) this.setStatus('connecting')
     } else {
       channel.detach()
     }
