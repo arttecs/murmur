@@ -20,13 +20,15 @@ class HeldConnection extends Connection
 {
     public readonly string $handle;
 
-    /** @var list<callable(): bool> */
+    /** @var array<string, callable(): bool> */
     private array $presenceQueue = [];
 
     /** @var array<string, int> */
     private array $presenceCounts = [];
 
     private bool $announcedAttachment = false;
+
+    private bool $flushingPresence = false;
 
     /** Start counting presence transitions actually written for this topic. */
     public function samplePresence(string $topic): void
@@ -46,6 +48,12 @@ class HeldConnection extends Connection
         unset($this->presenceCounts[$topic]);
     }
 
+    /** Remove a queued snapshot or failure for a dropped topic. */
+    public function discardPresence(string $topic): void
+    {
+        unset($this->presenceQueue[$topic], $this->presenceCounts[$topic]);
+    }
+
     /** Get the largest presence frame this connection can send. */
     public function presenceChunkBytes(): int
     {
@@ -53,10 +61,10 @@ class HeldConnection extends Connection
     }
 
     /** Queue a frame producer to resume after attachment and writable drain. */
-    public function queuePresence(callable $produce): void
+    public function queuePresence(string $topic, callable $produce): void
     {
         if (! $this->isClosed()) {
-            $this->presenceQueue[] = $produce;
+            $this->presenceQueue[$topic] = $produce;
             $this->flushPresence();
         }
     }
@@ -64,10 +72,20 @@ class HeldConnection extends Connection
     /** Write queued chunks while the connection can accept them. */
     protected function flushPresence(): void
     {
-        while ($this->announcedAttachment && ! $this->isClosed() && $this->bufferedBytes < $this->maxBufferBytes / 2 && $this->presenceQueue !== []) {
-            if ($this->presenceQueue[0]()) {
-                array_shift($this->presenceQueue);
+        if ($this->flushingPresence) {
+            return;
+        }
+
+        $this->flushingPresence = true;
+        try {
+            while ($this->announcedAttachment && ! $this->isClosed() && $this->bufferedBytes < $this->maxBufferBytes / 2 && ($topic = array_key_first($this->presenceQueue)) !== null) {
+                $produce = $this->presenceQueue[$topic];
+                if ($produce() && ($this->presenceQueue[$topic] ?? null) === $produce) {
+                    unset($this->presenceQueue[$topic]);
+                }
             }
+        } finally {
+            $this->flushingPresence = false;
         }
     }
 

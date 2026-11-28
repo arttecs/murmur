@@ -1,7 +1,10 @@
 <?php
 
+use Arttecs\Murmur\Server\Auth\Grant;
 use Arttecs\Murmur\Server\Auth\Member;
 use Arttecs\Murmur\Server\Auth\TokenIssuer;
+use Arttecs\Murmur\Server\Auth\TokenVerifier;
+use Arttecs\Murmur\Server\Event;
 use Arttecs\Murmur\Server\EventId;
 use Arttecs\Murmur\Server\Log\MemoryEventLog;
 use Arttecs\Murmur\Server\Log\RedisEventLog;
@@ -10,9 +13,13 @@ use Arttecs\Murmur\Server\Presence\RedisPresenceKeys;
 use Arttecs\Murmur\Server\Presence\RedisPresenceStore;
 use Arttecs\Murmur\Server\Relay\RedisSubscriptionRelay;
 use Arttecs\Murmur\Server\Server;
+use Arttecs\Murmur\Tests\Support\CallbackSubscriptionAuthorizer;
+use Arttecs\Murmur\Tests\Support\ManualPresenceLoop;
 use Arttecs\Murmur\Tests\Support\ServerHarness;
+use Arttecs\Murmur\Tests\Support\SlowReplayLog;
 use Arttecs\Murmur\Tests\Support\SseReader;
 use Clue\React\Redis\Factory;
+use React\EventLoop\Loop;
 use React\Http\Browser;
 use React\Promise\Deferred;
 use React\Promise\PromiseInterface;
@@ -93,7 +100,8 @@ it('logs one join and leave for duplicate connections, and enforces the distinct
 });
 
 it('lets a reconnect reuse membership during grace and logs the departure on expiry', function () {
-    $h = ServerHarness::start(['presenceLeaveGraceSeconds' => 0.2]);
+    $loop = new ManualPresenceLoop(Loop::get(), 60.0);
+    $h = ServerHarness::start(['presenceLeaveGraceSeconds' => 60], loop: $loop);
     $observer = openPresence($h, 'observer');
     presenceFrame($observer, 'members');
     presenceFrame($observer, 'joined');
@@ -106,6 +114,10 @@ it('lets a reconnect reuse membership during grace and logs the departure on exp
     $second = openPresence($h, 'a');
     expect(json_decode(presenceFrame($second, 'members')['data'], true)['position'])->toBe($position);
     $second->close();
+    $h->pollHealth(1);
+    expect($loop->pendingTimers())->toBe(2);
+    $loop->fire();
+    $loop->fire();
 
     $departure = $observer->next();
     expect($departure['event'])->toBe('murmur.presence.left')
@@ -164,6 +176,8 @@ it('removes an entry when its pending join resolves after the topic was dropped'
     $pending->next();
     $control = json_decode($pending->next()['data'], true)['control'];
     $pending->attached();
+    $h->publish('news', 'independent');
+    expect($pending->next()['event'])->toBe('independent');
 
     if ($close) {
         $pending->close();
@@ -322,7 +336,7 @@ it('uses the new credential when a removed topic is added for a different member
     $h = ServerHarness::start(['presenceLeaveGraceSeconds' => 5]);
     $issuer = new TokenIssuer('test-secret-with-at-least-32-bytes');
     $a = $issuer->issue(['presence-room'], 60, ['id' => 'a']);
-    $b = $issuer->issue(['presence-room'], 60, ['id' => 'b']);
+    $b = $issuer->issue(['presence-room'], 120, ['id' => 'b']);
     $reader = SseReader::open($h->url("/sse?topics=news,presence-room&token={$a}"));
     $reader->next();
     $control = json_decode($reader->next()['data'], true)['control'];
@@ -335,8 +349,67 @@ it('uses the new credential when a removed topic is added for a different member
         json_encode($body, JSON_THROW_ON_ERROR),
     ));
 
-    $change(['rev' => 1, 'topics' => ['news', 'presence-room'], 'tokens' => [$b]]);
+    $response = json_decode((string) $change(['rev' => 1, 'topics' => ['news', 'presence-room'], 'tokens' => [$b]])->getBody(), true);
+    expect($response['denied'])->toBe(['presence-room']);
+    expect($response['expires_at'])->toBe((new TokenVerifier('test-secret-with-at-least-32-bytes'))->verify($a)->expiresAt);
     $change(['rev' => 2, 'topics' => ['news']]);
     $change(['rev' => 3, 'topics' => ['news', 'presence-room'], 'tokens' => [$b]]);
     expect(array_column(json_decode(presenceFrame($reader, 'members')['data'], true)['members'], 'id'))->toBe(['b']);
 });
+
+it('refreshes the member snapshot after a live log gap', function () {
+    $log = new class extends MemoryEventLog
+    {
+        private Closure $gap;
+
+        public function onGap(callable $listener): void
+        {
+            $this->gap = $listener(...);
+        }
+
+        public function loseHistory(): void
+        {
+            ($this->gap)();
+        }
+    };
+    $h = ServerHarness::start(log: $log);
+    $reader = openPresence($h, 'member');
+    $first = json_decode(presenceFrame($reader, 'members')['data'], true);
+    $log->append(new Event('news', 'updated'));
+    $log->loseHistory();
+    $refresh = json_decode(presenceFrame($reader, 'members')['data'], true);
+    expect($refresh['members'])->toBe($first['members']);
+    expect($refresh['position'])->not->toBe($first['position']);
+});
+
+it('denies signed presence on a custom log without a presence store', function () {
+    $h = ServerHarness::start(log: new SlowReplayLog(0));
+    $token = (new TokenIssuer('test-secret-with-at-least-32-bytes'))->issue(['presence-room'], 60, ['id' => 'member']);
+    expect(SseReader::open($h->url('/sse?topics=presence-room&token='.$token))->status())->toBe(403);
+
+    SseReader::open($h->url('/sse?topics=news'))->start(onConnected: function (array $frame): void {
+        expect(json_decode($frame['data'], true)['capabilities'])->not->toContain('presence');
+    });
+});
+
+it('strips a member returned by a custom authorizer for a null token', function () {
+    $h = ServerHarness::start(authorizer: new CallbackSubscriptionAuthorizer(
+        fn () => \React\Promise\resolve(new Grant(['presence-room'], time() + 60, new Member('member'))),
+    ));
+    expect(SseReader::open($h->url('/sse?topics=presence-room'))->status())->toBe(403);
+});
+
+it('denies a live presence change without member coverage', function (array $topics, ?array $member) {
+    $h = ServerHarness::start();
+    $token = (new TokenIssuer('test-secret-with-at-least-32-bytes'))->issue($topics, 60, $member);
+    $reader = SseReader::open($h->url('/sse?topics=news'));
+    $reader->next();
+    $control = json_decode($reader->next()['data'], true)['control'];
+    $reader->attached();
+    $reply = await((new Browser)->post(
+        $h->url('/sse/subscriptions'),
+        ['Authorization' => 'Bearer '.$control],
+        json_encode(['rev' => 1, 'topics' => ['news', 'presence-room'], 'tokens' => [$token]], JSON_THROW_ON_ERROR),
+    ));
+    expect(json_decode((string) $reply->getBody(), true)['denied'])->toBe(['presence-room']);
+})->with([[['presence-room'], null], [['presence-other'], ['id' => 'member']]]);

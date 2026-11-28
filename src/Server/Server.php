@@ -167,6 +167,7 @@ class Server
     /**
      * Create a server with an event log and optional server integrations.
      *
+     * @param  ?Closure  $makePresenceStore  Internal integration hook for an alternate presence store.
      * @param  ?SubscriptionRelay  $relay  Cross-node subscription transport.
      */
     public function __construct(

@@ -13,6 +13,7 @@ use Arttecs\Murmur\Server\Metrics;
 use Arttecs\Murmur\Server\Server;
 use Arttecs\Murmur\Server\ServerConfig;
 use Psr\Http\Message\ResponseInterface;
+use React\EventLoop\LoopInterface;
 use React\Http\Browser;
 use React\Promise\PromiseInterface;
 use React\Socket\ConnectionInterface;
@@ -50,7 +51,7 @@ class ServerHarness
      * @param  array<string, mixed>  $overrides
      * @param  ?SubscriptionRelay  $relay  Cross-node subscription transport.
      */
-    public static function start(array $overrides = [], ?EventLog $log = null, ?SubscriptionAuthorizer $authorizer = null, ?LifecycleRecorder $lifecycle = null, ?SubscriptionRelay $relay = null, ?\Closure $makePresenceStore = null): ServerHarness
+    public static function start(array $overrides = [], ?EventLog $log = null, ?SubscriptionAuthorizer $authorizer = null, ?LifecycleRecorder $lifecycle = null, ?SubscriptionRelay $relay = null, ?\Closure $makePresenceStore = null, ?LoopInterface $loop = null): ServerHarness
     {
         $config = new ServerConfig(...$overrides + [
             'secret' => 'test-secret-with-at-least-32-bytes',
@@ -59,7 +60,7 @@ class ServerHarness
         ]);
 
         $log ??= new MemoryEventLog;
-        $server = new Server($config, $log, authorizer: $authorizer, lifecycle: $lifecycle, relay: $relay, makePresenceStore: $makePresenceStore);
+        $server = new Server($config, $log, $loop, authorizer: $authorizer, lifecycle: $lifecycle, relay: $relay, makePresenceStore: $makePresenceStore);
         await($server->listen());
 
         return self::$running[] = new self($server, $config, $log);

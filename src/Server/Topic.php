@@ -25,11 +25,13 @@ class Topic
         return str_starts_with($name, 'private-');
     }
 
+    /** Determine whether a topic carries member presence. */
     public static function isPresence(string $name): bool
     {
         return str_starts_with($name, 'presence-');
     }
 
+    /** Determine whether a topic requires a subscription token. */
     public static function requiresToken(string $name): bool
     {
         return static::isPrivate($name) || static::isPresence($name);

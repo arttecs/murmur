@@ -123,7 +123,6 @@ it('delivers the next memory event even when the cursor is ahead of the log', fu
     $tail = $empty ? null : $log->append(new Event('news', 'old'))->id;
     $cursor = new EventId(999999999999999999, 0);
     $connection = new HeldConnection($this->stream, cursor: $cursor);
-    $store->join('presence-room', 'node.'.$connection->handle, new Member('observer'));
     $log->subscribe($connection->sendEvent(...));
 
     $replay = React\Async\await($log->since($cursor, ['news'], 1000));
@@ -233,3 +232,55 @@ it('caps the transition count for a snapshot blocked on drain', function (int $t
     expect($last)->not->toHaveKey('more');
     $tracker->close();
 })->with([512, 513]);
+
+it('streams several large snapshots through the chunk budget without disconnecting', function () {
+    $log = new MemoryEventLog;
+    $store = new MemoryPresenceStore($log, 100);
+    $tracker = new PresenceTracker($store, Loop::get(), 'node', 0, 2048, new Metrics);
+    $connection = new class($this->stream, 65536) extends HeldConnection
+    {
+        public function sendImmediately(string $frame): void
+        {
+            parent::sendImmediately($frame);
+            if (str_starts_with($frame, 'event: murmur.presence.members')) {
+                $this->bufferedBytes += strlen($frame);
+            }
+        }
+    };
+    $topics = [];
+    $members = [];
+    for ($i = 0; $i < 6; $i++) {
+        $topic = 'presence-room-'.$i;
+        $topics[] = $topic;
+        $members[$topic] = new Member('owner');
+        for ($j = 0; $j < 99; $j++) {
+            $store->join($topic, 'other.'.$j, new Member((string) $j, str_repeat('x', 1950)));
+        }
+    }
+    $tracker->update($connection, $topics, $members);
+    expect($this->frames)->toBe([]);
+    $connection->release();
+    expect(count($this->frames))->toBeLessThan(15);
+    for ($i = 0; $i < 60; $i++) {
+        $this->stream->emit('drain');
+    }
+
+    $assembled = [];
+    $finished = [];
+    foreach (array_slice($this->frames, 1) as $frame) {
+        expect(strlen($frame))->toBeLessThanOrEqual(8192);
+        $snapshot = json_decode(explode("\ndata: ", $frame, 2)[1], true);
+        $topic = $snapshot['topic'];
+        expect($snapshot['part'])->toBe(count($assembled[$topic] ?? []));
+        $assembled[$topic][] = $snapshot['members'];
+        if (! isset($snapshot['more'])) {
+            $finished[] = $topic;
+        }
+    }
+    expect($finished)->toBe($topics);
+    foreach ($assembled as $chunks) {
+        expect(array_merge(...$chunks))->toHaveCount(100);
+    }
+    expect($connection->isClosed())->toBeFalse();
+    $tracker->close();
+});

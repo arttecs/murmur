@@ -8,7 +8,10 @@ use Arttecs\Murmur\Server\Http\HeldConnection;
 use Arttecs\Murmur\Server\Metrics;
 use React\EventLoop\LoopInterface;
 use React\EventLoop\TimerInterface;
+use React\Promise\PromiseInterface;
 use Throwable;
+
+use function React\Promise\resolve;
 
 /**
  * Reconcile connection topic changes with the presence store.
@@ -23,9 +26,11 @@ class PresenceTracker
 
     private bool $closed = false;
 
-    private bool $checking = false;
+    private ?PromiseInterface $checking = null;
 
-    private bool $heartbeatUncertain = false;
+    private bool $reaping = false;
+
+    private ?string $generation = null;
 
     public function __construct(
         private PresenceStore $store,
@@ -36,10 +41,14 @@ class PresenceTracker
         private Metrics $metrics,
     ) {
         if (! $store instanceof MemoryPresenceStore) {
-            $this->heartbeat = $loop->addPeriodicTimer(5, $this->check(...));
+            $this->heartbeat = $loop->addPeriodicTimer(5, function (): void {
+                $this->check()->catch(ErrorReporter::report(...));
+                $this->reap();
+            });
         }
     }
 
+    /** Track presence for the topics currently authorized on the connection. */
     public function update(HeldConnection $connection, array $topics, array $members): void
     {
         $key = spl_object_id($connection);
@@ -81,6 +90,7 @@ class PresenceTracker
         }
     }
 
+    /** Drop memberships for the closing connection. */
     public function detach(HeldConnection $connection, string $reason): void
     {
         foreach ($this->entries[spl_object_id($connection)] ?? [] as $state) {
@@ -95,6 +105,7 @@ class PresenceTracker
         }
     }
 
+    /** Count entries this worker believes are joined. */
     public function count(): int
     {
         $count = 0;
@@ -107,6 +118,7 @@ class PresenceTracker
         return $count;
     }
 
+    /** Stop presence operations and release the store. */
     public function close(): void
     {
         $this->closed = true;
@@ -126,37 +138,59 @@ class PresenceTracker
         $this->store->close()->catch(ErrorReporter::report(...));
     }
 
-    public function check(): void
+    private function checkLease(): PromiseInterface
     {
-        if ($this->closed || $this->checking) {
+        return $this->checking ??= $this->store->heartbeat()->then(function (string $generation): void {
+            $previous = $this->generation;
+            $this->generation = $generation;
+            if (! $this->closed && $previous !== null && $previous !== $generation) {
+                $this->refresh();
+            }
+        });
+    }
+
+    /** Renew the lease and refresh only if the reap generation changed. */
+    public function check(): PromiseInterface
+    {
+        $check = $this->checkLease();
+
+        return $check->finally(function () use ($check): void {
+            if ($this->checking === $check) {
+                $this->checking = null;
+            }
+        });
+    }
+
+    private function reap(): void
+    {
+        if ($this->closed || $this->reaping) {
             return;
         }
 
-        $this->checking = true;
-        $this->store->heartbeat()->then(function (bool $known) {
-            if ($this->closed) {
-                return null;
+        $this->reaping = true;
+        $this->store->reap()->then(function (bool $more): void {
+            $this->reaping = false;
+            if ($more && ! $this->closed) {
+                $this->loop->futureTick($this->reap(...));
             }
+        }, function (Throwable $error): void {
+            $this->reaping = false;
+            ErrorReporter::report($error);
+        });
+    }
 
-            if (! $known || $this->heartbeatUncertain) {
-                $this->heartbeatUncertain = false;
-                foreach ($this->entries as $topics) {
-                    foreach ($topics as $state) {
-                        if ($state->wanted) {
-                            $state->refresh = true;
-                            $this->run($state);
-                        }
-                    }
+    /** Refresh held memberships after losing log history or a Redis lease. */
+    public function refresh(): void
+    {
+        foreach ($this->entries as $topics) {
+            foreach ($topics as $state) {
+                if ($state->wanted) {
+                    $state->refresh = true;
+                    $state->series++;
+                    $this->run($state);
                 }
             }
-
-            return $this->store->reap();
-        }, function (Throwable $error): void {
-            $this->heartbeatUncertain = true;
-            ErrorReporter::report($error);
-        })->catch(ErrorReporter::report(...))->finally(function (): void {
-            $this->checking = false;
-        });
+        }
     }
 
     private function start(HeldConnection $connection, string $topic, Member $member): void
@@ -173,8 +207,9 @@ class PresenceTracker
         }
 
         $state->wanted = false;
+        $state->failure = null;
         $state->series++;
-        $state->connection->forgetPresence($state->topic);
+        $state->connection->discardPresence($state->topic);
         $state->refresh = false;
         $this->cancel($state);
         if ($this->grace === 0.0) {
@@ -231,9 +266,20 @@ class PresenceTracker
         $state->refresh = false;
         $state->series++;
         $state->busy = true;
-        $state->connection->samplePresence($state->topic);
+        $join = function () use ($state): PromiseInterface {
+            if ($this->closed || $state->forgotten || ! $state->wanted) {
+                return resolve(PresenceFailure::Full);
+            }
 
-        $this->store->join($state->topic, $state->entry, $state->member)->then(function (PresenceSnapshot|PresenceFailure $result) use ($state): void {
+            $state->connection->samplePresence($state->topic);
+
+            return $this->store->join($state->topic, $state->entry, $state->member);
+        };
+        $operation = $this->generation === null && ! $this->store instanceof MemoryPresenceStore
+            ? $this->check()->then($join)
+            : $join();
+
+        $operation->then(function (PresenceSnapshot|PresenceFailure $result) use ($state): void {
             if ($result instanceof PresenceSnapshot) {
                 if (! $state->joined && ! $state->forgotten) {
                     $this->metrics->increment('murmur_presence_joins_total');
@@ -263,7 +309,7 @@ class PresenceTracker
         $connection = $state->connection;
         $frames = PresenceFrames::snapshot($state->topic, $result, $connection->presenceChunkBytes());
         $series = ++$state->series;
-        $connection->queuePresence(function () use ($state, $connection, $frames, $series): bool {
+        $connection->queuePresence($state->topic, function () use ($state, $connection, $frames, $series): bool {
             if (! $state->wanted || $state->forgotten || $state->series !== $series) {
                 return true;
             }
@@ -276,30 +322,44 @@ class PresenceTracker
                 return true;
             }
 
-            [$frame, $last] = $frames->current();
-            $connection->sendImmediately($frame);
-            if ($last) {
-                $state->backoff = 0.25;
-                $connection->forgetPresence($state->topic);
+            try {
+                [$frame, $last] = $frames->current();
+                $connection->sendImmediately($frame);
+                if (! $last) {
+                    $frames->next();
+
+                    return false;
+                }
+            } catch (Throwable $error) {
+                ErrorReporter::report($error);
+                $this->failed($state, 'unavailable');
+                $this->retry($state);
 
                 return true;
             }
 
-            $frames->next();
+            $state->failure = null;
+            $state->backoff = 0.25;
+            $connection->forgetPresence($state->topic);
 
-            return false;
+            return true;
         });
     }
 
     private function failed(PresenceEntry $state, string $reason): void
     {
         $this->metrics->increment('murmur_presence_failures_total', labels: ['reason' => $reason]);
+        if ($state->failure === $reason) {
+            return;
+        }
+
+        $state->failure = $reason;
         $this->frame($state, 'failed', ['reason' => $reason]);
     }
 
     private function frame(PresenceEntry $state, string $type, array $data): void
     {
-        $state->connection->queuePresence(function () use ($state, $type, $data): bool {
+        $state->connection->queuePresence($state->topic, function () use ($state, $type, $data): bool {
             if ($state->wanted && ! $state->forgotten) {
                 $state->connection->sendImmediately('event: murmur.presence.'.$type."\ndata: ".json_encode(['topic' => $state->topic] + $data, JSON_THROW_ON_ERROR)."\n\n");
             }
@@ -333,6 +393,7 @@ class PresenceTracker
     private function forget(PresenceEntry $state): void
     {
         $state->forgotten = true;
+        $state->connection->discardPresence($state->topic);
         $this->cancel($state);
         $key = spl_object_id($state->connection);
         unset($this->entries[$key][$state->topic]);

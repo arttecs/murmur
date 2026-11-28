@@ -14,8 +14,8 @@ class PresenceFrames
     /** Limit transitions during a snapshot to half the client's tail. */
     public const SNAPSHOT_TAIL = self::CLIENT_TAIL / 2;
 
-    /** Bound framing, the escaped topic, position, and part number. */
-    public const OVERHEAD = 1400;
+    /** Bound the 200-byte topic after JSON escaping (at most 600 bytes), plus the SSE and JSON metadata. */
+    public const OVERHEAD = 768;
 
     /** Calculate the maximum bytes in one presence frame. */
     public static function chunkBytes(int $buffer): int
