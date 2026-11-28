@@ -459,6 +459,32 @@ it('schedules renewal on initial attachment and keeps a still-valid grant when r
   }
 })
 
+it('keeps an active private topic when a join interrupts reauthorization after 422', async () => {
+  let hang = false
+  const authorizer = vi.fn(async (topics: string[]) => {
+    if (hang) return new Promise<never>(() => {})
+    return topics.map(topic => ({ token: topic + '-t', channels: [topic], expires_at: Date.now() / 1000 + 3600 }))
+  })
+  const h = harness(({ topics }) => applied(topics), { authorizer })
+  try {
+    await vi.waitFor(() => expect(h.ready).toHaveBeenCalledOnce())
+    const orders = vi.fn()
+    h.client.private('orders').onAttached(orders)
+    await vi.waitFor(() => expect(orders).toHaveBeenCalledOnce())
+    h.change.mockImplementationOnce(() => {
+      hang = true
+      return new Response(null, { status: 422 })
+    })
+    h.client.private('two')
+    await vi.waitFor(() => expect(authorizer).toHaveBeenCalledTimes(3))
+    h.client.channel('other')
+    await vi.waitFor(() => expect(h.change.mock.calls.at(-1)?.[0].topics).toContain('other'))
+    expect(h.change.mock.calls.every(([body]) => body.topics.includes('private-orders'))).toBe(true)
+  } finally {
+    h.client.close()
+  }
+})
+
 it('clamps the renewal timeout to the maximum supported delay', async () => {
   const now = Math.floor(Date.now() / 1000)
   const expiry = now + 3_000_000

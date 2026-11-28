@@ -640,6 +640,7 @@ export class Murmur {
     let changed = false
     let retry = false
     let deferred: string[] = []
+    let interruptedActive: string[] = []
     let renewTopics: string[] = []
     let deferRenewal = false
     let renewalAuthorized = false
@@ -659,15 +660,16 @@ export class Murmur {
         }
         const newTopics = privateTopics.filter(topic => refreshed || !this.activeTopics.has(topic))
         const now = Date.now() / 1000
-        const authorizing = newTopics.filter(topic => !deferred.includes(topic) &&
+        const authorizing = newTopics.filter(topic => !deferred.includes(topic) && !interruptedActive.includes(topic) &&
           !(resendGrants && this.cachedTokens.get(topic)?.some(({ expires_at }) => expires_at > now)))
         const renewing = deferRenewal ? [] : renewTopics.filter(topic => privateTopics.includes(topic))
         const authorizingRenewal: string[] = renewalAuthorized ? [] : renewing.filter(topic => !authorizing.includes(topic))
         if (!await this.authorizeLiveChange(authorizing, authorizingRenewal, signal)) {
           const minimumExpiry = Date.now() / 1000 + this.tokenRefreshMarginSeconds
-          deferred = [...new Set([...deferred, ...authorizing.filter(topic =>
+          deferred = [...new Set([...deferred, ...authorizing.filter(topic => !this.activeTopics.has(topic) &&
             !this.cachedTokens.get(topic)?.every(({ expires_at }) => expires_at > minimumExpiry),
           )])]
+          interruptedActive = [...new Set([...interruptedActive, ...authorizing.filter(topic => this.activeTopics.has(topic))])]
           deferRenewal ||= authorizingRenewal.length > 0
           continue
         }
@@ -733,6 +735,7 @@ export class Murmur {
           this.confirmLiveJoins()
           changed = false
           refreshed = false
+          interruptedActive = []
           staleRetried = false
           resendGrants = false
           if (!deferRenewal) renewTopics = []
