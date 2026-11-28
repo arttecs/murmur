@@ -54,7 +54,7 @@ it('sends heartbeats to every connection', function () {
     [$a, $out] = fakeConnection();
     $hub->attach($a, ['news']);
     $hub->heartbeat();
-    expect($out())->toBeFrame::heartbeat();
+    expect($out())->toBe("event: murmur.heartbeat\ndata: {}\n\n");
 });
 
 it('advances an idle connection past dispatched events and still delivers newer events exactly once', function () {
