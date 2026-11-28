@@ -13,6 +13,11 @@ use SensitiveParameter;
 readonly class ServerConfig
 {
     /**
+     * Bound the SSE frame, topic escaping, JSON envelope, and stream position.
+     */
+    private const PRESENCE_SNAPSHOT_OVERHEAD = 1400;
+
+    /**
      * The normalized origins allowed to open a subscription.
      *
      * @var list<string>
@@ -128,7 +133,7 @@ readonly class ServerConfig
             throw new InvalidArgumentException('The presenceMaxMembers and presenceMaxMemberBytes settings must be at least 1 and 64 respectively.');
         }
 
-        if ($presence && ($presenceMaxMembers * ($presenceMaxMemberBytes + 1) + 1400) * 2 >= $maxBufferBytes) {
+        if ($presence && ($presenceMaxMembers * ($presenceMaxMemberBytes + 1) + self::PRESENCE_SNAPSHOT_OVERHEAD) * 2 >= $maxBufferBytes) {
             throw new InvalidArgumentException('The presenceMaxMembers and presenceMaxMemberBytes settings must fit a presence snapshot in less than half of maxBufferBytes.');
         }
 
