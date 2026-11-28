@@ -37,6 +37,10 @@ class RedisPublisher implements Publisher, PublishesToManyTopics
      */
     public function publish(Event $event): void
     {
+        if (! Event::isPublishableName($event->name)) {
+            throw new PublishFailed('The event name is reserved or invalid.');
+        }
+
         try {
             $data = $this->encodeData($event->data);
 
@@ -72,6 +76,10 @@ class RedisPublisher implements Publisher, PublishesToManyTopics
      */
     public function publishToTopics(array $topics, string $name, mixed $data = null, ?string $except = null): void
     {
+        if (! Event::isPublishableName($name)) {
+            throw new PublishFailed('The event name is reserved or invalid.');
+        }
+
         try {
             $data = $this->encodeData($data);
             $connection = $this->redis->connection($this->connection);

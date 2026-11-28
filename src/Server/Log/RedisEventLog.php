@@ -7,6 +7,7 @@ use Arttecs\Murmur\Server\ErrorReporter;
 use Arttecs\Murmur\Server\Event;
 use Arttecs\Murmur\Server\EventId;
 use Arttecs\Murmur\Server\Replay;
+use Arttecs\Murmur\Server\Topic;
 use Clue\React\Redis\Client;
 use Clue\React\Redis\Factory;
 use Clue\Redis\Protocol\Model\ErrorReply;
@@ -116,6 +117,7 @@ class RedisEventLog implements EventLog
         protected int $maxPayloadBytes = 65536,
         protected float $queryTimeoutSeconds = 5.0,
         protected int $blockMs = 5000,
+        protected int $presenceMaxMemberBytes = 2048,
     ) {
         if ($maxLength < 1) {
             throw new InvalidArgumentException('The event log capacity must be at least 1.');
@@ -519,7 +521,10 @@ class RedisEventLog implements EventLog
             $values[$fields[$offset]] = $fields[$offset + 1];
         }
 
-        if ($id === null || ! isset($values['topic'], $values['name'], $values['data']) || strlen($values['data']) > $this->maxPayloadBytes || ! Event::isPublishableName($values['name'])) {
+        $presence = in_array($values['name'] ?? null, ['murmur.presence.joined', 'murmur.presence.left'], true);
+        if ($id === null || ! isset($values['topic'], $values['name'], $values['data'])
+            || strlen($values['data']) > ($presence ? max(800, $this->presenceMaxMemberBytes) : $this->maxPayloadBytes)
+            || ($presence ? ! Topic::isPresence($values['topic']) : ! Event::isPublishableName($values['name']))) {
             return null;
         }
 
