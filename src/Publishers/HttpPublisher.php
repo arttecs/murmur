@@ -7,6 +7,7 @@ use Arttecs\Murmur\Contracts\PublishesToManyTopics;
 use Arttecs\Murmur\Exceptions\PublishFailed;
 use Arttecs\Murmur\Server\Auth\Signature;
 use Arttecs\Murmur\Server\Event;
+use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\Factory;
 use Illuminate\Http\Client\HttpClientException;
 use Illuminate\Http\Client\Response;
@@ -143,6 +144,7 @@ class HttpPublisher implements Publisher, PublishesToManyTopics
 
             $response = $this->http
                 ->withHeaders([
+                    'X-Murmur-Publish-Timeout' => (string) max(1, (int) floor($this->timeout * 1000)),
                     'X-Murmur-Timestamp' => (string) $timestamp,
                     'X-Murmur-Signature' => Signature::sign($this->secret, $timestamp, $body),
                 ])
@@ -151,6 +153,8 @@ class HttpPublisher implements Publisher, PublishesToManyTopics
                 ->connectTimeout($this->connectTimeout)
                 ->withoutRedirecting()
                 ->post(rtrim($this->publishUrl, '/').'/publish');
+        } catch (ConnectionException $exception) {
+            throw new PublishFailed('The Murmur publish outcome is unknown after a transport failure. Retrying may duplicate the event.', 504, $exception);
         } catch (HttpClientException|JsonException $exception) {
             throw new PublishFailed('The publish request to the Murmur server failed.', 0, $exception);
         }
@@ -165,6 +169,14 @@ class HttpPublisher implements Publisher, PublishesToManyTopics
      */
     protected function assertAccepted(Response $response): void
     {
+        if ($response->status() === 503) {
+            throw new PublishFailed('The Murmur server did not accept the publish (HTTP 503). It is safe to retry.', 503);
+        }
+
+        if ($response->status() === 504) {
+            throw new PublishFailed('The Murmur publish outcome is unknown (HTTP 504). Retrying may duplicate the event.', 504);
+        }
+
         if ($response->status() !== 202) {
             throw new PublishFailed("The Murmur server rejected the publish request with HTTP status {$response->status()}.");
         }
