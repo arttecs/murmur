@@ -20,6 +20,7 @@ use Closure;
 use InvalidArgumentException;
 use Psr\Http\Message\ResponseInterface;
 use Psr\Http\Message\ServerRequestInterface;
+use React\EventLoop\Loop;
 use React\EventLoop\LoopInterface;
 use React\Http\Message\Response;
 use React\Promise\Deferred;
@@ -264,18 +265,22 @@ class SubscriptionChangeHandler
             return resolve($this->countPath('unanswered', $this->notFound()->response($headers), $client));
         }
 
-        $start = hrtime(true) / 1e9;
+        $loop = $this->loop ?? Loop::get();
+        $late = false;
+        $mark = $loop->addTimer($timeout * 0.9, function () use (&$late): void {
+            $late = true;
+        });
 
         return timeout(resolve(null)->then(fn () => $this->relay->send($node, $request, $timeout)), $timeout + 0.01, $this->loop)
             ->catch(fn (Throwable $error) => $error instanceof TimeoutException ? false : null)
-            ->then(function (mixed $reply) use ($node, $handle, $start, $timeout, $headers, $request, $client): ResponseInterface {
+            ->then(function (mixed $reply) use ($node, $handle, $loop, $mark, &$late, $headers, $request, $client): ResponseInterface {
+                $loop->cancelTimer($mark);
                 $verified = is_array($reply) ? $this->envelope->verifyReply($request, $reply) : null;
                 $result = $verified === null ? null : ChangeResult::fromArray($verified);
                 if ($result === null) {
-                    $elapsed = hrtime(true) / 1e9 - $start;
-                    if ($reply === false || $elapsed >= $timeout) {
+                    if ($reply === false || $late) {
                         $this->metrics?->increment('murmur_relay_timeouts_total');
-                    } elseif ($reply === null && $client->isWritable() && $elapsed < $timeout * 0.9) {
+                    } elseif ($reply === null && $client->isWritable()) {
                         $this->deadNodes->remember($node, hrtime(true) / 1e9 + 5);
                     }
 
