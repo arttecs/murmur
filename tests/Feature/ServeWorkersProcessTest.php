@@ -22,8 +22,12 @@ afterEach(function () {
             }
         }
 
-        foreach (glob($this->directory.'/*') as $file) {
-            unlink($file);
+        $entries = new RecursiveIteratorIterator(
+            new RecursiveDirectoryIterator($this->directory, FilesystemIterator::SKIP_DOTS),
+            RecursiveIteratorIterator::CHILD_FIRST,
+        );
+        foreach ($entries as $entry) {
+            $entry->isDir() && ! $entry->isLink() ? rmdir($entry->getPathname()) : unlink($entry->getPathname());
         }
 
         rmdir($this->directory);
@@ -53,6 +57,7 @@ function startServeWorkers(string $directory, int $port, ?string $workers = '2',
         'MURMUR_LIVE_SUBSCRIPTIONS' => 'false',
         'MURMUR_SHUTDOWN_GRACE' => '0.2',
         'MURMUR_SHUTDOWN_SPREAD' => '0',
+        'TMPDIR' => $directory,
     ]);
     $process->start();
 
@@ -61,7 +66,7 @@ function startServeWorkers(string $directory, int $port, ?string $workers = '2',
 
 function waitForServeWorkers(callable $condition, ?Process $process = null): void
 {
-    $deadline = microtime(true) + 8;
+    $deadline = microtime(true) + 12;
     do {
         if ($condition()) {
             return;
@@ -320,9 +325,29 @@ it('retries workers that hang after restart and fails after a sustained outage',
     expect($this->supervisor->getExitCode())->toBe(1);
     expect($this->supervisor->getOutput())->toContain(
         'stopped (readiness deadline expired). Restarting in 2s.',
-        'No Murmur server worker has been ready for 3 seconds.',
+        'No Murmur server worker has been ready for 5 seconds.',
     );
     expect(array_filter(serveWorkerPids($this->directory), serveWorkerAlive(...)))->toBe([]);
+})->skip(! extension_loaded('pcntl') || ! extension_loaded('posix'));
+
+it('keeps running after every worker is replaced within the outage window', function () {
+    fclose($this->listener);
+    $this->supervisor = startServeWorkers($this->directory, $this->port, options: ['3'], shortDeadlines: true);
+    waitForServeWorkers(fn () => str_contains($this->supervisor->getOutput(), 'Both workers ready'), $this->supervisor);
+    $killed = serveWorkerPids($this->directory);
+    foreach ($killed as $pid) {
+        posix_kill($pid, SIGKILL);
+    }
+
+    waitForServeWorkers(fn () => count(array_filter(array_diff(serveWorkerPids($this->directory), $killed), serveWorkerAlive(...))) === 2
+        && @requestServeWorker($this->port) !== '', $this->supervisor);
+    usleep(3_500_000);
+
+    expect($this->supervisor->isRunning())->toBeTrue();
+    expect($this->supervisor->getOutput())->not->toContain('No Murmur server worker has been ready');
+    $this->supervisor->signal(SIGTERM);
+    waitForServeWorkers(fn () => ! $this->supervisor->isRunning());
+    expect($this->supervisor->getExitCode())->toBe(0);
 })->skip(! extension_loaded('pcntl') || ! extension_loaded('posix'));
 
 it('treats an empty worker count as one', function (?string $option, array $env) {
