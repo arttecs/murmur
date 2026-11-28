@@ -6,6 +6,10 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Added
 
+- Advertise the heartbeat interval in seconds as `heartbeat` on `murmur.connected`.
+- Reconnect silent JavaScript streams with a heartbeat watchdog and report shared reconnections in `stats().staleReconnects`.
+- Resume the shared JavaScript connection on network recovery and page lifecycle events, including back/forward cache restores and optional suspension while hidden.
+
 - Publish one event to multiple topics with `Murmur::publishToTopics()` or a signed HTTP request containing `topics`. Configure the HTTP batch limit with `MURMUR_MAX_TOPICS_PER_PUBLISH` (default 100).
 - Schedule PHP cycle collection with `MURMUR_GC_INTERVAL` and report collected cycles in `murmur_gc_collected_cycles_total`.
 - Configure the listen backlog with `MURMUR_BACKLOG` (default 4096) to handle bursts of connections.
