@@ -259,7 +259,7 @@ class PresenceTracker
             return;
         }
 
-        if (! $state->refresh) {
+        if (! $state->refresh || $state->timer !== null) {
             return;
         }
 

@@ -255,8 +255,10 @@ class HeldConnection extends Connection
         }
 
         $this->sendImmediately(Frame::attached($this->lastWrittenId));
-        $this->announcedAttachment = true;
-        $this->flushPresence();
+        if (! in_array(Frame::gap(), $this->held ?? [], true)) {
+            $this->announcedAttachment = true;
+            $this->flushPresence();
+        }
 
         for ($index = 0; isset($this->held[$index]); $index++) {
             $item = $this->held[$index];
@@ -271,6 +273,7 @@ class HeldConnection extends Connection
 
         $this->held = null;
         $this->heldBytes = 0;
+        $this->announcedAttachment = true;
         $this->flushPresence();
     }
 
