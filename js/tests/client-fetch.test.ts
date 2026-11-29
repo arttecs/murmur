@@ -505,3 +505,98 @@ it('backs off after a fetch opening error when the selected EventSource URL is t
     vi.useRealTimers()
   }
 })
+
+it('registers presence names through fallback and reconnect until the last presence channel leaves', async () => {
+  const added = vi.fn()
+  const removed = vi.fn()
+  const sources: EventTarget[] = []
+  class ObservedSource extends EventTarget {
+    constructor() {
+      super()
+      sources.push(this)
+    }
+    override addEventListener(...args: Parameters<EventTarget['addEventListener']>): void {
+      added(...args)
+      super.addEventListener(...args)
+    }
+    override removeEventListener(...args: Parameters<EventTarget['removeEventListener']>): void {
+      removed(...args)
+      super.removeEventListener(...args)
+    }
+    close(): void {}
+  }
+  const m = new Murmur({
+    url: 'https://example.test/sse', streamFetch: async () => new Response(null, { status: 405 }),
+    EventSource: ObservedSource as unknown as typeof EventSource,
+    authorizer: async () => ({ token: 'member', expires_at: Date.now() / 1000 + 60 }),
+    retryMs: 1, retryJitter: 0,
+  })
+  const events = ['members', 'joined', 'left', 'failed'].map(name => `murmur.presence.${name}`)
+  try {
+    m.channel('public-room')
+    m.presence('room')
+    await vi.waitFor(() => expect(sources).toHaveLength(1))
+    for (const event of events) expect(added).toHaveBeenCalledWith(event, expect.any(Function))
+    added.mockClear()
+    sources[0]!.dispatchEvent(new Event('error'))
+    await vi.waitFor(() => expect(sources).toHaveLength(2))
+    for (const event of events) expect(added).toHaveBeenCalledWith(event, expect.any(Function))
+    added.mockClear()
+    removed.mockClear()
+    m.leave('room')
+    for (const event of events) expect(removed).toHaveBeenCalledWith(event, expect.any(Function))
+    await vi.waitFor(() => expect(sources).toHaveLength(3))
+    for (const event of events) expect(added).not.toHaveBeenCalledWith(event, expect.any(Function))
+  } finally {
+    m.close()
+  }
+})
+
+it('counts member tokens against the EventSource request budget', async () => {
+  const opened = vi.fn()
+  const errors = vi.fn()
+  const m = new Murmur({
+    url: 'https://example.test/sse', transport: 'eventsource',
+    EventSource: opened as unknown as typeof EventSource,
+    authorizer: async () => ({ token: 'm'.repeat(9000), expires_at: Date.now() / 1000 + 60 }),
+  })
+  try {
+    m.on('error', errors)
+    m.presence('room')
+    await vi.waitFor(() => expect(errors).toHaveBeenCalledWith(expect.objectContaining({
+      message: expect.stringContaining('request budget'),
+    })))
+    expect(opened).not.toHaveBeenCalled()
+    expect(m.stats().presenceChannels).toBe(1)
+  } finally {
+    m.close()
+  }
+})
+
+it.each(['fetch', 'eventsource'] as const)('handles a pre-open %s rejection without inferring unsupported presence', async transport => {
+  const opened = vi.fn()
+  const unsupported = vi.fn()
+  const requests = vi.fn(async () => ({ token: 'member', expires_at: Date.now() / 1000 + 60 }))
+  class RejectedSource extends EventTarget {
+    constructor() {
+      super()
+      opened()
+      queueMicrotask(() => this.dispatchEvent(new Event('error')))
+    }
+    close(): void {}
+  }
+  const client = new Murmur({
+    url: 'https://example.test/sse', transport, authorizer: requests,
+    EventSource: RejectedSource as unknown as typeof EventSource,
+    streamFetch: async () => { opened(); return new Response(null, { status: 403 }) },
+    retryMs: 1, retryJitter: 0,
+  })
+  try {
+    client.presence('room').presenceError(unsupported)
+    await vi.waitFor(() => expect(opened.mock.calls.length).toBeGreaterThanOrEqual(3))
+    expect(requests.mock.calls.length).toBeGreaterThanOrEqual(2)
+    expect(unsupported).not.toHaveBeenCalled()
+  } finally {
+    client.close()
+  }
+})

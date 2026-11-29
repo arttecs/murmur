@@ -147,7 +147,7 @@ export class Transport {
   public constructor(
     protected readonly retryOptions: RetryOptions,
     protected readonly prepare: (signal: AbortSignal, lastEventId: string | undefined) => StreamAttempt | undefined | Promise<StreamAttempt | undefined>,
-    protected readonly onMessage: (event: string, data: string) => void,
+    protected readonly onMessage: (event: string, data: string, id?: string) => void,
     protected readonly onStatus: (event: 'connected' | 'disconnected', madeProgress: boolean, kind?: StreamKind) => void,
     protected readonly onPreOpenError?: (
       url: string, status: number | undefined, code: string | undefined, kind: StreamKind, openingThrew: boolean,
@@ -448,7 +448,7 @@ export class Transport {
     if (event === 'murmur.heartbeat') {
       if (connection.attached && id !== undefined) {
         this.lastEventId = id
-        this.onMessage(event, data)
+        this.onMessage(event, data, id)
       }
       return
     }
@@ -463,6 +463,6 @@ export class Transport {
       }
       this.lastEventId = id
     }
-    this.onMessage(event, data)
+    this.onMessage(event, data, id)
   }
 }
