@@ -25,6 +25,10 @@ class WorkerOutput
     /** Maximum queued publish acknowledgements per worker. */
     protected const MARKER_LIMIT = 1024;
 
+    protected int $presenceBytes = 0;
+
+    protected int $presenceCount = 0;
+
     /** Relay calls and results awaiting a write. */
     protected SplQueue $relays;
 
@@ -63,6 +67,7 @@ class WorkerOutput
         protected Channel $channel,
         protected BatchLog $log,
         protected Closure $kill,
+        protected ?Closure $reset = null,
     ) {
         $this->relays = new SplQueue;
         $this->publishes = new SplQueue;
@@ -106,6 +111,24 @@ class WorkerOutput
             $this->barrier = $marker;
         }
         $this->pump();
+    }
+
+    /** Reserve room for one maximum-sized presence response. */
+    public function canReplyPresence(): bool
+    {
+        return $this->presenceCount < 256 && $this->presenceBytes < 2_097_152;
+    }
+
+    /** Queue a presence result behind the same cursor gate as publish replies. */
+    public function markPresence(int $position, array $message): void
+    {
+        $frame = Channel::encode($message);
+        if ($this->channel->fits($frame)) {
+            $this->presenceBytes += strlen($frame);
+            $this->presenceCount++;
+            $this->publishes->enqueue([$position, $frame, true]);
+            $this->pump();
+        }
     }
 
     /** Check whether another publish acknowledgement can be tracked. */
@@ -194,13 +217,33 @@ class WorkerOutput
         [$oldest, $floor] = $this->log->start();
         if ($this->cursor === null || $this->cursor < $oldest) {
             $this->needsBatch = $this->cursor !== null;
+            if ($this->needsBatch && $this->reset !== null) {
+                ($this->reset)();
+                [$oldest, $floor] = $this->log->start();
+                $count = $this->publishes->count();
+                for ($index = 0; $index < $count; $index++) {
+                    $marker = $this->publishes->dequeue();
+                    if ($marker[2] ?? false) {
+                        $this->presenceCount--;
+                        $this->presenceBytes -= strlen($marker[1]);
+                    } else {
+                        $this->publishes->enqueue($marker);
+                    }
+                }
+            }
             $this->cursor = $oldest;
 
             return Channel::encode(['type' => 'reset', 'floor' => $floor]);
         }
 
         if (! $this->publishes->isEmpty() && $this->publishes->bottom()[0] <= $this->cursor) {
-            return $this->publishes->dequeue()[1];
+            $marker = $this->publishes->dequeue();
+            if ($marker[2] ?? false) {
+                $this->presenceCount--;
+                $this->presenceBytes -= strlen($marker[1]);
+            }
+
+            return $marker[1];
         }
 
         if (! $this->needsBatch && $this->barrier !== null && $this->barrier[0] <= $this->cursor) {
