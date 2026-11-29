@@ -18,6 +18,7 @@ class WorkerPresenceStore implements PresenceStore
     /** Entries that may have been committed and still require a leave. */
     protected array $owned = [];
 
+    /** Connect the worker store to its ordered replica. */
     public function __construct(
         protected WorkerBus $bus,
         protected ReplicaEventLog $log,
@@ -25,21 +26,18 @@ class WorkerPresenceStore implements PresenceStore
         protected int $maxMembers,
     ) {}
 
+    /** Request a snapshot and verify that its event position has been applied. */
     public function join(string $topic, string $entry, Member $member): PromiseInterface
     {
         $key = $topic."\0".$entry;
         $existing = isset($this->owned[$key]);
-        if (! $existing && count($this->owned) >= WorkerProtocol::PRESENCE_ENTRIES) {
-            return reject(new RuntimeException('The Murmur worker presence entry budget is exhausted.'));
-        }
-
         $json = json_encode($member->claim($this->memberBytes), JSON_THROW_ON_ERROR);
 
         $this->owned[$key] = true;
 
         return $this->bus->presence(['type' => 'presence_join', 'topic' => $topic, 'entry' => $entry, 'data' => $json])
             ->then(function (array|false|null $reply) use ($key, $existing): PresenceSnapshot|PresenceFailure {
-                if ($reply === null && ! $existing) {
+                if (($reply === null || ($reply['status'] ?? null) === 'unavailable') && ! $existing) {
                     unset($this->owned[$key]);
                 }
                 $status = $reply['status'] ?? null;
@@ -61,6 +59,7 @@ class WorkerPresenceStore implements PresenceStore
             });
     }
 
+    /** Release an owned entry through the supervisor. */
     public function leave(string $topic, string $entry): PromiseInterface
     {
         $key = $topic."\0".$entry;
@@ -83,12 +82,13 @@ class WorkerPresenceStore implements PresenceStore
         return $this->bus->connected() ? resolve('worker-channel') : reject(new RuntimeException('The Murmur worker channel closed.'));
     }
 
-    /** The supervisor reaps entries when their owning channel resets or closes. */
+    /** The supervisor reaps entries when their owning channel closes. */
     public function reap(): PromiseInterface
     {
         return resolve(false);
     }
 
+    /** Release local bookkeeping when the store shuts down. */
     public function close(): PromiseInterface
     {
         $this->owned = [];

@@ -268,7 +268,7 @@ class Supervisor
         });
         $channel = $this->sequencer === null
             ? new Channel($process->pipes[Channel::OUTPUT], $process->pipes[Channel::INPUT])
-            : new Channel($process->pipes[Channel::OUTPUT], $process->pipes[Channel::INPUT], $this->sequencer->frameLimit());
+            : new Channel($process->pipes[Channel::OUTPUT], $process->pipes[Channel::INPUT], $this->sequencer->inboundFrameLimit(), $this->sequencer->frameLimit());
         try {
             $worker = $this->sequencer?->attach($channel, $kill);
         } catch (Throwable $error) {

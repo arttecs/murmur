@@ -2,6 +2,7 @@
 
 use Arttecs\Murmur\Contracts\SubscriptionRelay;
 use Arttecs\Murmur\Server\Log\RedisEventLog;
+use Arttecs\Murmur\Server\Log\ReplicaEventLog;
 use Arttecs\Murmur\Server\Relay\RedisSubscriptionRelay;
 use Arttecs\Murmur\Server\Relay\RelayEnvelope;
 use Arttecs\Murmur\Tests\Support\InMemorySubscriptionRelay;
@@ -291,3 +292,9 @@ it('multiplexes whispers and changes through the registered custom relay listene
         ->and($ingressRelay->sent[1][1])->toHaveKey('rev')
         ->and((int) await($redis->pubsub('NUMSUB', $key.':'.$ownerRelay->node.':whisper'))[1])->toBe(0);
 });
+
+it('requires supervisor fan-out for replica client events with or without an application relay', function (bool $withRelay) {
+    $relay = $withRelay ? Mockery::mock(SubscriptionRelay::class) : null;
+    expect(fn () => ServerHarness::start(['clientEvents' => true], new ReplicaEventLog(10), relay: $relay))
+        ->toThrow(InvalidArgumentException::class, 'replica client events require worker whisper fan-out');
+})->with([false, true]);

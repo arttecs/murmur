@@ -25,18 +25,37 @@ class WorkerOutput
     /** Maximum queued publish acknowledgements per worker. */
     protected const MARKER_LIMIT = 1024;
 
+    /** Maximum gated presence replies. */
+    protected const PRESENCE_COUNT = 256;
+
+    /** Maximum-size snapshots reserved in the reply budget. */
+    protected const PRESENCE_SNAPSHOTS = 3;
+
+    /** Maximum queued whisper deliveries. */
     protected const WHISPER_COUNT = 32;
 
-    protected const WHISPER_BYTES = 262144;
+    /** Maximum queued delivery bytes, allowing one larger frame. */
+    protected const WHISPER_BYTES = 262_144;
 
+    /** Compact admission results. */
+    protected SplQueue $whisperResults;
+
+    /** Compact presence refusals. */
+    protected SplQueue $presenceRefusals;
+
+    /** Pending whisper deliveries. */
     protected SplQueue $whispers;
 
+    /** Encoded bytes waiting in the whisper delivery queue. */
     protected int $whisperBytes = 0;
 
+    /** Whether an ephemeral write triggered backpressure. */
     protected bool $blockedByWhisper = false;
 
+    /** Encoded bytes held behind the presence position gate. */
     protected int $presenceBytes = 0;
 
+    /** Number of presence results within the ordered marker queue. */
     protected int $presenceCount = 0;
 
     /** Relay calls and results awaiting a write. */
@@ -50,6 +69,9 @@ class WorkerOutput
 
     /** Publish acknowledgements ordered by log position. */
     protected SplQueue $publishes;
+
+    /** Maximum queued compact publish refusals, including timed-out requests. */
+    protected const PUBLISH_REFUSALS = 2048;
 
     /** Compact rejections for publishes that were never appended. */
     protected SplQueue $rejections;
@@ -77,9 +99,11 @@ class WorkerOutput
         protected Channel $channel,
         protected BatchLog $log,
         protected Closure $kill,
-        protected ?Closure $reset = null,
+        protected int $maxPresenceFrame = 0,
     ) {
         $this->whispers = new SplQueue;
+        $this->whisperResults = new SplQueue;
+        $this->presenceRefusals = new SplQueue;
         $this->relays = new SplQueue;
         $this->publishes = new SplQueue;
         $this->rejections = new SplQueue;
@@ -128,7 +152,8 @@ class WorkerOutput
     /** Reserve room for one maximum-sized presence response. */
     public function canReplyPresence(): bool
     {
-        return $this->presenceCount < 256 && $this->presenceBytes < 2_097_152;
+        return $this->presenceCount < self::PRESENCE_COUNT
+            && $this->presenceBytes <= (self::PRESENCE_SNAPSHOTS - 1) * $this->maxPresenceFrame;
     }
 
     /** Queue a presence result behind the same cursor gate as publish replies. */
@@ -146,13 +171,30 @@ class WorkerOutput
     /** Check whether another publish acknowledgement can be tracked. */
     public function canPublish(): bool
     {
-        return $this->publishes->count() < self::MARKER_LIMIT;
+        return $this->publishes->count() - $this->presenceCount < self::MARKER_LIMIT;
     }
 
     /** Send a compact response for a publish that was never appended. */
     public function reject(string $request): void
     {
+        if ($this->rejections->count() >= self::PUBLISH_REFUSALS) {
+            $this->channel->close();
+
+            return;
+        }
         $this->rejections->enqueue(Channel::encode(['type' => 'rejected', 'request' => $request]));
+        $this->pump();
+    }
+
+    /** Refuse an operation before changing membership. */
+    public function rejectPresence(string $request): void
+    {
+        if ($this->presenceRefusals->count() >= WorkerBus::PRESENCE_PENDING) {
+            $this->channel->close();
+
+            return;
+        }
+        $this->presenceRefusals->enqueue(Channel::encode(['type' => 'presence_result', 'request' => $request, 'status' => 'unavailable']));
         $this->pump();
     }
 
@@ -178,21 +220,24 @@ class WorkerOutput
     }
 
     /** Keep ephemeral acknowledgements out of the reliable control queues. */
-    public function whisperResult(string $request, bool $accepted): bool
+    public function whisperResult(string $request, bool $accepted, int $drops = 0): bool
     {
-        if ($this->blockedAt !== null || ! $this->channel->writable()) {
+        if ($this->whisperResults->count() >= WorkerBus::WHISPER_PENDING || ! $this->channel->writable()) {
             return false;
         }
-        $frame = Channel::encode(['type' => 'whisper_result', 'request' => $request, 'accepted' => $accepted]);
-        if (! $this->canWhisper($frame)) {
-            return false;
-        }
-        $this->queueWhisper($frame);
+        $this->whisperResults->enqueue(Channel::encode(['type' => 'whisper_result', 'request' => $request, 'accepted' => $accepted, 'drops' => $drops]));
         $this->pump();
 
         return true;
     }
 
+    /** Whether the worker has completed bootstrap. */
+    public function isReady(): bool
+    {
+        return $this->ready;
+    }
+
+    /** Check the destination delivery budget. */
     public function canWhisper(string $frame): bool
     {
         $bytes = strlen($frame);
@@ -213,7 +258,7 @@ class WorkerOutput
     {
         if ($this->blockedByWhisper && $this->blockedAt !== null) {
             if ($this->cursor === $this->log->head() && $this->relays->isEmpty() && $this->publishes->isEmpty()
-                && $this->rejections->isEmpty() && $this->barrier === null) {
+                && $this->rejections->isEmpty() && $this->presenceRefusals->isEmpty() && $this->barrier === null) {
                 return;
             }
             $this->blockedByWhisper = false;
@@ -233,11 +278,14 @@ class WorkerOutput
             $frame = $this->nextFrame();
             $whisper = $frame === null;
             if ($whisper) {
-                if ($this->whispers->isEmpty()) {
+                if (! $this->whisperResults->isEmpty()) {
+                    $frame = $this->whisperResults->dequeue();
+                } elseif ($this->whispers->isEmpty()) {
                     return;
+                } else {
+                    $frame = $this->whispers->dequeue();
+                    $this->whisperBytes -= strlen($frame);
                 }
-                $frame = $this->whispers->dequeue();
-                $this->whisperBytes -= strlen($frame);
             }
             if (! $this->channel->write($frame)) {
                 $this->blockedAt = $this->stallStartedAt = hrtime(true);
@@ -275,12 +323,14 @@ class WorkerOutput
             return $this->rejections->dequeue();
         }
 
+        if (! $this->presenceRefusals->isEmpty()) {
+            return $this->presenceRefusals->dequeue();
+        }
+
         [$oldest, $floor] = $this->log->start();
         if ($this->cursor === null || $this->cursor < $oldest) {
             $this->needsBatch = $this->cursor !== null;
-            if ($this->needsBatch && $this->reset !== null) {
-                ($this->reset)();
-                [$oldest, $floor] = $this->log->start();
+            if ($this->needsBatch) {
                 $count = $this->publishes->count();
                 for ($index = 0; $index < $count; $index++) {
                     $marker = $this->publishes->dequeue();

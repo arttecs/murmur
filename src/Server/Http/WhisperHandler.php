@@ -38,6 +38,9 @@ use function React\Promise\Timer\timeout;
  */
 class WhisperHandler
 {
+    /** Share of the forwarder deadline available to the owning worker. */
+    protected const FORWARDED_ADMISSION_FRACTION = 0.8;
+
     private RelayEnvelope $envelope;
 
     private string $key;
@@ -207,11 +210,11 @@ class WhisperHandler
         }
 
         return strlen($body) > $this->config->maxWhisperBytes
-            ? new ChangeResult(413) : $this->accept($handle, $body);
+            ? new ChangeResult(413) : $this->accept($handle, $body, forwarded: true);
     }
 
     /** Apply the current stream's authorization, rate, and fan-out limits. */
-    private function accept(string $handle, string $body): ChangeResult|PromiseInterface
+    protected function accept(string $handle, string $body, bool $forwarded = false): ChangeResult|PromiseInterface
     {
         if (! ($this->accepting)()) {
             return new ChangeResult(503);
@@ -253,7 +256,11 @@ class WhisperHandler
         } else {
             $message = json_encode([$input->topic, (int) floor(microtime(true) * 1000), $handle, $input->event, $data], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR);
             try {
-                $published = $this->fanout->broadcast($input->topic."\n".hash_hmac('sha256', $message, $this->key).'.'.$message, $this->config->relayTimeoutSeconds);
+                $timeout = $this->config->relayTimeoutSeconds;
+                if ($forwarded && $this->fanout->awaitsAdmission()) {
+                    $timeout *= self::FORWARDED_ADMISSION_FRACTION;
+                }
+                $published = $this->fanout->broadcast($input->topic."\n".hash_hmac('sha256', $message, $this->key).'.'.$message, $timeout);
                 if ($this->fanout->awaitsAdmission()) {
                     return $published->then(
                         static fn (int $accepted): ChangeResult => new ChangeResult($accepted > 0 ? 202 : 503),

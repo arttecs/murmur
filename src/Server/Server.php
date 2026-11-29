@@ -17,6 +17,7 @@ use Arttecs\Murmur\Server\Log\ReplicaEventLog;
 use Arttecs\Murmur\Server\Presence\MemoryPresenceStore;
 use Arttecs\Murmur\Server\Presence\PresenceTracker;
 use Arttecs\Murmur\Server\Relay\ChannelSubscriptionRelay;
+use Arttecs\Murmur\Server\Relay\ChannelWhisperFanout;
 use Arttecs\Murmur\Server\Relay\RedisSubscriptionRelay;
 use Arttecs\Murmur\Server\Relay\WhisperFanout;
 use Arttecs\Murmur\Server\Sse\Frame;
@@ -189,6 +190,9 @@ class Server
         protected ?WhisperFanout $whisperFanout = null,
         protected ?ChannelSubscriptionRelay $workerRelay = null,
     ) {
+        if ($config->clientEvents && $log instanceof ReplicaEventLog && $whisperFanout === null) {
+            throw new \InvalidArgumentException('Murmur replica client events require worker whisper fan-out.');
+        }
         if ($config->clientEvents && $relay !== null && ! $log instanceof RedisEventLog && ! ($log instanceof ReplicaEventLog && $whisperFanout !== null)) {
             throw new \InvalidArgumentException('MURMUR_CLIENT_EVENTS requires Redis fan-out when a subscription relay is configured.');
         }
@@ -196,6 +200,9 @@ class Server
         $this->authorizer = $authorizer ?? new JwtSubscriptionAuthorizer($config->secret, $config->presenceMaxMemberBytes);
         $this->loop = $loop ?? Loop::get();
         $this->metrics = new Metrics;
+        if ($whisperFanout instanceof ChannelWhisperFanout) {
+            $whisperFanout->recordDrops(fn (int $count) => $this->metrics->increment('murmur_whispers_dropped_total', $count, ['reason' => 'slow']));
+        }
         if ($relay !== null) {
             $this->metrics->gauge('murmur_relay_healthy', 'Whether the subscription relay can receive messages.', fn (): int => (int) ($this->relay?->healthy() ?? false));
         }

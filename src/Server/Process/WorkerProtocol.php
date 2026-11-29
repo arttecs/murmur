@@ -9,6 +9,7 @@ use Arttecs\Murmur\Server\EventId;
 use Arttecs\Murmur\Server\Topic;
 use InvalidArgumentException;
 use JsonException;
+use stdClass;
 
 /**
  * Size worker frames and validate publish metadata and assigned batches.
@@ -17,10 +18,20 @@ use JsonException;
  */
 class WorkerProtocol
 {
-    public const PRESENCE_ENTRIES = 65536;
+    /** Allow for active membership and entries held during leave grace. */
+    protected const PRESENCE_ENTRY_GENERATIONS = 2;
+
+    /** Derive the per-worker membership bound without integer overflow. */
+    public static function presenceEntries(int $connections, int $topics): int
+    {
+        $cap = intdiv(PHP_INT_MAX, self::PRESENCE_ENTRY_GENERATIONS);
+
+        return $connections > intdiv($cap, $topics) ? PHP_INT_MAX : self::PRESENCE_ENTRY_GENERATIONS * ($connections * $topics);
+    }
 
     /**
-     * Bound the publish payload, batch metadata and subscription relay envelopes.
+     * Bound batches, relay envelopes, presence joins and whispers in both directions.
+     * Include presence snapshots only in the supervisor-to-worker direction.
      *
      * Compact reserialization may expand short exponent notation into decimal.
      * The fixed allowance covers outer headers and envelope fields. A batch needs
@@ -137,11 +148,12 @@ class WorkerProtocol
             && $event !== 'client-' && str_starts_with($event, 'client-') && Event::isValidName($event) && is_string($data) && self::validWhisperData($data, $topic);
     }
 
+    /** Check the delivery payload inside the signed envelope. */
     protected static function validWhisperData(string $data, string $topic): bool
     {
         $body = json_decode($data);
 
-        return $body instanceof \stdClass && ($body->topic ?? null) === $topic && ($body->whisper ?? null) === true
+        return $body instanceof stdClass && ($body->topic ?? null) === $topic && ($body->whisper ?? null) === true
             && property_exists($body, 'data') && strpbrk($data, "\r\n") === false
             && (! property_exists($body, 'member') || (Topic::isPresence($topic) && is_string($body->member)
                 && Member::isValidId($body->member)));

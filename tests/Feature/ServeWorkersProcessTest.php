@@ -503,50 +503,62 @@ it('fans out whispers across workers and excludes the sender', function (bool $a
     expect(await(whisperToServeWorker($this->port, $control))->getStatusCode())->toBe(202)
         ->and($receiver->next())->toMatchArray(['event' => 'client-typing', 'id' => null])
         ->and($sameWorker->next())->toMatchArray(['event' => 'client-typing', 'id' => null])
+        ->and(fn () => $sameWorker->next(0.15))->toThrow(RuntimeException::class, 'Timed out')
         ->and(fn () => $sender->next(0.15))->toThrow(RuntimeException::class, 'Timed out');
 
     expect(await(whisperToServeWorker($second, $control))->getStatusCode())->toBe(202)
         ->and($receiver->next())->toMatchArray(['event' => 'client-typing', 'id' => null]);
 })->with([false, true])->skip(! extension_loaded('pcntl') || ! extension_loaded('posix'));
 
-it('rejects saturated whisper fan-out while continuing to sequence publishes', function () {
+it('keeps healthy whisper delivery and publishes flowing with a stopped destination', function () {
     fclose($this->listener);
-    [$this->supervisor, $second] = startMemoryServeWorkers($this->directory, $this->port, [
+    [$this->supervisor, $second, $third] = startMemoryServeWorkers($this->directory, $this->port, [
         'MURMUR_CLIENT_EVENTS' => 'true', 'MURMUR_MAX_WHISPER_BYTES' => '60000',
         'MURMUR_WHISPERS_PER_MINUTE' => '6000',
-    ]);
-    signedServeWorkerStream($this->port, 'private-room', control: $control);
-    $reader = streamFromServeWorker($second);
+    ], workers: 3);
+    $sender = signedServeWorkerStream($this->port, 'private-room', control: $control);
+    $recipient = signedServeWorkerStream($third, 'private-room');
+    $reader = streamFromServeWorker($third);
     $reader->start();
-    $pid = (int) file_get_contents($this->directory.'/index-2');
-    posix_kill($pid, SIGSTOP);
+    $pids = array_map(fn (int $index): int => (int) file_get_contents($this->directory.'/index-'.$index), [1, 2, 3]);
+    posix_kill($pids[1], SIGSTOP);
     try {
-        $statuses = [];
-        for ($attempt = 0; $attempt < 20; $attempt++) {
-            $status = await(whisperToServeWorker($this->port, $control, str_repeat('x', 58_000)))->getStatusCode();
-            $statuses[] = $status;
-            if ($status === 503) {
-                break;
-            }
+        foreach (range(1, 20) as $attempt) {
+            expect(await(whisperToServeWorker($this->port, $control, str_repeat('x', 58_000)))->getStatusCode())->toBe(202)
+                ->and($recipient->next())->toMatchArray(['event' => 'client-typing']);
         }
-        expect($statuses)->toContain(202, 503)
-            ->and(await(publishToServeWorker($this->port, ['topic' => 'news', 'event' => 'sentinel']))->getStatusCode())->toBe(202);
+        expect(await(publishToServeWorker($this->port, ['topic' => 'news', 'event' => 'sentinel']))->getStatusCode())->toBe(202)
+            ->and($reader->next())->toMatchArray(['event' => 'sentinel']);
+        foreach ($pids as $pid) {
+            expect(serveWorkerAlive($pid))->toBeTrue();
+        }
     } finally {
-        posix_kill($pid, SIGCONT);
+        posix_kill($pids[1], SIGCONT);
     }
-    expect($reader->next())->toMatchArray(['event' => 'sentinel'])
-        ->and((int) file_get_contents($this->directory.'/index-2'))->toBe($pid)
-        ->and(serveWorkerAlive($pid))->toBeTrue();
 })->skip(! extension_loaded('pcntl') || ! extension_loaded('posix'));
 
-/** Start two real HTTP workers with explicitly addressable test ports. */
-function startMemoryServeWorkers(string $directory, int $port, array $env = [], bool $testSupervisor = false): array
+it('returns 503 for refused local or timed out forwarded supervisor admission', function (string $admission) {
+    fclose($this->listener);
+    [$this->supervisor, $second] = startMemoryServeWorkers($this->directory, $this->port, [
+        'MURMUR_CLIENT_EVENTS' => 'true',
+        'MURMUR_RELAY_TIMEOUT' => '0.5',
+        'MURMUR_TEST_WHISPER_ADMISSION' => $admission,
+    ], testSupervisor: true);
+    $sender = signedServeWorkerStream($this->port, 'private-room', control: $control);
+    expect(await(whisperToServeWorker($admission === 'refuse' ? $this->port : $second, $control))->getStatusCode())->toBe(503);
+})->with(['refuse', 'timeout'])->skip(! extension_loaded('pcntl') || ! extension_loaded('posix'));
+
+/** Start real HTTP workers with explicitly addressable test ports. */
+function startMemoryServeWorkers(string $directory, int $port, array $env = [], bool $testSupervisor = false, int $workers = 2): array
 {
     $input = new InputStream;
     $reservation = new Process([PHP_BINARY, '-r', <<<'PHP'
         $listener = stream_socket_server('tcp://127.0.0.1:0', flags: STREAM_SERVER_BIND | STREAM_SERVER_LISTEN,
             context: stream_context_create(['socket' => ['so_reuseport' => true]]));
-        echo substr(strrchr(stream_socket_get_name($listener, false), ':'), 1), PHP_EOL;
+        $third = stream_socket_server('tcp://127.0.0.1:0', flags: STREAM_SERVER_BIND | STREAM_SERVER_LISTEN,
+            context: stream_context_create(['socket' => ['so_reuseport' => true]]));
+        echo substr(strrchr(stream_socket_get_name($listener, false), ':'), 1), ' ',
+            substr(strrchr(stream_socket_get_name($third, false), ':'), 1), PHP_EOL;
         fgets(STDIN);
         PHP
     ]);
@@ -555,15 +567,16 @@ function startMemoryServeWorkers(string $directory, int $port, array $env = [], 
     $process = null;
     try {
         waitForServeWorkers(fn () => str_ends_with($reservation->getOutput(), PHP_EOL), $reservation);
-        $second = (int) trim($reservation->getOutput());
-        $process = startServeWorkers($directory, $port, env: $env + [
+        [$second, $third] = array_map('intval', explode(' ', trim($reservation->getOutput())));
+        $process = startServeWorkers($directory, $port, workers: (string) $workers, env: $env + [
             'MURMUR_DRIVER' => 'http',
             'MURMUR_LIVE_SUBSCRIPTIONS' => 'true',
             'MURMUR_TEST_SECOND_PORT' => (string) $second,
+            'MURMUR_TEST_THIRD_PORT' => (string) $third,
             'MURMUR_MAX_BUFFER_BYTES' => '2097152',
             'MURMUR_HEARTBEAT' => '120',
         ], shortDeadlines: $testSupervisor);
-        waitForServeWorkers(fn () => str_contains($process->getOutput(), $testSupervisor ? 'Both workers ready' : '(2 workers)'), $process);
+        waitForServeWorkers(fn () => str_contains($process->getOutput(), $testSupervisor ? 'Both workers ready' : "({$workers} workers)"), $process);
     } catch (Throwable $error) {
         $process?->stop(2, SIGTERM);
 
@@ -574,7 +587,7 @@ function startMemoryServeWorkers(string $directory, int $port, array $env = [], 
         $reservation->wait();
     }
 
-    return [$process, $second];
+    return [$process, $second, $third];
 }
 
 /** Send a signed publish without waiting, so tests can run multiple publishers concurrently. */
