@@ -399,3 +399,16 @@ it('round-trips presence over a JSON-only relay and respects the owner switch', 
         expect(json_decode($snapshot['data'])->members[0]->info->a)->toBeInstanceOf(stdClass::class);
     }
 })->with([true, false]);
+
+it('rejects a signed relayed member whose JSON exceeds the depth limit', function () {
+    $relay = new InMemorySubscriptionRelay;
+    ServerHarness::start(relay: $relay);
+    $envelope = new RelayEnvelope('test-secret-with-at-least-32-bytes');
+    $member = '{"id":"member","info":'.str_repeat('[', 40).'"leaf"'.str_repeat(']', 40).'}';
+    $request = $envelope->request(str_repeat('a', 16), $relay->node, [
+        'handle' => str_repeat('a', 32), 'rev' => 1, 'topics' => ['presence-room'],
+        'grants' => [['topics' => ['presence-room'], 'expires_at' => time() + 60, 'member' => $member]],
+    ]);
+    $reply = $envelope->verifyReply($request, ($relay->handler)($request));
+    expect($reply['invalid_request'] ?? false)->toBeTrue();
+});
