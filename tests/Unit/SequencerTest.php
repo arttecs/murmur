@@ -635,6 +635,23 @@ it('drops the oldest presence refusals without disconnecting the worker', functi
         ->and($log->head())->toBe(1);
 });
 
+it('drops the oldest publish refusals without disconnecting the worker', function () {
+    $log = new BatchLog(100);
+    $sequencer = new Sequencer($log, 2, 8192);
+    [$worker, $pipe] = sequencerTestWorker($sequencer);
+    $sequencer->receive($worker, sequencerTestPublish(1));
+
+    foreach (range(2, 2051) as $index) {
+        $sequencer->receive($worker, sequencerTestPublish($index, 0));
+    }
+
+    $pipe->flush();
+    $refusals = array_filter($pipe->frames, fn (array $frame) => ($frame['type'] ?? null) === 'rejected');
+    expect($pipe->isWritable())->toBeTrue()
+        ->and(array_column($refusals, 'request'))->toBe(array_map(fn (int $index) => sprintf('%032x', $index), range(4, 2051)))
+        ->and($log->head())->toBe(1);
+});
+
 it('prioritizes only the bounded whisper results over queued batches and deliveries', function () {
     $sequencer = new Sequencer(new BatchLog(100), 2, 8192, whisperBytes: 4096);
     [$a, $sender] = sequencerTestWorker($sequencer);
