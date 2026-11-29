@@ -12,7 +12,6 @@ use React\Socket\ConnectionInterface;
 use React\Socket\SocketServer;
 
 use function React\Async\await;
-use function React\Async\delay;
 use function React\Promise\Timer\timeout;
 
 it('times out unanswered replay queries and opens a fresh redis connection', function (string $stalledCommand, array $topics) {
@@ -85,7 +84,7 @@ it('times out unanswered replay queries and opens a fresh redis connection', fun
 ]);
 
 it('reports each subscription that loses its tail sample or replay on the shared redis connection', function (string $stalledCommand) {
-    delay(1.01);
+    allowErrorReport();
     $errorLog = tempnam(sys_get_temp_dir(), 'murmur');
     $previous = ini_set('error_log', $errorLog);
     $socket = new SocketServer('127.0.0.1:0');

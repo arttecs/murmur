@@ -18,7 +18,7 @@ function logAt(int $capacity = 10000, int $start = 1000): MemoryEventLog
 }
 
 it('notifies later memory listeners and reports the error without interrupting delivery', function () {
-    \React\Async\delay(1.01);
+    allowErrorReport();
     $errorLog = tempnam(sys_get_temp_dir(), 'murmur');
     $previous = ini_set('error_log', $errorLog);
 
@@ -84,7 +84,7 @@ it('rejects a capacity below one', function (int $capacity) {
 })->with([0, -1])->throws(InvalidArgumentException::class);
 
 it('limits delivery error logs to one line per second and counts suppressed errors', function () {
-    React\Async\delay(1.01);
+    allowErrorReport();
     $errorLog = tempnam(sys_get_temp_dir(), 'murmur');
     $previous = ini_set('error_log', $errorLog);
 
@@ -105,7 +105,7 @@ it('limits delivery error logs to one line per second and counts suppressed erro
         expect($lines[0])->toContain('RuntimeException: First failure with a second line.')
             ->not->toContain('Stack trace', 'Nested secret', 'Private payload');
 
-        React\Async\delay(1.01);
+        React\Async\delay(1.2);
         $next = logAt();
         $next->subscribe(fn () => throw new LogicException('A later failure.'));
         $next->append(new Event('news', 'fourth'));

@@ -317,7 +317,7 @@ it('continues delivering a redis batch and subsequent reads after a listener thr
     $error = new RuntimeException('The first Redis listener failed.');
     $seen = [];
     $unhandled = [];
-    \React\Async\delay(1.01);
+    allowErrorReport();
     $errorLog = tempnam(sys_get_temp_dir(), 'murmur');
     $previousErrorLog = ini_set('error_log', $errorLog);
     $previousHandler = set_rejection_handler(function (Throwable $reason) use (&$unhandled): void {
