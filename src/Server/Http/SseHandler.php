@@ -24,6 +24,7 @@ use React\EventLoop\LoopInterface;
 use React\Http\Message\Response;
 use React\Promise\Deferred;
 use React\Promise\PromiseInterface;
+use React\Socket\Connection as TcpConnection;
 use React\Socket\ConnectionInterface;
 use React\Stream\ThroughStream;
 use Throwable;
@@ -53,6 +54,7 @@ class SseHandler
         protected Closure $accepting,
         protected ?Metrics $metrics = null,
         protected ?SubscriptionRegistry $registry = null,
+        protected ?Closure $finishDirect = null,
     ) {}
 
     /**
@@ -68,25 +70,40 @@ class SseHandler
             return Cors::refusal();
         }
 
+        $version = $request->getProtocolVersion();
+        $direct = $this->finishDirect !== null && $client::class === TcpConnection::class
+            && ! $client->unix && ! $client->encryptionEnabled && is_resource($client->stream)
+            && $this->isPlainTcpStream($client->stream)
+            && ! $request->hasHeader('Expect') && in_array($version, ['1.0', '1.1'], true) ? $version : null;
+
         if ($request->getMethod() === 'GET') {
             $subscription = SubscriptionRequest::fromQuery($request, $this->config);
 
-            return $subscription === null ? new Response(400, $headers) : $this->open($subscription, $client, $headers);
+            return $subscription === null ? new Response(400, $headers) : $this->open($subscription, $client, $headers, $direct);
         }
 
         if (! ($this->accepting)()) {
             return new Response(503, $headers);
         }
 
-        return RequestBody::then($request, $this->config->maxSubscriptionBytes, function (string|false|null $body) use ($request, $client, $headers): ResponseInterface|PromiseInterface {
+        return RequestBody::then($request, $this->config->maxSubscriptionBytes, function (string|false|null $body) use ($request, $client, $headers, $direct): ResponseInterface|PromiseInterface {
             if ($body === false) {
                 return new Response(413, $headers + ['Connection' => 'close']);
             }
 
             $subscription = $body === null ? null : SubscriptionRequest::fromBody($body, $request, $this->config);
 
-            return $subscription === null ? new Response(400, $headers) : $this->open($subscription, $client, $headers);
+            return $subscription === null ? new Response(400, $headers) : $this->open($subscription, $client, $headers, $direct);
         });
+    }
+
+    /** Verify that the resource is an unencrypted non-blocking TCP socket. */
+    private function isPlainTcpStream($stream): bool
+    {
+        $metadata = stream_get_meta_data($stream);
+
+        return in_array($metadata['stream_type'], ['tcp_socket', 'tcp_socket/ssl'], true)
+            && ! $metadata['blocked'] && ! isset($metadata['crypto']);
     }
 
     /**
@@ -95,7 +112,7 @@ class SseHandler
      * @param  array<string, string>  $headers
      * @return PromiseInterface<ResponseInterface>
      */
-    protected function open(SubscriptionRequest $subscription, ConnectionInterface $client, array $headers): PromiseInterface
+    protected function open(SubscriptionRequest $subscription, ConnectionInterface $client, array $headers, ?string $direct): PromiseInterface
     {
         $topics = $subscription->topics;
         $tokens = $subscription->tokens;
@@ -113,7 +130,7 @@ class SseHandler
         });
         $authorization->then($decision->resolve(...), $decision->reject(...));
 
-        return $decision->promise()->then(function (?array $grants) use ($client, $headers, $topics, $subscription): ResponseInterface {
+        return $decision->promise()->then(function (?array $grants) use ($client, $headers, $topics, $subscription, $direct): ResponseInterface|PromiseInterface {
             if ($grants === null || ! $client->isWritable() || ! ($this->accepting)()) {
                 return new Response(503, $headers);
             }
@@ -134,7 +151,7 @@ class SseHandler
                 return new Response(503, $headers);
             }
 
-            return $this->subscribe($client, $headers, $topics, $subscription->fresh, $subscription->connectionId, $subscription->cursor, $expiresAt, $grants, $members);
+            return $this->subscribe($client, $headers, $topics, $subscription->fresh, $subscription->connectionId, $subscription->cursor, $expiresAt, $grants, $members, $direct);
         })->catch(function (Throwable $error) use ($headers): ResponseInterface {
             if ($error instanceof InvalidToken) {
                 return new Response(401, $headers);
@@ -163,21 +180,26 @@ class SseHandler
         ?int $expiresAt,
         array $grants,
         array $members,
-    ): ResponseInterface {
+        ?string $direct,
+    ): ResponseInterface|PromiseInterface {
         if ($cursor !== null) {
             $this->metrics?->increment('murmur_replays_total');
         }
 
-        $stream = new ThroughStream;
+        $stream = $direct === null
+            ? new ThroughStream
+            : new DirectSseWriter($client, $this->loop, $direct === '1.1', $this->config->maxBufferBytes);
 
         $connection = new HeldConnection($stream, $this->config->maxBufferBytes, $cursor, $this->metrics, $id, $this->loop);
 
         $this->hub->attach($connection, $topics, $members);
-        $connection->onClose(function () use ($client): void {
-            if ($client->isWritable()) {
-                $client->close();
-            }
-        });
+        if ($direct === null) {
+            $connection->onClose(static function () use ($client): void {
+                if ($client->isWritable()) {
+                    $client->close();
+                }
+            });
+        }
 
         $endStream = fn (string $reason) => $this->endStream($connection, $client, $reason);
 
@@ -224,12 +246,22 @@ class SseHandler
             });
         });
 
-        return new Response(200, $headers + [
+        $response = new Response(200, $headers + [
             'Content-Type' => 'text/event-stream',
             'Cache-Control' => 'no-cache',
             'X-Accel-Buffering' => 'no',
             'Connection' => 'close',
-        ], $stream);
+        ], $direct === null ? $stream : '');
+
+        if ($stream instanceof DirectSseWriter) {
+            $stream->start(($this->finishDirect)($response, $client));
+
+            return (new Deferred(static function (callable $resolve): void {
+                $resolve(new Response(200));
+            }))->promise();
+        }
+
+        return $response;
     }
 
     /**

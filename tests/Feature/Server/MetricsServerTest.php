@@ -177,7 +177,7 @@ it('counts replayed events and gap frames at the time they are written', functio
 it('counts slow consumers only when their output or pending replay queue exceeds the limit', function (bool $held) {
     $log = $held ? new SlowReplayLog(3.0) : new MemoryEventLog;
     $h = ServerHarness::start(['maxBufferBytes' => 65536], $log);
-    $client = $h->subscribeWithoutReading('/sse?topics=news'.($held ? '&lastEventId=1-0' : ''));
+    $client = $h->subscribeWithoutReading('/sse?topics=news'.($held ? '&lastEventId=1-0' : ''), legacy: ! $held);
 
     try {
         $h->pollHealth(1);

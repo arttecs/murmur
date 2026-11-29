@@ -97,7 +97,7 @@ class HeldConnection extends Connection
 
         $this->flushingPresence = true;
         try {
-            while ($this->announcedAttachment && ! $this->isClosed() && $this->bufferedBytes < $this->maxBufferBytes / 2 && ($topic = array_key_first($this->presenceQueue)) !== null) {
+            while ($this->announcedAttachment && ! $this->isClosed() && $this->pendingBytes() < $this->maxBufferBytes / 2 && ($topic = array_key_first($this->presenceQueue)) !== null) {
                 [$produce] = $this->presenceQueue[$topic];
                 if ($produce() && ($this->presenceQueue[$topic][0] ?? null) === $produce) {
                     $this->removePresence($topic);

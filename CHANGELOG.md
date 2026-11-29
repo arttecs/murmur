@@ -63,6 +63,8 @@ All notable changes to this project are documented in this file. The format is b
 - The JavaScript client opens streams with `POST /sse` over fetch by default and joins, leaves and renews tokens on the open stream. It falls back to EventSource for older servers and when the `EventSource` option is set; choose explicitly with the `transport` option.
 - `GET /sse` accepts an `Origin` equal to the origin of `MURMUR_PUBLIC_URL` and answers a refused origin with a JSON `origin_not_allowed` body. The status stays 403.
 - Reduce server memory for topics with one subscriber.
+- For plain TCP SSE streams, slow-consumer limits now count bytes still waiting to be accepted by the socket.
+
 
 ## 0.1.3 - 2026-11-27
 
