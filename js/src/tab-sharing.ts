@@ -10,6 +10,7 @@ export type Frame = { event: string; data: string; id?: string }
 export type Announcement = { connection_id: string; protocol: string | number; capabilities: string[]; heartbeat?: number }
 export type State = {
   stats: MurmurStats
+  connectionSupportsTabExclusion?: boolean
   preparation: Preparation
   announcement?: Announcement
   outcomes: Outcome[]
@@ -74,6 +75,7 @@ const counters = [
 
 function state(value: unknown): value is State {
   if (!record(value) || !record(value.stats) || typeof value.hidden !== 'boolean' ||
+    (value.connectionSupportsTabExclusion !== undefined && typeof value.connectionSupportsTabExclusion !== 'boolean') ||
     (value.refreshRoster !== undefined && typeof value.refreshRoster !== 'boolean')) return false
   const { stats, preparation, announcement, outcomes } = value
   return typeof stats.connected === 'boolean' &&

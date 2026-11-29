@@ -924,3 +924,51 @@ it('shares one real stream, relays presence and whispers, and replays after take
   }, waitOptions)
   expect(here).toHaveBeenCalledOnce()
 })
+
+it('replays a broadcast to the sibling tab when the sender excludes itself during reconnect', async () => {
+  vi.stubGlobal('document', new EventTarget())
+  vi.stubGlobal('navigator', { locks: new FakeLocks() })
+  const topic = 'shared-news'
+  const attempts: Attempt[] = []
+  let resumeReconnect!: () => void
+  const reconnect = new Promise<void>(resolve => { resumeReconnect = resolve })
+  const sharedOptions = {
+    retryMs: 20,
+    retryJitter: 0,
+    shareAcrossTabs: { key: 'integration-reconnect' },
+    lifecycle: false as const,
+  }
+  const leader = client('fetch', sharedOptions, attempts, () => reconnect)
+  const follower = client('fetch', sharedOptions)
+  const first = vi.fn()
+  const second = vi.fn()
+  const firstAttached = vi.fn()
+  const secondAttached = vi.fn()
+  leader.channel(topic).listen('.update', first).onAttached(firstAttached)
+  follower.channel(topic).listen('.update', second).onAttached(secondAttached)
+  await vi.waitFor(() => {
+    expect(firstAttached).toHaveBeenCalledOnce()
+    expect(secondAttached).toHaveBeenCalledOnce()
+    expect(leader.stats().sharing).toBe('leader')
+    expect(follower.stats().sharing).toBe('follower')
+  }, waitOptions)
+  const health = await fetch(murmur.address + '/health')
+  expect(await health.json()).toEqual({ status: 'ok', connections: 1 })
+  await publish(murmur.address, topic, 'update', 'both')
+  await publish(murmur.address, topic, 'update', 'follower', leader.socketId())
+  await vi.waitFor(() => expect(second.mock.calls).toEqual([['both'], ['follower']]), waitOptions)
+  expect(first.mock.calls).toEqual([['both']])
+
+  attempts[0]!.interrupt()
+  try {
+    await vi.waitFor(() => {
+      expect(leader.stats().connected).toBe(false)
+      expect(follower.stats().connected).toBe(false)
+    }, waitOptions)
+    await publish(murmur.address, topic, 'update', 'during reconnect', leader.socketId())
+  } finally {
+    resumeReconnect()
+  }
+  await vi.waitFor(() => expect(second.mock.calls).toEqual([['both'], ['follower'], ['during reconnect']]), waitOptions)
+  expect(first.mock.calls).toEqual([['both']])
+})

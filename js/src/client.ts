@@ -273,6 +273,7 @@ export class Murmur {
 
   /** The ID most recently announced by the shared connection. */
   protected connectionId?: string
+  private connectionSupportsTabExclusion = false
 
   /** Whether a protocol mismatch has already been reported. */
   protected protocolMismatchReported = false
@@ -649,7 +650,7 @@ export class Murmur {
 
   /** Returns the server-issued ID used for Laravel sender exclusion. */
   public socketId(): string | undefined {
-    if (this.connectionId && this.sharing && this.capabilities.has('tab-exclusion')) {
+    if (this.connectionId && this.sharing && this.connectionSupportsTabExclusion) {
       return this.connectionId + '.' + this.sharing.id
     }
     return this.connectionId
@@ -675,6 +676,8 @@ export class Murmur {
   /** Closes channels and streams and cancels outstanding connection attempts. */
   public close(): void {
     this.closed = true
+    this.connectionId = undefined
+    this.connectionSupportsTabExclusion = false
     this.sharing?.close()
     if (this.sharedState) this.sharedState.stats = { ...this.sharedState.stats, connected: false }
     this.removeLifecycleListeners?.()
@@ -1563,11 +1566,14 @@ export class Murmur {
       this.subscriptionSync.reset('control' in announcement && typeof announcement.control === 'string' ? announcement.control : undefined)
     }
     this.connectionId = announcement.connection_id
+    this.connectionSupportsTabExclusion = 'capabilities' in announcement &&
+      Array.isArray(announcement.capabilities) && announcement.capabilities.includes('tab-exclusion')
     if (this.relay) {
       this.relay.announcement = {
         connection_id: this.connectionId,
         protocol: announcement.protocol as string | number,
-        capabilities: [...this.capabilities],
+        capabilities: [...this.capabilities].filter(capability =>
+          capability !== 'tab-exclusion' || this.connectionSupportsTabExclusion),
         heartbeat: 'heartbeat' in announcement && typeof announcement.heartbeat === 'number' &&
           Number.isFinite(announcement.heartbeat) && announcement.heartbeat > 0 ? announcement.heartbeat : undefined,
       }
@@ -1610,6 +1616,7 @@ export class Murmur {
       update: topics => client.updateTabTopics(topics),
       state: includeRoster => ({
         stats: client.stats(),
+        connectionSupportsTabExclusion: client.connectionSupportsTabExclusion,
         preparation: relay.preparation,
         announcement: relay.announcement,
         outcomes: client.tabOutcomes(includeRoster),
@@ -1696,6 +1703,14 @@ export class Murmur {
   private applySharedState(state: State): void {
     const previous = this.sharedState
     this.sharedState = state
+    const connectionId = state.announcement?.connection_id ?? state.stats.connectionId
+    if (connectionId !== this.connectionId) {
+      this.connectionId = connectionId
+      this.connectionSupportsTabExclusion = false
+    }
+    if (connectionId !== undefined && state.connectionSupportsTabExclusion !== undefined) {
+      this.connectionSupportsTabExclusion = state.connectionSupportsTabExclusion
+    }
     if (previous?.stats.connected !== state.stats.connected) {
       this.capabilities.clear()
       this.presenceSupported = undefined
