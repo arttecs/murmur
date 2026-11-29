@@ -2,6 +2,7 @@
 
 namespace Arttecs\Murmur\Server;
 
+use Arttecs\Murmur\Server\Http\DirectSseWriter;
 use Arttecs\Murmur\Server\Sse\Frame;
 use Closure;
 use React\Stream\WritableStreamInterface;
@@ -93,9 +94,11 @@ class Connection
         $this->metrics?->increment('murmur_bytes_sent_total', $bytes);
 
         if (! $writable) {
-            $this->bufferedBytes += $bytes;
+            if (! $this->stream instanceof DirectSseWriter) {
+                $this->bufferedBytes += $bytes;
+            }
 
-            if ($this->bufferedBytes > $this->maxBufferBytes) {
+            if ($this->pendingBytes() > $this->maxBufferBytes) {
                 $this->metrics?->increment('murmur_slow_consumers_total');
                 $this->close('slow_consumer');
             }
@@ -104,10 +107,17 @@ class Connection
         return true;
     }
 
+    /** Count bytes under backpressure according to the stream's transport. */
+    protected function pendingBytes(): int
+    {
+        return $this->stream instanceof DirectSseWriter ? $this->stream->bufferedBytes() : $this->bufferedBytes;
+    }
+
     /** Drop ephemeral frames under backpressure without affecting durable events. */
     public function sendWhisper(string $frame): void
     {
-        if ($this->bufferedBytes > $this->maxBufferBytes / 2 || $this->bufferedBytes + strlen($frame) > $this->maxBufferBytes) {
+        $pending = $this->pendingBytes();
+        if ($pending > $this->maxBufferBytes / 2 || $pending + strlen($frame) > $this->maxBufferBytes) {
             $this->metrics?->increment('murmur_whispers_dropped_total', labels: ['reason' => 'slow']);
 
             return;
@@ -170,6 +180,10 @@ class Connection
     public function end(?string $frame = null, string $reason = 'shutdown'): void
     {
         $this->closeReason ??= $reason;
+
+        if ($this->stream instanceof DirectSseWriter) {
+            $this->stream->deferFinalWrite();
+        }
 
         if ($frame !== null) {
             $this->writeFrame($frame);

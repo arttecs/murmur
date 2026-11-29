@@ -300,6 +300,7 @@ class Server
             $accepting,
             $this->metrics,
             $registry,
+            fn (ResponseInterface $response, ConnectionInterface $client): ResponseInterface => $this->finishResponse($response, 'GET /sse', $client),
         );
         $publish = $this->config->publishEnabled && $this->log instanceof MemoryEventLog
             ? new PublishHandler($this->config, $this->log, $this->forwardPublish)

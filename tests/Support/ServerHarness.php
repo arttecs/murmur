@@ -123,11 +123,12 @@ class ServerHarness
     /**
      * Open a raw subscription without reading its response.
      */
-    public function subscribeWithoutReading(string $path): ConnectionInterface
+    public function subscribeWithoutReading(string $path, bool $legacy = false): ConnectionInterface
     {
         $client = $this->connect();
         $client->pause();
-        $client->write("GET {$path} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        $expect = $legacy ? "Expect: test-fallback\r\n" : '';
+        $client->write("GET {$path} HTTP/1.1\r\nHost: localhost\r\n{$expect}\r\n");
 
         return $client;
     }

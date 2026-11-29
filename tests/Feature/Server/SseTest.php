@@ -138,9 +138,9 @@ it('releases the connection when the client disconnects', function () {
     expect((string) $health->getBody())->toBe('{"status":"ok","connections":0}');
 });
 
-it('releases the TCP socket when a non-reading subscriber is evicted', function () {
+it('releases the TCP socket when the HTTP fallback evicts a non-reading subscriber', function () {
     $h = ServerHarness::start(['maxBufferBytes' => 65536]);
-    $client = $h->subscribeWithoutReading('/sse?topics=news');
+    $client = $h->subscribeWithoutReading('/sse?topics=news', legacy: true);
 
     try {
         expect((string) $h->pollHealth(1)->getBody())->toBe('{"status":"ok","connections":1}');
