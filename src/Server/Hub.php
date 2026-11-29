@@ -23,10 +23,12 @@ class Hub
      */
     protected array $topics = [];
 
+    private ConnectionCloseListener $closeListener;
+
     /**
      * The topics subscribed to by each connection.
      *
-     * @var SplObjectStorage<Connection, array{topics: list<string>, startedAt: int|float|null, slice: int}>
+     * @var SplObjectStorage<Connection, HubSubscription>
      */
     protected SplObjectStorage $connections;
 
@@ -63,6 +65,13 @@ class Hub
         }
 
         $this->connections = new SplObjectStorage;
+        $this->closeListener = new ConnectionCloseListener(function (string $reason, Connection $connection): void {
+            $this->recordClose($connection, $reason);
+            $this->detach($connection);
+            if ($connection instanceof HeldConnection) {
+                $this->presence?->detach($connection, $reason);
+            }
+        });
 
         for ($slice = 0; $slice < $heartbeatSlices; $slice++) {
             $this->heartbeatBuckets[] = new SplObjectStorage;
@@ -80,15 +89,19 @@ class Hub
             return;
         }
 
-        $attachment = ['startedAt' => null];
+        $startedAt = null;
         $change = [];
-        $topics = array_values(array_unique($topics));
+        if (count($topics) !== 1 || ! array_is_list($topics)) {
+            $topics = array_values(array_unique($topics));
+        }
 
         if (isset($this->connections[$connection])) {
             $attachment = $this->connections[$connection];
+            $slice = $attachment->slice;
+            $startedAt = $attachment->startedAt;
             if ($this->lifecycle !== null) {
-                $added = array_values(array_diff($topics, $attachment['topics']));
-                $removed = array_values(array_diff($attachment['topics'], $topics));
+                $added = array_values(array_diff($topics, $attachment->topics));
+                $removed = array_values(array_diff($attachment->topics, $topics));
                 if ($added !== [] || $removed !== []) {
                     $change = compact('added', 'removed');
                 }
@@ -97,24 +110,18 @@ class Hub
             $this->removeSubscriptions($connection);
             unset($this->connections[$connection]);
         } else {
-            $connection->onClose(function (string $reason) use ($connection): void {
-                $this->recordClose($connection, $reason);
-                $this->detach($connection);
-                if ($connection instanceof HeldConnection) {
-                    $this->presence?->detach($connection, $reason);
-                }
-            });
+            $connection->onClose($this->closeListener);
 
             if ($this->lifecycle !== null) {
-                $attachment['startedAt'] = hrtime(true);
+                $startedAt = hrtime(true);
                 $this->recordLifecycle($connection, $topics);
             }
 
-            $attachment['slice'] = $this->heartbeatSliceFor();
-            $this->heartbeatBuckets[$attachment['slice']][$connection] = null;
+            $slice = $this->heartbeatSliceFor();
+            $this->heartbeatBuckets[$slice][$connection] = null;
         }
 
-        $this->connections[$connection] = ['topics' => $topics] + $attachment;
+        $this->connections[$connection] = new HubSubscription($topics, $slice, $startedAt);
 
         foreach ($topics as $topic) {
             $subscribers = $this->topics[$topic] ?? null;
@@ -150,10 +157,10 @@ class Hub
     protected function recordClose(Connection $connection, string $reason): void
     {
         $attachment = $this->connections[$connection] ?? null;
-        $startedAt = $attachment['startedAt'] ?? null;
+        $startedAt = $attachment?->startedAt;
 
         if ($startedAt !== null) {
-            $this->recordLifecycle($connection, $attachment['topics'], [
+            $this->recordLifecycle($connection, $attachment->topics, [
                 'durationSeconds' => (hrtime(true) - $startedAt) / 1_000_000_000.0,
                 'reason' => $reason,
             ]);
@@ -189,7 +196,7 @@ class Hub
             return;
         }
 
-        $slice = $this->connections[$connection]['slice'];
+        $slice = $this->connections[$connection]->slice;
         $this->removeSubscriptions($connection);
         unset($this->connections[$connection], $this->heartbeatBuckets[$slice][$connection]);
     }
@@ -223,7 +230,7 @@ class Hub
      */
     protected function removeSubscriptions(Connection $connection): void
     {
-        foreach ($this->connections[$connection]['topics'] as $topic) {
+        foreach ($this->connections[$connection]->topics as $topic) {
             $subscribers = $this->topics[$topic];
 
             if ($subscribers instanceof Connection) {

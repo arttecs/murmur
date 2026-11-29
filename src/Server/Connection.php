@@ -32,7 +32,7 @@ class Connection
     /**
      * The listeners to notify when the connection closes.
      *
-     * @var list<callable(string): void>
+     * @var list<callable(string): void|ConnectionCloseListener>
      */
     protected array $closeListeners = [];
 
@@ -216,7 +216,7 @@ class Connection
             $this->closeListeners = [];
 
             foreach ($listeners as $listener) {
-                $listener($this->closeReason);
+                $this->notifyClose($listener);
             }
         }
     }
@@ -224,17 +224,29 @@ class Connection
     /**
      * Register a listener for the connection's close event, or call it now if already closed.
      *
-     * @param  callable(string): void  $listener
+     * @param  (callable(string): void)|ConnectionCloseListener  $listener
      */
     public function onClose(callable $listener): void
     {
         if ($this->closed) {
-            $listener($this->closeReason);
+            $this->notifyClose($listener);
 
             return;
         }
 
         $this->closeListeners[] = $listener;
+    }
+
+    /** Supply the connection to shared close listeners. */
+    private function notifyClose(callable $listener): void
+    {
+        if ($listener instanceof ConnectionCloseListener) {
+            $listener($this->closeReason, $this);
+
+            return;
+        }
+
+        $listener($this->closeReason);
     }
 
     /**
