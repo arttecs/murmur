@@ -4,6 +4,7 @@ namespace Arttecs\Murmur\Server;
 
 use Arttecs\Murmur\Server\Auth\Member;
 use Arttecs\Murmur\Server\Http\HeldConnection;
+use Closure;
 
 /**
  * Current subscription state for a live stream.
@@ -13,6 +14,7 @@ use Arttecs\Murmur\Server\Http\HeldConnection;
 final readonly class RegisteredSubscription
 {
     /**
+     * @param  (Closure(): void)|SubscriptionExpiry  $expiry
      * @param  list<string>  $topics
      * @param  array<string, array{topic: string, expiry: int, member: ?Member}>  $coverage
      */
@@ -21,6 +23,6 @@ final readonly class RegisteredSubscription
         public array $topics,
         public array $coverage,
         public int $rev,
-        public SubscriptionExpiry $expiry,
+        public Closure|SubscriptionExpiry $expiry,
     ) {}
 }

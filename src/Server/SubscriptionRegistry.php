@@ -32,6 +32,8 @@ class SubscriptionRegistry
 
     protected RateLimiter $whisperLimiter;
 
+    private ConnectionCloseListener $closeListener;
+
     /**
      * Create the registry and its node identity.
      *
@@ -48,6 +50,16 @@ class SubscriptionRegistry
         $this->node = $node ?? bin2hex(random_bytes(8));
         $this->limiter = new RateLimiter($config->subscriptionChangesPerMinute);
         $this->whisperLimiter = new RateLimiter($config->whispersPerMinute, $config->maxConnections);
+        $this->closeListener = new ConnectionCloseListener(function (string $reason, HeldConnection $connection): void {
+            $handle = $connection->handle;
+            $expiry = $this->streams[$handle]->expiry ?? null;
+            unset($this->streams[$handle]);
+            $this->limiter->forget($handle);
+            $this->whisperLimiter->forget($handle);
+            if ($expiry instanceof SubscriptionExpiry) {
+                $expiry->schedule(null);
+            }
+        });
     }
 
     /**
@@ -60,21 +72,27 @@ class SubscriptionRegistry
     public function register(HeldConnection $connection, array $topics, array $grants, Closure $expire): string
     {
         $handle = $connection->handle;
-        $expiry = new SubscriptionExpiry($this->loop, $expire);
         $rev = 0;
-        $topics = array_values(array_unique($topics));
+        if (count($topics) !== 1 || ! array_is_list($topics)) {
+            $topics = array_values(array_unique($topics));
+        }
         $coverage = static::mergeCoverage([], $grants, 0, $this->config->presenceMaxMemberBytes);
         $expiresAt = static::partition($topics, $coverage)[2];
         $coverage = $this->trimCoverage($coverage, $topics);
 
+        $previous = $this->streams[$handle]->expiry ?? null;
+        $expiry = $expiresAt === null ? $expire : new SubscriptionExpiry($this->loop, $expire);
         $this->streams[$handle] = new RegisteredSubscription($connection, $topics, $coverage, $rev, $expiry);
-        $connection->onClose(function () use ($handle, $expiry): void {
-            unset($this->streams[$handle]);
-            $this->limiter->forget($handle);
-            $this->whisperLimiter->forget($handle);
-            $expiry->schedule(null);
-        });
-        $expiry->schedule($expiresAt);
+
+        if ($previous === null) {
+            $connection->onClose($this->closeListener);
+        } elseif ($previous instanceof SubscriptionExpiry) {
+            $connection->onClose(static fn () => $previous->schedule(null));
+        }
+
+        if ($expiry instanceof SubscriptionExpiry) {
+            $expiry->schedule($expiresAt);
+        }
 
         return ControlCredential::issue($this->config->secret, $this->node, $handle);
     }
@@ -179,8 +197,15 @@ class SubscriptionRegistry
         $coverage = $this->trimCoverage($coverage, $topics);
         $expiresAt = SubscriptionExpiry::deadline($expiresAt, $now);
         $expiry = $stream->expiry;
+        $deadline = $topics === [] ? 0 : $expiresAt;
+        if ($deadline !== null && $expiry instanceof Closure) {
+            $expiry = new SubscriptionExpiry($this->loop, $expiry);
+        }
+
         $this->streams[$handle] = new RegisteredSubscription($connection, $topics, $coverage, $rev, $expiry);
-        $expiry->schedule($topics === [] ? 0 : $expiresAt);
+        if ($expiry instanceof SubscriptionExpiry) {
+            $expiry->schedule($deadline);
+        }
 
         $position = $this->hub->position();
         if ($position !== null) {
