@@ -1,3 +1,4 @@
+import { PresenceChannel, presenceEvents, presencePrefix } from './presence.js'
 import { FetchSource } from './fetch-source.js'
 import { retryAfterDelay } from './retry-after.js'
 import { Channel, type ChannelListeners } from './channel.js'
@@ -115,6 +116,9 @@ export interface MurmurStats {
   /** The number of currently joined channels. */
   channels: number
 
+  /** The number of currently joined presence channels. */
+  presenceChannels: number
+
   /** The number of independent streams that have not closed. */
   streams: number
 
@@ -168,6 +172,10 @@ type JoinedTopic = {
 
 /** The prefix that identifies a private topic on the server. */
 const privatePrefix = 'private-'
+
+function requiresToken(topic: string): boolean {
+  return topic.startsWith(privatePrefix) || topic.startsWith(presencePrefix)
+}
 
 /** The maximum number of simultaneous built-in authorization requests per attempt. */
 const authorizationConcurrency = 4
@@ -302,6 +310,11 @@ export class Murmur {
 
   /** Capabilities announced on the current connection. */
   protected readonly capabilities = new Set<string>()
+  protected presenceSupported?: boolean
+  protected readonly unsupportedPresence = new Set<string>()
+
+  /** Presence joins that were left locally before the server removed their topics. */
+  protected readonly presenceAwaitingRemoval = new Set<string>()
 
   /** Whether automatic transport negotiation is enabled. */
   protected readonly autoTransport: boolean
@@ -412,7 +425,7 @@ export class Murmur {
     this.transport = new Transport(
       this.retryOptions,
       (signal, lastEventId) => this.prepareStream(signal, lastEventId),
-      (event, data) => this.receive(event, data),
+      (event, data, id) => this.receive(event, data, id),
       (event, _madeProgress, kind) => {
         this.openTransport = kind
         this.capabilities.clear()
@@ -423,6 +436,7 @@ export class Murmur {
           }
           this.counts.connections++
         } else {
+          this.presenceSupported = undefined
           this.resetLiveSession()
           this.attemptSubscriptions = []
           this.counts.disconnections++
@@ -447,6 +461,11 @@ export class Murmur {
   /** Joins a private channel and authorizes its topic before connecting. */
   public private(name: string): Channel {
     return this.join('private:' + name, privatePrefix + name)
+  }
+
+  /** Joins a presence channel and authorizes its topic before connecting. */
+  public presence(name: string): PresenceChannel {
+    return this.join('presence:' + name, presencePrefix + name, PresenceChannel)
   }
 
   /** Opens an independent stream using a server-issued subscription URL. */
@@ -482,6 +501,7 @@ export class Murmur {
   public leave(name: string): void {
     this.leaveSubscription(name, false)
     this.leaveSubscription(name, true)
+    this.leaveSubscription(name, 'presence')
   }
 
   /**
@@ -489,8 +509,8 @@ export class Murmur {
    *
    * @internal
    */
-  public leaveSubscription(name: string, isPrivate: boolean): void {
-    const key = (isPrivate ? 'private:' : 'public:') + name
+  public leaveSubscription(name: string, isPrivate: boolean | 'presence'): void {
+    const key = (isPrivate === 'presence' ? 'presence:' : isPrivate ? 'private:' : 'public:') + name
     const subscription = this.channels.get(key)
     if (!subscription) {
       return
@@ -501,6 +521,7 @@ export class Murmur {
     subscription.channel.detach()
     this.channels.delete(key)
     const topic = subscription.channel.name
+    if (subscription.channel instanceof PresenceChannel && this.liveSession) this.presenceAwaitingRemoval.add(topic)
     if (![...this.channels.values()].some(({ channel }) => channel.name === topic)) {
       this.topics.delete(topic)
       this.deniedTopics.delete(topic)
@@ -518,10 +539,12 @@ export class Murmur {
     this.scheduleConnection()
   }
 
-  /** Retries authorization for one denied private channel or all denied private channels. */
+  /** Retries authorization for denied channels with this name, or for all denied channels. */
   public reauthorize(name?: string): void {
     if (name !== undefined) {
-      if (!this.deniedTopics.delete(privatePrefix + name)) {
+      const privateDenied = this.deniedTopics.delete(privatePrefix + name)
+      const presenceDenied = this.deniedTopics.delete(presencePrefix + name)
+      if (!privateDenied && !presenceDenied) {
         return
       }
     } else if (this.deniedTopics.size > 0) {
@@ -565,6 +588,7 @@ export class Murmur {
       ...this.counts,
       connected: this.transport.connected,
       channels: this.channels.size,
+      presenceChannels: [...this.channels.values()].filter(({ channel }) => channel instanceof PresenceChannel).length,
       streams: this.streams.size,
       lastEventId: this.transport.replayCursor,
       connectionId: this.connectionId,
@@ -595,24 +619,37 @@ export class Murmur {
     }
     this.cachedTokens.clear()
     this.deniedTopics.clear()
+    this.unsupportedPresence.clear()
     this.updateEvents()
     this.reportPreparation('disconnected')
     this.preparationListeners.clear()
   }
 
   /** Creates a subscription or returns the existing channel for the same name and kind. */
-  protected join(key: string, topic: string): Channel {
+  protected join(key: string, topic: string): Channel
+  protected join(key: string, topic: string, ChannelType: typeof PresenceChannel): PresenceChannel
+  protected join(key: string, topic: string, ChannelType: typeof Channel = Channel): Channel {
     const existing = this.channels.get(key)
     if (existing) {
       return existing.channel
     }
 
     const listeners: ChannelListeners = new Map()
-    const channel = new Channel(topic, this.options.namespace ?? 'App.Events', listeners, () => this.updateEvents())
+    const channel = new ChannelType(topic, this.options.namespace ?? 'App.Events', listeners, () => this.updateEvents())
     if (!this.closed) {
       const joinedTopic = this.topics.get(topic) ?? { pending: true }
       this.topics.set(topic, joinedTopic)
       this.channels.set(key, { channel, listeners, topic: joinedTopic })
+      if (channel instanceof PresenceChannel) {
+        if (this.activeTopics.has(topic) || this.presenceAwaitingRemoval.has(topic)) {
+          joinedTopic.pending = true
+          this.resetLiveSession()
+        }
+        this.updateEvents()
+        queueMicrotask(() => {
+          if (this.channels.get(key)?.channel === channel) this.reportUnsupportedPresence(channel)
+        })
+      }
       this.scheduleConnection()
     }
     return channel
@@ -721,6 +758,7 @@ export class Murmur {
     this.transport.close()
     this.resetLiveSession()
     this.capabilities.clear()
+    this.presenceSupported = undefined
     this.openTransport = undefined
     this.attemptSubscriptions = []
     if (wasConnected) {
@@ -737,6 +775,7 @@ export class Murmur {
 
   /** Invalidates control work before the stream is replaced or closed. */
   private resetLiveSession(): void {
+    this.presenceAwaitingRemoval.clear()
     this.liveSession?.abort()
     this.liveSession = undefined
     this.liveAuthorization = undefined
@@ -781,7 +820,7 @@ export class Murmur {
         retry = false
         const subscriptions = [...this.channels.values()]
         const requested = [...new Set(subscriptions.map(({ channel }) => channel.name))]
-        const privateTopics = requested.filter(topic => topic.startsWith(privatePrefix) && !this.deniedTopics.has(topic))
+        const privateTopics = requested.filter(topic => requiresToken(topic) && !this.deniedTopics.has(topic))
         if (this.renewalDueBy !== undefined) {
           renewTopics = this.grantsDueForRenewal(privateTopics, this.renewalDueBy)
           this.renewalDueBy = undefined
@@ -820,6 +859,7 @@ export class Murmur {
         }
         if (!wasRetry && renewing.length === 0 &&
           topics.length === this.activeTopics.size && topics.every(topic => this.activeTopics.has(topic))) {
+          this.presenceAwaitingRemoval.clear()
           this.queueLiveConfirmations(subscriptions)
           this.confirmLiveJoins()
           retry = hasDeferred || deferRenewal
@@ -842,23 +882,29 @@ export class Murmur {
               const position = previous.get(topic)
               return [topic, position === undefined ? result.position : position]
             }))
+          for (const topic of this.presenceAwaitingRemoval) {
+            if (!this.activeTopics.has(topic)) this.presenceAwaitingRemoval.delete(topic)
+          }
           for (const [subscription] of this.liveConfirmations) {
             if (!this.activeTopics.has(subscription.channel.name)) this.liveConfirmations.delete(subscription)
           }
-          if (!resendGrants && result.denied.some(topic => previous.has(topic))) {
-            resendGrants = true
-            retry = true
-            continue
-          }
-          for (const topic of result.denied) {
+          const retryCoverage = !resendGrants &&
+            result.denied.some(topic => previous.has(topic) && !topic.startsWith(presencePrefix))
+          const denied = retryCoverage ? result.denied.filter(topic => topic.startsWith(presencePrefix)) : result.denied
+          for (const topic of denied) {
             const joined = this.topics.get(topic)
             if (joined) joined.pending = true
           }
           for (const subscription of this.attachedSubscriptions) {
-            if (result.denied.includes(subscription.channel.name)) this.attachedSubscriptions.delete(subscription)
+            if (denied.includes(subscription.channel.name)) this.attachedSubscriptions.delete(subscription)
           }
-          this.deny(result.denied.filter(topic => this.topics.has(topic)), 403)
+          this.deny(denied.filter(topic => this.topics.has(topic)), 403)
           signal.throwIfAborted()
+          if (retryCoverage) {
+            resendGrants = true
+            retry = true
+            continue
+          }
           this.queueLiveConfirmations(subscriptions)
           if (renewing.length === 0 || this.renewalExpiry !== result.expiresAt) this.scheduleRenewal(result.expiresAt)
           this.confirmLiveJoins()
@@ -987,9 +1033,12 @@ export class Murmur {
   /** Synchronizes the stream's named events with the active channel listeners. */
   protected updateEvents(): void {
     const events = new Set<string>()
-    for (const { listeners } of this.channels.values()) {
+    for (const { channel, listeners } of this.channels.values()) {
+      if (channel instanceof PresenceChannel) {
+        for (const event of presenceEvents) events.add(event)
+      }
       for (const event of listeners.keys()) {
-        events.add(event)
+        if (!presenceEvents.some(name => name === event)) events.add(event)
       }
     }
     this.transport.setEvents(events)
@@ -1030,8 +1079,12 @@ export class Murmur {
   /** Builds a stream request for the current subscriptions. */
   protected async prepareStream(signal: AbortSignal, lastEventId: string | undefined): Promise<StreamAttempt | undefined> {
     this.capabilities.clear()
+    this.presenceSupported = undefined
+    for (const { channel } of this.channels.values()) {
+      if (channel instanceof PresenceChannel) channel.discardPartialSnapshot()
+    }
     const requested = [...this.topics.keys()]
-    const privateTopics = requested.filter(topic => topic.startsWith(privatePrefix))
+    const privateTopics = requested.filter(topic => requiresToken(topic))
     await this.authorize(privateTopics.filter(topic => !this.deniedTopics.has(topic)), signal)
     signal.throwIfAborted()
 
@@ -1211,7 +1264,7 @@ export class Murmur {
       channel.authorizationDenied(status)
     }
     for (const topic of denied) {
-      this.emit('unauthorized', status, topic.slice(privatePrefix.length))
+      this.emit('unauthorized', status, topic.slice(topic.startsWith(presencePrefix) ? presencePrefix.length : privatePrefix.length))
     }
   }
 
@@ -1279,7 +1332,7 @@ export class Murmur {
   }
 
   /** Dispatches a stream event to its channel or emits a gap notification. */
-  protected receive(event: string, data: string): void {
+  protected receive(event: string, data: string, id?: string): void {
     this.confirmLiveJoins()
     if (event === 'murmur.heartbeat') return
     if (event === 'murmur.connected') {
@@ -1296,6 +1349,20 @@ export class Murmur {
       return
     }
 
+    if (presenceEvents.some(name => name === event)) {
+      if (this.presenceSupported !== true) return
+      let frame: Record<string, unknown> | null
+      try {
+        frame = JSON.parse(data)
+      } catch {
+        return
+      }
+      if (typeof frame?.topic !== 'string' || this.deniedTopics.has(frame.topic)) return
+      const channel = this.channels.get('presence:' + frame.topic.slice(presencePrefix.length))?.channel
+      if (channel instanceof PresenceChannel && channel.name === frame.topic) channel.receivePresence(event, frame, id)
+      return
+    }
+
     const envelope = parseEnvelope(data)
     if (envelope === undefined) {
       return
@@ -1307,6 +1374,9 @@ export class Murmur {
     const subscriptions = [this.channels.get('public:' + topic)]
     if (topic.startsWith(privatePrefix)) {
       subscriptions.push(this.channels.get('private:' + topic.slice(privatePrefix.length)))
+    }
+    if (topic.startsWith(presencePrefix) && !this.deniedTopics.has(topic)) {
+      subscriptions.push(this.channels.get('presence:' + topic.slice(presencePrefix.length)))
     }
     for (const subscription of subscriptions) {
       for (const callback of subscription?.listeners.get(event) ?? []) {
@@ -1364,6 +1434,7 @@ export class Murmur {
         if (typeof capability === 'string') this.capabilities.add(capability)
       }
     }
+    this.presenceSupported = this.capabilities.has('presence')
     if (this.autoTransport && !this.eventSourcePinned && this.openTransport === 'eventsource') {
       this.promotedToFetch = this.capabilities.has('post')
       this.nextTransport = this.promotedToFetch ? 'fetch' : 'eventsource'
@@ -1373,10 +1444,22 @@ export class Murmur {
       this.subscriptionSync.reset('control' in announcement && typeof announcement.control === 'string' ? announcement.control : undefined)
     }
     this.connectionId = announcement.connection_id
+    for (const { channel } of this.channels.values()) {
+      if (channel instanceof PresenceChannel) this.reportUnsupportedPresence(channel)
+    }
     if (announcement.protocol !== 1 && !this.protocolMismatchReported) {
       this.protocolMismatchReported = true
       this.emit('error', new Error(`Murmur server announced protocol ${JSON.stringify(announcement.protocol)}; expected 1.`))
     }
+  }
+
+  /** Reports missing presence support once for each topic in this client. */
+  protected reportUnsupportedPresence(channel: PresenceChannel): void {
+    if (this.presenceSupported !== false || this.deniedTopics.has(channel.name)) return
+    channel.clearMembers()
+    if (this.unsupportedPresence.has(channel.name)) return
+    this.unsupportedPresence.add(channel.name)
+    channel.reportPresenceError('unsupported')
   }
 
   /** Notifies listeners of a client event. */
