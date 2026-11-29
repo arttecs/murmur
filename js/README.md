@@ -36,6 +36,28 @@ For a page on another origin, add the page’s origin to the server’s `MURMUR_
 
 When the server advertises live subscriptions, joins, leaves, and private token renewals share the open stream. `subscriptionTimeoutMs` defaults to 5000. If a join or leave cannot be applied live, the client reconnects with the desired channels. `stats().subscriptionChanges` counts requests sent, including retries, and `stats().subscriptionFallbacks` counts changes that triggered a reconnect.
 
+## Sharing one connection between tabs
+
+Set `shareAcrossTabs: true` to share channel subscriptions across tabs. Pass the same option to Laravel Echo when using `MurmurConnector`.
+
+```js
+const murmur = new Murmur({
+  url: 'https://events.example.com/sse',
+  authEndpoint: '/broadcasting/auth',
+  shareAcrossTabs: true,
+})
+```
+
+Sharing requires a browser document with Web Locks and BroadcastChannel. Browsers without them, workers, and Node use their own connection. The default group key is derived from the stream URL, auth endpoint, and namespace. Only tabs on the same origin that represent the **same authenticated user** should share a key. The leader authorizes and renews subscriptions using its credentials, including channels joined by followers. Use `shareAcrossTabs: { key: 'account-123' }` to isolate groups for different accounts or authorization contexts. Use an application identifier as the key and keep credentials out of it.
+
+One tab holds the stream for the union of the group's subscriptions. The other tabs retain their own listeners, presence rosters, and whisper promises. `stats().sharing` reports `off`, `unsupported`, `leader`, or `follower`. The leader also reports `stats().tabs`, including itself. Followers mirror the shared stream status and retain their own subscription counts and replay cursors.
+
+When the leader closes or enters the back/forward cache, another tab can take over. A follower that stops hearing from the leader can also take over after the heartbeat watchdog expires. The new leader waits up to 150 ms for replay cursors, reopens from the oldest known cursor, and each tab skips events it has already handled. Replay remains subject to the server's retention and replay limits. A frozen leader can keep its connection open until its tab runs again or the browser closes it. At server capacity, a takeover retries and waits for a free slot like any new connection. `closeWhenHiddenMs` suspends the stream only while all participating tabs are hidden.
+
+With a server that advertises `tab-exclusion`, Murmur and Echo return a tab-suffixed socket ID. Send it as `X-Socket-ID` so Laravel's `toOthers()` excludes the acting tab while the other tabs still receive the event. Echo's axios interceptor uses this value. Custom fetch interceptors can read `echo.socketId()` per request. On older servers, `toOthers()` excludes every tab sharing the connection. An event a tab excluded itself from immediately before a leader change can reach that tab after the change.
+
+The leader sends followers' whispers using its control credential and loops accepted whispers to the other tabs. Locally looped whispers have no member metadata. Browser tabs on different origins, worker-based sharing, and the independent streams opened by `client.stream(url)` are outside the shared group.
+
 ## Liveness
 
 Murmur resumes from the last replay cursor when an open stream goes quiet. Automatic watchdog timing requires a server that advertises `heartbeat`. The timeout is twice that interval plus five seconds. A numeric `heartbeatTimeoutMs` also enables the watchdog against older servers. Their idle heartbeats are SSE comments, so the client will reconnect idle streams when the timeout elapses. Heartbeats and other delivered stream events refresh the deadline, including on independent streams opened with `client.stream(url)`. The shared connection reports inactivity retries in `stats().staleReconnects`.
