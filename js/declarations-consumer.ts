@@ -17,3 +17,12 @@ export function verifyLivenessTypes(options: Echo.MurmurConnectorOptions, client
   options.lifecycle = false
   return client.stats().staleReconnects
 }
+
+/** Uses presence membership callbacks through both published entry points. */
+export function verifyPresenceTypes(client: Murmur.Murmur, connector: Echo.MurmurConnector): Murmur.PresenceMember[] {
+  const channel: Murmur.PresenceChannel = client.presence('room')
+  channel.here(() => {}).joining(() => {}).leaving(() => {}).presenceError(() => {})
+  connector.presenceChannel('room').here(() => {}).joining(() => {}).leaving(() => {}).error(() => {})
+  connector.join('room').leave()
+  return channel.members()
+}

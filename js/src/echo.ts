@@ -1,3 +1,4 @@
+import { presencePrefix, type PresenceChannel, type PresenceError, type PresenceMember } from './presence.js'
 import type { Channel } from './channel.js'
 import { Murmur, type AuthOptions, type MurmurOptions } from './client.js'
 import { invokeListener } from './invoke-listener.js'
@@ -77,7 +78,7 @@ class MurmurEchoChannel {
   /** The callbacks notified when the channel attaches or recovers from a failure. */
   protected readonly subscriptions = new Set<CallableFunction>()
 
-  /** The callbacks notified of a denied private authorization request. */
+  /** The callbacks notified of authorization and presence errors. */
   protected readonly errors = new Set<CallableFunction>()
 
   /** Whether attachment has already been reported since this channel joined or the connection failed. */
@@ -188,8 +189,8 @@ class MurmurEchoChannel {
     }
   }
 
-  /** Notifies this channel's error callbacks of its denied authorization status. */
-  protected unauthorized(status: number): void {
+  /** Notifies this channel's error callbacks. */
+  protected unauthorized(status: number | PresenceError): void {
     for (const callback of [...this.errors]) {
       if (this.active) {
         invokeListener(() => callback(status))
@@ -228,6 +229,42 @@ class MurmurEchoPrivateChannel extends MurmurEchoChannel {
   public whisper(_event: string, _data: Record<string, unknown>): this {
     this.onWhisper()
     return this
+  }
+}
+
+function echoMember({ id, info }: PresenceMember): object {
+  return info !== null && typeof info === 'object' ? info : { id }
+}
+
+/** Adapts membership events to Echo's user info payloads. */
+export class MurmurEchoPresenceChannel extends MurmurEchoPrivateChannel {
+  public constructor(
+    protected override readonly channel: PresenceChannel,
+    formatter: EventFormatter,
+    onWhisper: () => void,
+    protected readonly onLeave: () => void,
+  ) {
+    super(channel, formatter, onWhisper)
+    channel.presenceError(error => this.unauthorized(error))
+  }
+
+  public here(callback: CallableFunction): this {
+    if (this.active) this.channel.here(members => callback(members.map(echoMember)))
+    return this
+  }
+
+  public joining(callback: CallableFunction): this {
+    if (this.active) this.channel.joining(member => callback(echoMember(member)))
+    return this
+  }
+
+  public leaving(callback: CallableFunction): this {
+    if (this.active) this.channel.leaving(member => callback(echoMember(member)))
+    return this
+  }
+
+  public leave(): void {
+    if (this.active) this.onLeave()
   }
 }
 
@@ -328,9 +365,21 @@ export class MurmurConnector {
     throw new Error('Murmur does not support encrypted private channels.')
   }
 
-  /** Rejects presence channels because Murmur does not support them. */
-  public presenceChannel(_name: string): never {
-    throw new Error('Murmur does not support presence channels.')
+  /** Returns or joins the presence channel with the given name. */
+  public presenceChannel(name: string): MurmurEchoPresenceChannel {
+    const topic = presencePrefix + name
+    const existing = this.channels[topic]
+    if (existing instanceof MurmurEchoPresenceChannel) return existing
+    const channel = new MurmurEchoPresenceChannel(
+      this.client.presence(name), this.formatter, () => this.warnAboutWhispers(), () => this.leaveChannel(topic),
+    )
+    this.track(topic, channel)
+    return channel
+  }
+
+  /** Joins a presence channel. */
+  public join(name: string): MurmurEchoPresenceChannel {
+    return this.presenceChannel(name)
   }
 
   /** Listens to an event on the given public channel. */
@@ -338,10 +387,11 @@ export class MurmurConnector {
     return this.channel(name).listen(event, callback)
   }
 
-  /** Leaves the public and private variants of the given channel. */
+  /** Leaves the public, private, and presence variants of the given channel. */
   public leave(name: string): void {
     this.leaveChannel(name)
     this.leaveChannel(privatePrefix + name)
+    this.leaveChannel(presencePrefix + name)
   }
 
   /** Leaves exactly the channel registered under the supplied wire name. */
@@ -353,6 +403,10 @@ export class MurmurConnector {
 
     channel.detach()
     delete this.channels[name]
+    if (channel instanceof MurmurEchoPresenceChannel) {
+      this.client.leaveSubscription(name.slice(presencePrefix.length), 'presence')
+      return
+    }
     const isPrivate = channel instanceof MurmurEchoPrivateChannel
     this.client.leaveSubscription(isPrivate ? name.slice(privatePrefix.length) : name, isPrivate)
   }
