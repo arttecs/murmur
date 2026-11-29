@@ -26,6 +26,9 @@ class PendingRequests
     /** Active requests by their opaque identifier. */
     protected array $pending = [];
 
+    /** Requests held at capacity until their deadline, which do not count toward it. */
+    protected array $held = [];
+
     /** Relay requests waiting for space in the outbound pipe. */
     protected array $queued = [];
 
@@ -61,7 +64,7 @@ class PendingRequests
             return resolve(null);
         }
 
-        $atCapacity = $maxPending !== null && count($this->pending) >= $maxPending;
+        $atCapacity = $maxPending !== null && count($this->pending) - count($this->held) >= $maxPending;
         if ($atCapacity && ! $waitForDrain) {
             return resolve(null);
         }
@@ -76,6 +79,8 @@ class PendingRequests
         $timer = $this->deadline($request, hrtime(true) / 1e9 + $timeout, $timeout);
         $this->pending[$request] = [$deferred, $timer, $accept, $atCapacity ? null : $lost];
         if ($atCapacity) {
+            $this->held[$request] = true;
+
             return $deferred->promise();
         }
 
@@ -137,7 +142,7 @@ class PendingRequests
         }
 
         [$deferred, $timer] = $this->pending[$request];
-        unset($this->pending[$request]);
+        unset($this->pending[$request], $this->held[$request]);
         $this->dequeue($request);
         $this->loop->cancelTimer($timer);
         $deferred->resolve($value);

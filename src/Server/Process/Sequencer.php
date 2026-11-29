@@ -78,11 +78,12 @@ class Sequencer
     public function checkProgress(): void
     {
         $now = hrtime(true);
-        $late = $now - $this->lastCheck >= self::MONITOR_LATE_NS;
+        $gap = $now - $this->lastCheck;
+        $late = $gap >= self::MONITOR_LATE_NS;
         $this->lastCheck = $now;
         foreach ($this->outputs as $output) {
             if ($late) {
-                $output->rearmProgress($now);
+                $output->rearmProgress($now, $gap - (int) (self::MONITOR_INTERVAL * 1e9));
             }
             $output->checkProgress($now, $this->stallSeconds);
         }

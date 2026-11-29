@@ -2,6 +2,7 @@
 
 use Arttecs\Murmur\Server\Process\BatchLog;
 use Arttecs\Murmur\Server\Process\Channel;
+use Arttecs\Murmur\Server\Process\PendingRequests;
 use Arttecs\Murmur\Server\Process\Sequencer;
 use Arttecs\Murmur\Server\Relay\ChannelSubscriptionRelay;
 use Evenement\EventEmitter;
@@ -186,10 +187,39 @@ it('spares an idle worker and gives a blocked worker time to drain after a late 
     $sequencer->checkProgress();
     expect($killed)->toBe(0);
 
-    $lastCheck->setValue($sequencer, hrtime(true) - 1_000_000_000);
-    $started->setValue($output, hrtime(true) - 2_100_000_000);
+    $lastCheck->setValue($sequencer, hrtime(true) - 5_000_000_000);
+    $started->setValue($output, hrtime(true) - 5_050_000_000);
+    $blockedAt->setValue($output, hrtime(true) - 5_050_000_000);
+    $sequencer->checkProgress();
+    expect($killed)->toBe(0);
+
+    $lastCheck->setValue($sequencer, hrtime(true) - 250_000_000);
+    $started->setValue($output, hrtime(true) - 2_400_000_000);
     $sequencer->checkProgress();
     expect($killed)->toBe(1);
+});
+
+it('does not count calls held at capacity toward the capacity of later calls', function () {
+    $pipe = new SequencerTestPipe;
+    $channel = new Channel(new ThroughStream, $pipe);
+    $loop = new StreamSelectLoop;
+    $pending = new PendingRequests($loop, $channel);
+    $accept = fn (array $message): bool => true;
+    $requests = [];
+    foreach (range(1, 4) as $call) {
+        $pending->send(['type' => 'relay_send'], 5, $accept, maxPending: 2, waitForDrain: true);
+    }
+    $pipe->flush();
+    $requests = array_column($pipe->frames, 'request');
+    expect($requests)->toHaveCount(2);
+
+    foreach ($requests as $request) {
+        $pending->receive(['request' => $request], []);
+    }
+    $pending->send(['type' => 'relay_send'], 5, $accept, maxPending: 2, waitForDrain: true);
+    $pipe->flush();
+    expect($pipe->frames)->toHaveCount(3);
+    $pending->close();
 });
 
 it('queues locally backpressured relay calls and leaves a busy result pending until its deadline', function () {
