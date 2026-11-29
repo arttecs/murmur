@@ -44,6 +44,7 @@ class SseHandler
      *
      * @param  Closure(): bool  $accepting
      * @param  ?SubscriptionRegistry  $registry  Registry for streams that allow live changes.
+     * @param  (Closure(ResponseInterface, string, ConnectionInterface): ResponseInterface)|null  $finishResponse
      */
     public function __construct(
         protected ServerConfig $config,
@@ -54,7 +55,7 @@ class SseHandler
         protected Closure $accepting,
         protected ?Metrics $metrics = null,
         protected ?SubscriptionRegistry $registry = null,
-        protected ?Closure $finishDirect = null,
+        protected ?Closure $finishResponse = null,
     ) {}
 
     /**
@@ -64,18 +65,70 @@ class SseHandler
      */
     public function __invoke(ServerRequestInterface $request, ConnectionInterface $client): ResponseInterface|PromiseInterface
     {
+        $route = $request->getMethod().' /sse';
+        $finish = fn (ResponseInterface $response): ResponseInterface => $this->finish($response, $route, $client);
         $headers = Cors::headers($request, $this->config);
 
         if ($headers === false) {
-            return Cors::refusal();
+            return $finish(Cors::refusal());
         }
 
         $version = $request->getProtocolVersion();
-        $direct = $this->finishDirect !== null && $client::class === TcpConnection::class
+        $direct = $this->finishResponse !== null && $client::class === TcpConnection::class
             && ! $client->unix && ! $client->encryptionEnabled && is_resource($client->stream)
             && $this->isPlainTcpStream($client->stream)
             && ! $request->hasHeader('Expect') && in_array($version, ['1.0', '1.1'], true) ? $version : null;
 
+        $response = null;
+        if ($direct !== null) {
+            static $releaseResponse;
+            $releaseResponse ??= static function (callable $resolve): void {
+                $resolve(new Response(200));
+            };
+            $response = new Deferred($releaseResponse);
+        }
+
+        $work = $this->process($request, $client, $headers, $direct);
+        if ($work instanceof ResponseInterface) {
+            return $finish($work);
+        }
+
+        if ($response === null) {
+            return $work->then($finish, fn (Throwable $error): ResponseInterface => $finish($this->failed($client, $error)));
+        }
+
+        if (! $client->isWritable()) {
+            $work->cancel();
+
+            return $finish(new Response(500));
+        }
+
+        $cancel = static fn () => $work->cancel();
+        $client->on('close', $cancel);
+        $work->then(
+            static function (?ResponseInterface $result) use ($response, $finish, $client, $cancel): void {
+                $client->removeListener('close', $cancel);
+                if ($result !== null) {
+                    $response->resolve($finish($result));
+                }
+            },
+            function (Throwable $error) use ($response, $finish, $client, $cancel): void {
+                $client->removeListener('close', $cancel);
+                $response->resolve($finish($this->failed($client, $error)));
+            },
+        );
+
+        return $response->promise();
+    }
+
+    /**
+     * Parse and authorize an SSE request. A null result indicates that the writer owns the response.
+     *
+     * @param  array<string, string>  $headers
+     * @return ResponseInterface|PromiseInterface<ResponseInterface|null>
+     */
+    private function process(ServerRequestInterface $request, ConnectionInterface $client, array $headers, ?string $direct): ResponseInterface|PromiseInterface
+    {
         if ($request->getMethod() === 'GET') {
             $subscription = SubscriptionRequest::fromQuery($request, $this->config);
 
@@ -95,6 +148,22 @@ class SseHandler
 
             return $subscription === null ? new Response(400, $headers) : $this->open($subscription, $client, $headers, $direct);
         });
+    }
+
+    /** Finish a normal SSE response and clear its request deadline. */
+    private function finish(ResponseInterface $response, string $route, ConnectionInterface $client): ResponseInterface
+    {
+        return $this->finishResponse === null ? $response : ($this->finishResponse)($response, $route, $client);
+    }
+
+    /** Report failures while the HTTP connection can still receive its response. */
+    private function failed(ConnectionInterface $client, Throwable $error): ResponseInterface
+    {
+        if ($client->isWritable()) {
+            ErrorReporter::report($error);
+        }
+
+        return new Response(500);
     }
 
     /** Verify that the resource is an unencrypted non-blocking TCP socket. */
@@ -130,7 +199,7 @@ class SseHandler
         });
         $authorization->then($decision->resolve(...), $decision->reject(...));
 
-        return $decision->promise()->then(function (?array $grants) use ($client, $headers, $topics, $subscription, $direct): ResponseInterface|PromiseInterface {
+        return $decision->promise()->then(function (?array $grants) use ($client, $headers, $topics, $subscription, $direct): ?ResponseInterface {
             if ($grants === null || ! $client->isWritable() || ! ($this->accepting)()) {
                 return new Response(503, $headers);
             }
@@ -181,7 +250,7 @@ class SseHandler
         array $grants,
         array $members,
         ?string $direct,
-    ): ResponseInterface|PromiseInterface {
+    ): ?ResponseInterface {
         if ($cursor !== null) {
             $this->metrics?->increment('murmur_replays_total');
         }
@@ -254,11 +323,9 @@ class SseHandler
         ], $direct === null ? $stream : '');
 
         if ($stream instanceof DirectSseWriter) {
-            $stream->start(($this->finishDirect)($response, $client));
+            $stream->start($this->finish($response, 'GET /sse', $client));
 
-            return (new Deferred(static function (callable $resolve): void {
-                $resolve(new Response(200));
-            }))->promise();
+            return null;
         }
 
         return $response;

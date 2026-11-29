@@ -300,7 +300,7 @@ class Server
             $accepting,
             $this->metrics,
             $registry,
-            fn (ResponseInterface $response, ConnectionInterface $client): ResponseInterface => $this->finishResponse($response, 'GET /sse', $client),
+            $this->finishResponse(...),
         );
         $publish = $this->config->publishEnabled && $this->log instanceof MemoryEventLog
             ? new PublishHandler($this->config, $this->log, $this->forwardPublish)
@@ -311,13 +311,16 @@ class Server
             $client = $this->clientFor($request);
 
             try {
+                if ($route === 'POST /sse' || ($route === 'GET /sse' && $this->shutdown === null)) {
+                    return $sse($request, $client);
+                }
+
                 $response = match ($route) {
                     'POST /publish' => $publish === null ? new Response(404) : $publish(
                         $request,
                         $this->forwardPublish === null ? null : fn () => $this->cancelRequestDeadline($client),
                     ),
-                    'GET /sse' => $this->shutdown === null ? $sse($request, $client) : new Response(503),
-                    'POST /sse' => $sse($request, $client),
+                    'GET /sse' => new Response(503),
                     'OPTIONS /sse' => Cors::preflight($request, $this->config),
                     'OPTIONS /sse/subscriptions' => $change === null ? new Response(404) : Cors::preflight($request, $this->config),
                     'POST /sse/subscriptions' => $change === null ? new Response(404) : $change($request, $client),
