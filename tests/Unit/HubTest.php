@@ -468,3 +468,29 @@ it('encodes a marked live frame once only when a subscriber matches', function (
 
     expect($data->encodings)->toBe($matching ? 2 : 1);
 })->with(['multiple matches' => [true], 'no match' => [false]], [Connection::class, HeldConnection::class]);
+
+it('keeps delivering as a topic grows, shrinks and is subscribed again', function () {
+    $hub = new Hub;
+    [$first, $firstOutput] = fakeConnection();
+    [$second, $secondOutput] = fakeConnection();
+    [$third, $thirdOutput] = fakeConnection();
+
+    $hub->attach($first, ['news']);
+    $hub->attach($second, ['news']);
+    $shared = new Event('news', 'shared', id: new EventId(1, 0));
+    $hub->dispatch($shared);
+
+    $hub->attach($first, ['other']);
+    $single = new Event('news', 'single', id: new EventId(2, 0));
+    $hub->dispatch($single);
+    $second->close();
+    expect($hub->hasSubscribers('news'))->toBeFalse();
+
+    $hub->attach($third, ['news']);
+    $resubscribed = new Event('news', 'resubscribed', id: new EventId(3, 0));
+    $hub->dispatch($resubscribed);
+
+    expect($firstOutput())->toBe(Frame::event($shared))
+        ->and($secondOutput())->toBe(Frame::event($shared).Frame::event($single))
+        ->and($thirdOutput())->toBe(Frame::event($resubscribed));
+});

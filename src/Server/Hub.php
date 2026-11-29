@@ -19,7 +19,7 @@ class Hub
     /**
      * The connections subscribed to each topic.
      *
-     * @var array<string, SplObjectStorage<Connection, null>>
+     * @var array<string, Connection|SplObjectStorage<Connection, null>>
      */
     protected array $topics = [];
 
@@ -117,8 +117,22 @@ class Hub
         $this->connections[$connection] = ['topics' => $topics] + $attachment;
 
         foreach ($topics as $topic) {
-            $this->topics[$topic] ??= new SplObjectStorage;
-            $this->topics[$topic][$connection] = null;
+            $subscribers = $this->topics[$topic] ?? null;
+
+            if ($subscribers === null) {
+                $this->topics[$topic] = $connection;
+
+                continue;
+            }
+
+            if ($subscribers instanceof Connection) {
+                $first = $subscribers;
+                $subscribers = new SplObjectStorage;
+                $subscribers[$first] = null;
+                $this->topics[$topic] = $subscribers;
+            }
+
+            $subscribers[$connection] = null;
         }
 
         if ($connection instanceof HeldConnection) {
@@ -210,10 +224,19 @@ class Hub
     protected function removeSubscriptions(Connection $connection): void
     {
         foreach ($this->connections[$connection]['topics'] as $topic) {
-            unset($this->topics[$topic][$connection]);
+            $subscribers = $this->topics[$topic];
 
-            if (count($this->topics[$topic]) === 0) {
+            if ($subscribers instanceof Connection) {
                 unset($this->topics[$topic]);
+
+                continue;
+            }
+
+            unset($subscribers[$connection]);
+
+            if (count($subscribers) === 1) {
+                $subscribers->rewind();
+                $this->topics[$topic] = $subscribers->current();
             }
         }
     }
@@ -287,12 +310,14 @@ class Hub
     /**
      * Send a frame to each connection, closing and reporting failed connections.
      *
-     * @param  SplObjectStorage<Connection, mixed>  $connections
+     * @param  Connection|SplObjectStorage<Connection, mixed>  $connections
      * @param  callable(Connection): void  $send
      */
-    protected function sendTo(SplObjectStorage $connections, callable $send): void
+    protected function sendTo(Connection|SplObjectStorage $connections, callable $send): void
     {
-        foreach (iterator_to_array($connections, false) as $connection) {
+        $snapshot = $connections instanceof Connection ? [$connections] : iterator_to_array($connections, false);
+
+        foreach ($snapshot as $connection) {
             try {
                 $send($connection);
             } catch (Throwable $error) {
