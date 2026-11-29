@@ -153,7 +153,7 @@ class SubscriptionRegistry
         $expiresAt = SubscriptionExpiry::deadline($expiresAt, $now);
         $expiry = $stream['expiry'];
         $this->streams[$handle] = compact('connection', 'topics', 'coverage', 'rev', 'expiry');
-        $expiry->schedule($expiresAt);
+        $expiry->schedule($topics === [] ? 0 : $expiresAt);
 
         $position = $this->hub->position();
         if ($position !== null) {

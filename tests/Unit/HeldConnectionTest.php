@@ -12,6 +12,7 @@ use Arttecs\Murmur\Server\Replay;
 use Arttecs\Murmur\Server\Sse\Frame;
 use Arttecs\Murmur\Tests\Support\ManualPresenceLoop;
 use React\EventLoop\Loop;
+use React\Promise\PromiseInterface;
 use React\Stream\ThroughStream;
 
 beforeEach(function () {
@@ -199,7 +200,19 @@ it('caps the transition count for a snapshot blocked on drain', function (int $t
         }
     };
     $metrics = new Metrics;
-    $store = new MemoryPresenceStore($log, 100);
+    $store = new class($log, 100) extends MemoryPresenceStore
+    {
+        public ?WeakReference $decoded = null;
+
+        public function join(string $topic, string $entry, Member $member): PromiseInterface
+        {
+            return parent::join($topic, $entry, $member)->then(function ($result) {
+                $this->decoded = WeakReference::create($result);
+
+                return $result;
+            });
+        }
+    };
     $tracker = new PresenceTracker($store, $loop, 'node', 0, 2048, $metrics);
     for ($i = 0; $i < 8; $i++) {
         $store->join('presence-room', 'other.'.$i, new Member((string) $i, str_repeat('x', 1500)));
@@ -213,6 +226,8 @@ it('caps the transition count for a snapshot blocked on drain', function (int $t
         array_filter($this->frames, fn (string $frame) => str_starts_with($frame, 'event: murmur.presence.members')),
     ));
     expect($snapshots())->toHaveCount(1);
+    expect($connection->queuedPresenceBytes())->toBeGreaterThan(0);
+    $decodedReleased = $store->decoded !== null && $store->decoded->get() === null;
     $first = $snapshots()[0];
 
     for ($i = 0; $i < $transitions; $i++) {
@@ -234,6 +249,7 @@ it('caps the transition count for a snapshot blocked on drain', function (int $t
     $last = array_slice($snapshots(), -1)[0];
     expect($last)->not->toHaveKey('more');
     $tracker->close();
+    expect($decodedReleased)->toBeTrue();
 })->with([512, 513]);
 
 it('streams several large snapshots through the chunk budget without disconnecting', function () {

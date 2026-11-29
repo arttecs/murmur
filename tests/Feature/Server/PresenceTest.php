@@ -8,11 +8,13 @@ use Arttecs\Murmur\Server\EventId;
 use Arttecs\Murmur\Server\Log\MemoryEventLog;
 use Arttecs\Murmur\Server\Log\RedisEventLog;
 use Arttecs\Murmur\Server\Presence\MemoryPresenceStore;
+use Arttecs\Murmur\Server\Presence\PresenceSnapshot;
 use Arttecs\Murmur\Server\Presence\RedisPresenceKeys;
 use Arttecs\Murmur\Server\Presence\RedisPresenceStore;
 use Arttecs\Murmur\Server\Relay\RedisSubscriptionRelay;
 use Arttecs\Murmur\Server\Server;
 use Arttecs\Murmur\Tests\Support\CallbackSubscriptionAuthorizer;
+use Arttecs\Murmur\Tests\Support\InMemorySubscriptionRelay;
 use Arttecs\Murmur\Tests\Support\ManualPresenceLoop;
 use Arttecs\Murmur\Tests\Support\ServerHarness;
 use Arttecs\Murmur\Tests\Support\SlowReplayLog;
@@ -332,9 +334,13 @@ it('rejects a tokenless POST and omits the capability when presence is disabled'
     expect($h->postStream('{"topics":["presence-room"]}')->status())->toBe(401);
 });
 
-it('removes a mismatched renewal, leaves after grace, and accepts the new member on a later change', function (bool $public) {
+it('ends a sole mismatched stream or replaces its member before grace on a later change', function (bool $public, bool $relayed) {
     $loop = new ManualPresenceLoop(Loop::get(), 60.0);
-    $h = ServerHarness::start(['presenceLeaveGraceSeconds' => 60], loop: $loop);
+    $relay = $relayed ? new InMemorySubscriptionRelay : null;
+    $h = ServerHarness::start(['presenceLeaveGraceSeconds' => 60], relay: $relay, loop: $loop);
+    $receiver = $relay === null ? $h : ServerHarness::start(relay: new InMemorySubscriptionRelay(
+        fn (string $node, array $request) => ($relay->handler)($request),
+    ));
     $observer = openPresence($h, 'observer');
     presenceFrame($observer, 'members');
     $issuer = new TokenIssuer('test-secret-with-at-least-32-bytes');
@@ -350,7 +356,7 @@ it('removes a mismatched renewal, leaves after grace, and accepts the new member
     $position = $h->log->position();
 
     $change = fn (int $rev) => await((new Browser)->post(
-        $h->url('/sse/subscriptions'),
+        $receiver->url('/sse/subscriptions'),
         ['Authorization' => 'Bearer '.$control],
         json_encode(['rev' => $rev, 'topics' => $topics, 'tokens' => [$b]], JSON_THROW_ON_ERROR),
     ));
@@ -361,14 +367,25 @@ it('removes a mismatched renewal, leaves after grace, and accepts the new member
         ->and($response['expires_at'])->toBeNull();
     expect($h->log->position())->toEqual($position);
     expect($loop->pendingTimers())->toBe(1);
-    $loop->fire();
-    expect(json_decode(presenceFrame($observer, 'left')['data'], true)['data'])->toBe(['id' => 'a']);
+    if (! $public) {
+        expect(function () use ($reader): void {
+            while (true) {
+                $reader->next(0.2);
+            }
+        })->toThrow(RuntimeException::class, 'closed before a frame arrived');
+        $loop->fire();
+        expect(json_decode(presenceFrame($observer, 'left')['data'], true)['data'])->toBe(['id' => 'a']);
+
+        return;
+    }
 
     $response = json_decode((string) $change(2)->getBody(), true);
     expect($response['topics'])->toBe($topics)->and($response['denied'])->toBe([]);
+    expect($loop->pendingTimers())->toBe(0);
+    expect(json_decode(presenceFrame($observer, 'left')['data'], true)['data'])->toBe(['id' => 'a']);
     expect(json_decode(presenceFrame($observer, 'joined')['data'], true)['data']['id'])->toBe('b');
     expect(array_column(json_decode(presenceFrame($reader, 'members')['data'], true)['members'], 'id'))->toBe(['observer', 'b']);
-})->with([true, false]);
+})->with([true, false])->with([true, false]);
 
 it('refreshes the member snapshot after a live log gap', function () {
     $log = new class extends MemoryEventLog
@@ -481,4 +498,25 @@ it('fixes the live attach position before issuing the presence join', function (
     expect(json_decode((string) $response->getBody(), true)['position'])->toBe((string) $start);
     $snapshot = json_decode(presenceFrame($reader, 'members')['data'], true);
     expect(EventId::tryParse($snapshot['position'])->compare($start))->toBeGreaterThanOrEqual(0);
+});
+
+it('reports a null position after exhausting immediate retries and recovers with backoff', function () {
+    $log = new MemoryEventLog;
+    $store = new class($log, 100) extends MemoryPresenceStore
+    {
+        public bool $emptyLog = true;
+
+        public function join(string $topic, string $entry, Member $member): PromiseInterface
+        {
+            return $this->emptyLog
+                ? \React\Promise\resolve(new PresenceSnapshot([$member], null))
+                : parent::join($topic, $entry, $member);
+        }
+    };
+    $log->append(new Event('news', 'before'));
+    $h = ServerHarness::start(log: $log, makePresenceStore: fn () => $store);
+    $reader = openPresence($h, 'a');
+    expect(json_decode(presenceFrame($reader, 'failed')['data'], true)['reason'])->toBe('unavailable');
+    $store->emptyLog = false;
+    expect(json_decode(presenceFrame($reader, 'members')['data'], true)['members'])->toBe([['id' => 'a']]);
 });
