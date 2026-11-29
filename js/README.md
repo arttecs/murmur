@@ -7,7 +7,7 @@
 
 # Murmur JavaScript client
 
-Subscribe to public and private Laravel channels over Server-Sent Events with the Murmur JavaScript client.
+Subscribe to public, private, and presence Laravel channels over Server-Sent Events with the Murmur JavaScript client.
 
 Install the ESM-only package with npm.
 
@@ -50,8 +50,7 @@ When browser lifecycle events are available, the shared connection can skip the 
 
 ## Presence channels
 
-Join with the same authorization configuration as a private channel. Laravel's
-`/broadcasting/auth` endpoint issues a signed member token for the topic.
+Join with the same authorization configuration as a private channel. Laravel's `/broadcasting/auth` endpoint issues a signed member token for the topic.
 
 ```ts
 const room = client.presence('room')
@@ -64,22 +63,13 @@ room.here(members => console.log(members))
 const current = room.members()
 ```
 
-Snapshots take effect after their final part, and the client reapplies the last
-1,024 distinct transitions newer than the snapshot position in numeric event ID
-order. The first snapshot fires `here`, and subsequent snapshots, including
-after reconnect, report membership differences through `joining` and `leaving`.
+Before the first complete snapshot, the client buffers transitions and exposes an empty list. When the final part arrives, it reapplies up to 1,024 distinct transitions newer than the snapshot position in numeric event ID order. A null position applies the snapshot as is and clears the retained transitions.
 
-Members have a string `id` and optional `info`. The client's own member follows
-the same rules as every other member. A join that changes an existing
-member's info fires `joining` with the updated member. The server controls the
-maximum member count and info size. `full` and `unavailable` preserve the current
-list. If the server omits the presence capability, the client reports
-`unsupported` once per topic for that client, exposes an empty list, and
-continues receiving ordinary broadcasts. Leaving clears the list and replay tail.
+The first snapshot fires `here`. A later `here` registration receives a copy of the current list on a microtask. Later snapshots, including after reconnect, report member differences through `joining` and `leaving`. Members have a string `id` and optional `info`. Replacing an existing member’s info emits `leaving` with the old member followed by `joining` with the updated member.
 
-Laravel Echo uses `echo.join('room')` with `here`, `joining`, `leaving`, and
-`error`. Membership callbacks receive each member's info object or `{ id }`
-when there is no info object.
+The server controls the maximum member count and info size. An initial `full` leaves the roster uninitialized, and the application can leave and join again to retry. An `unavailable` error preserves the list while the server retries. A stream without the presence capability reports `unsupported` once for each channel instance and continues delivering ordinary broadcasts. The last known list remains frozen until a capable stream sends a snapshot. Leaving clears the list and replay tail.
+
+Laravel Echo uses `echo.join('room')` with `here`, `joining`, `leaving`, and `error`. Membership callbacks receive the info object when it is a plain object, `{ id, info }` for other info values, and `{ id }` when info is absent.
 
 ## Laravel Echo
 
