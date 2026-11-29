@@ -22,7 +22,7 @@ readonly class Member
     /** Validate and freeze the member identity and information. */
     public function __construct(public string $id, mixed $info = null)
     {
-        if (strlen($id) > 128 || preg_match('/\A[^\p{Cc}]+\z/u', $id) !== 1) {
+        if (! self::isValidId($id)) {
             throw new InvalidArgumentException('A presence member ID must be 1 to 128 bytes without control characters.');
         }
 
@@ -38,6 +38,12 @@ readonly class Member
         } catch (JsonException $exception) {
             throw new InvalidArgumentException('Presence member information must be valid JSON.', 0, $exception);
         }
+    }
+
+    /** Check the signed member ID format. */
+    public static function isValidId(string $id): bool
+    {
+        return strlen($id) <= 128 && preg_match('/\A[^\p{Cc}]+\z/u', $id) === 1;
     }
 
     /** Validate a decoded member claim. */

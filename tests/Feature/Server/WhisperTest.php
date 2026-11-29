@@ -13,6 +13,7 @@ use React\Http\Browser;
 use function React\Async\await;
 use function React\Async\delay;
 use function React\Promise\reject;
+use function React\Promise\resolve;
 
 it('keeps the whisper route disabled by default', function () {
     $h = ServerHarness::start();
@@ -21,6 +22,11 @@ it('keeps the whisper route disabled by default', function () {
     expect($response->getStatusCode())->toBe(404)
         ->and((string) $response->getBody())->toBe('')
         ->and($h->metrics()->value('murmur_whispers_total', ['status' => '404']))->toBeNull();
+
+    $preflight = await((new Browser)->withRejectErrorResponse(false)->request('OPTIONS', $h->url('/sse/whisper')));
+    expect($preflight->getStatusCode())->toBe(404)
+        ->and($preflight->hasHeader('X-Murmur-Protocol'))->toBeFalse()
+        ->and($response->hasHeader('X-Murmur-Protocol'))->toBeFalse();
 
     $reader = SseReader::open($h->url('/sse?topics=news'));
     $reader->start(onConnected: function (array $frame): void {
@@ -282,7 +288,7 @@ it('validates whisper limits before starting', function (array $overrides, strin
     'node rate' => [['whisperSendsPerMinute' => 0], 'MURMUR_WHISPER_SENDS_PER_MINUTE'],
 ]);
 
-it('counts a failed Redis publish after accepting the whisper', function () {
+it('counts a failed Redis publish after accepting the whisper', function (bool $zeroSubscribers) {
     allowErrorReport();
     [$client, $key, $url] = redisStream();
     $h = ServerHarness::start(['clientEvents' => true, 'relayPrefix' => $key], new RedisEventLog($url, $key));
@@ -301,7 +307,7 @@ it('counts a failed Redis publish after accepting the whisper', function () {
     $server = (new ReflectionProperty($h, 'server'))->getValue($h);
     $fanout = (new ReflectionProperty($server, 'whisperFanout'))->getValue($server);
     $commands = Mockery::mock(Client::class);
-    $commands->shouldReceive('publish')->once()->andReturn(reject(new RuntimeException('Test Redis publish rejection')));
+    $commands->shouldReceive('publish')->once()->andReturnUsing(fn () => $zeroSubscribers ? resolve(0) : reject(new RuntimeException('Test Redis publish rejection')));
     $commands->shouldReceive('close')->once();
     (new ReflectionProperty($fanout, 'commands'))->setValue($fanout, $commands);
     $response = await((new Browser)->withRejectErrorResponse(false)->post($h->url('/sse/whisper'), [
@@ -310,4 +316,4 @@ it('counts a failed Redis publish after accepting the whisper', function () {
 
     expect($response->getStatusCode())->toBe(202)
         ->and($h->metrics()->value('murmur_whispers_dropped_total', ['reason' => 'publish']))->toBe(1);
-});
+})->with(['publish rejection' => [false], 'zero subscribers' => [true]]);

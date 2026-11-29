@@ -9,6 +9,7 @@ use Arttecs\Murmur\MurmurServiceProvider;
 use Arttecs\Murmur\Server\Http\Origin;
 use Arttecs\Murmur\Server\LifecycleRecorder;
 use Arttecs\Murmur\Server\Log\MemoryEventLog;
+use Arttecs\Murmur\Server\Log\RedisEventLog;
 use Arttecs\Murmur\Server\LoopBackend;
 use Arttecs\Murmur\Server\PeriodicTimer;
 use Arttecs\Murmur\Server\Presence\PresenceFrames;
@@ -155,21 +156,21 @@ class ServeCommand extends Command
                 $worker?->launch();
                 $control = $index === null ? null : Channel::inherited($loop);
                 $log = $this->makeLog();
+                $server = new Server(
+                    $config,
+                    $log,
+                    $loop,
+                    $channel === null ? null : Log::channel($channel),
+                    $manager->subscriptionAuthorizer(),
+                    $recorder,
+                    $relay,
+                );
             } catch (InvalidArgumentException|RuntimeException $exception) {
                 $this->error($exception->getMessage());
 
                 return self::FAILURE;
             }
 
-            $server = new Server(
-                $config,
-                $log,
-                $loop,
-                $channel === null ? null : Log::channel($channel),
-                $manager->subscriptionAuthorizer(),
-                $recorder,
-                $relay,
-            );
             $manager->callServingCallbacks($server, $loop);
 
             $signals = extension_loaded('pcntl') ? [SIGTERM, SIGINT] : [];
@@ -316,6 +317,10 @@ class ServeCommand extends Command
         if ($driver !== 'redis') {
             $log = $manager->eventLog();
             try {
+                if ($config->clientEvents && $hasRelay && ! $log instanceof RedisEventLog) {
+                    throw new InvalidArgumentException('MURMUR_CLIENT_EVENTS requires Redis fan-out when a subscription relay is configured.');
+                }
+
                 if ($log instanceof MemoryEventLog) {
                     throw new InvalidArgumentException('Several Murmur workers require a shared event log. The configured driver uses an in-memory event log.');
                 }

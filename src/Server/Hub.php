@@ -238,6 +238,12 @@ class Hub
         }
     }
 
+    /** Determine whether this node has any subscribers to a topic. */
+    public function hasSubscribers(string $topic): bool
+    {
+        return isset($this->topics[$topic]);
+    }
+
     /** Dispatch an ephemeral frame, excluding only the stream that sent it. */
     public function dispatchWhisper(string $topic, string $handle, string $frame): void
     {

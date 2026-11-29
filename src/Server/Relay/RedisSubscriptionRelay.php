@@ -38,6 +38,12 @@ class RedisSubscriptionRelay implements SubscriptionRelay
 
     protected int $baseMessageBytes;
 
+    private int $whisperMessageBytes;
+
+    private ?self $whisperPublisher = null;
+
+    private int $pendingWhispers = 0;
+
     /** Loop shared by the two Redis clients and relay timers. */
     protected LoopInterface $loop;
 
@@ -71,7 +77,7 @@ class RedisSubscriptionRelay implements SubscriptionRelay
     /** Current reconnect delay in seconds. */
     protected float $backoff = 0.1;
 
-    /** @var array<string, array{string, Deferred, TimerInterface}> Outstanding requests indexed by correlation ID. */
+    /** @var array<string, array{string, Deferred, TimerInterface, bool}> Outstanding requests indexed by correlation ID. */
     protected array $pending = [];
 
     /**
@@ -82,13 +88,17 @@ class RedisSubscriptionRelay implements SubscriptionRelay
      * @param  ?LoopInterface  $loop  Event loop.
      * @param  int  $maxTopicsPerConnection  Maximum topics used to size relay envelopes.
      */
-    public function __construct(protected string $redisUrl, protected string $prefix = 'murmur:relay', ?LoopInterface $loop = null, int $maxTopicsPerConnection = 50, protected int $presenceMaxMemberBytes = 2048, int $maxWhisperBytes = 0)
+    public function __construct(protected string $redisUrl, protected string $prefix = 'murmur:relay', ?LoopInterface $loop = null, int $maxTopicsPerConnection = 50, protected int $presenceMaxMemberBytes = 2048, private int $maxWhisperBytes = 4096)
     {
         if (preg_match('/\A[^\p{Z}\p{C}\s]+\z/u', $prefix) !== 1) {
             throw new InvalidArgumentException('The Redis subscription relay prefix must be nonempty and contain no whitespace or control characters.');
         }
 
-        $this->baseMessageBytes = max(4096 + 4 * 1280 * $maxTopicsPerConnection, 1024 + 4 * (int) ceil($maxWhisperBytes / 3));
+        $this->baseMessageBytes = 4096 + 4 * 1280 * $maxTopicsPerConnection;
+        $empty = ['type' => 'whisper', 'handle' => str_repeat('a', 32), 'body' => '', 'from' => str_repeat('a', 16),
+            'to' => str_repeat('a', 16), 'nonce' => str_repeat('a', 32), 'mac' => str_repeat('a', 64)];
+        $this->whisperMessageBytes = strlen(self::encode('request', str_repeat('a', 32), str_repeat('a', 16), $empty))
+            + 4 * (int) ceil($maxWhisperBytes / 3);
         $this->maxMessageBytes = $this->baseMessageBytes + 3 * (2 * $presenceMaxMemberBytes + 16) * $maxTopicsPerConnection;
         $this->loop = $loop ?? Loop::get();
     }
@@ -185,10 +195,19 @@ class RedisSubscriptionRelay implements SubscriptionRelay
         $subscriber?->close();
     }
 
+    /** Check the local wire limit before submitting an already signed whisper. */
+    public function fitsWhisperRequest(array $request, int $bodyBytes): bool
+    {
+        return $bodyBytes <= $this->maxWhisperBytes
+            && strlen(self::encode('request', str_repeat('a', 32), $this->node, $request)) <= $this->whisperMessageBytes;
+    }
+
     /** Send a correlated request. */
     public function send(string $node, array $request, float $timeoutSeconds): PromiseInterface
     {
-        if (! $this->healthy() || ! self::hex($node, 16) || ! is_finite($timeoutSeconds) || $timeoutSeconds <= 0 || count($this->pending) >= 1000) {
+        $whisper = ($request['type'] ?? null) === 'whisper';
+        $pending = $whisper ? $this->pendingWhispers : count($this->pending) - $this->pendingWhispers;
+        if (! $this->healthy() || ! self::hex($node, 16) || ! is_finite($timeoutSeconds) || $timeoutSeconds <= 0 || $pending >= 1000) {
             return resolve(null);
         }
 
@@ -200,9 +219,10 @@ class RedisSubscriptionRelay implements SubscriptionRelay
                     $this->settle($id, null);
                 }
             });
-            $this->pending[$id] = [$node, $deferred, $timer];
+            $this->pending[$id] = [$node, $deferred, $timer, $whisper];
+            $this->pendingWhispers += (int) $whisper;
 
-            $this->publish($node, 'request', $id, $request, $timeoutSeconds)->then(
+            $this->publish($node, 'request', $id, $request, $timeoutSeconds, $whisper)->then(
                 function ($receivers) use ($id): void {
                     if ($receivers === 0 && isset($this->pending[$id])) {
                         $this->settle($id, null);
@@ -222,14 +242,25 @@ class RedisSubscriptionRelay implements SubscriptionRelay
     }
 
     /** Encode and publish one bounded envelope. */
-    protected function publish(string $node, string $type, string $id, array $payload, float $deadline): PromiseInterface
+    protected function publish(string $node, string $type, string $id, array $payload, float $deadline, bool $whisper = false): PromiseInterface
     {
-        $message = json_encode(['type' => $type, 'id' => $id, 'from' => $this->node, 'payload' => $payload], JSON_THROW_ON_ERROR | JSON_PRESERVE_ZERO_FRACTION);
-        if (strlen($message) > min($this->maxMessageBytes, $this->baseMessageBytes + $this->memberBytes($payload))) {
+        $message = self::encode($type, $id, $this->node, $payload);
+        $limit = $whisper && $type === 'request'
+            ? $this->whisperMessageBytes
+            : min($this->maxMessageBytes, $this->baseMessageBytes + $this->memberBytes($payload));
+        if (strlen($message) > $limit) {
             throw new InvalidArgumentException('Subscription relay envelope exceeds its size limit.');
         }
 
-        return $this->publishRaw($this->channel($node), $message, $deadline);
+        $publisher = $whisper ? ($this->whisperPublisher ??= new self($this->redisUrl, $this->prefix, $this->loop)) : $this;
+
+        return $publisher->publishRaw($this->channel($node), $message, $deadline);
+    }
+
+    /** Encode the transport wrapper using the same rules for sizing and sending. */
+    private static function encode(string $type, string $id, ?string $from, array $payload): string
+    {
+        return json_encode(compact('type', 'id', 'from', 'payload'), JSON_THROW_ON_ERROR | JSON_PRESERVE_ZERO_FRACTION);
     }
 
     /** Publish through the bounded, non-blocking command connection. */
@@ -265,14 +296,16 @@ class RedisSubscriptionRelay implements SubscriptionRelay
         }
 
         try {
-            $data = strlen($message) <= $this->maxMessageBytes ? json_decode($message, true, 16) : null;
+            $data = strlen($message) <= max($this->maxMessageBytes, $this->whisperMessageBytes) ? json_decode($message, true, 16) : null;
             $type = $data['type'] ?? null;
             $id = $data['id'] ?? null;
             $from = $data['from'] ?? null;
             $payload = $data['payload'] ?? null;
+            $whisper = $type === 'request' && ($payload['type'] ?? null) === 'whisper';
             if (! in_array($type, ['request', 'reply'], true) || ! self::hex($id, 32)
                 || ! self::hex($from, 16) || ! is_array($payload)
-                || strlen($message) > $this->baseMessageBytes + $this->memberBytes($payload)) {
+                || strlen($message) > ($whisper ? max($this->whisperMessageBytes, $this->baseMessageBytes)
+                    : min($this->maxMessageBytes, $this->baseMessageBytes + $this->memberBytes($payload)))) {
                 throw new InvalidArgumentException('Malformed subscription relay envelope.');
             }
 
@@ -285,7 +318,7 @@ class RedisSubscriptionRelay implements SubscriptionRelay
             }
 
             $reply = ($this->handler)($payload);
-            $this->publish($from, 'reply', $id, $reply, 5.0)->catch(static function (): void {});
+            $this->publish($from, 'reply', $id, $reply, 5.0, $whisper)->catch(static function (): void {});
         } catch (Throwable $error) {
             ErrorReporter::report($error);
         }
@@ -312,7 +345,8 @@ class RedisSubscriptionRelay implements SubscriptionRelay
             return;
         }
 
-        [, $deferred, $timer] = $this->pending[$id];
+        [, $deferred, $timer, $whisper] = $this->pending[$id];
+        $this->pendingWhispers -= (int) $whisper;
         unset($this->pending[$id]);
         $this->loop->cancelTimer($timer);
         $deferred->resolve($reply);
@@ -356,6 +390,8 @@ class RedisSubscriptionRelay implements SubscriptionRelay
 
         $this->subscriber?->close();
         $this->commands?->close();
+        $this->whisperPublisher?->close();
+        $this->whisperPublisher = null;
         $this->subscriber = $this->commands = null;
         $this->handler = null;
     }

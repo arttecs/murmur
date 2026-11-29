@@ -15,7 +15,6 @@ use Arttecs\Murmur\Server\Log\MemoryEventLog;
 use Arttecs\Murmur\Server\Log\RedisEventLog;
 use Arttecs\Murmur\Server\Presence\MemoryPresenceStore;
 use Arttecs\Murmur\Server\Presence\PresenceTracker;
-use Arttecs\Murmur\Server\Relay\RecentKeys;
 use Arttecs\Murmur\Server\Relay\RedisWhisperFanout;
 use Arttecs\Murmur\Server\Sse\Frame;
 use Closure;
@@ -185,6 +184,10 @@ class Server
         protected ?SubscriptionRelay $relay = null,
         ?Closure $makePresenceStore = null,
     ) {
+        if ($config->clientEvents && $relay !== null && ! $log instanceof RedisEventLog) {
+            throw new \InvalidArgumentException('MURMUR_CLIENT_EVENTS requires Redis fan-out when a subscription relay is configured.');
+        }
+
         $this->authorizer = $authorizer ?? new JwtSubscriptionAuthorizer($config->secret, $config->presenceMaxMemberBytes);
         $this->loop = $loop ?? Loop::get();
         $this->metrics = new Metrics;
@@ -259,24 +262,19 @@ class Server
             : null;
         $accepting = fn (): bool => $this->shutdown === null;
         $whisper = null;
-        $relayBudget = $deadNodes = $deadHandles = null;
         if ($this->config->clientEvents) {
-            $relayBudget = new RateLimiter($this->config->relaySendsPerMinute, 1);
-            $deadNodes = new RecentKeys;
-            $deadHandles = new RecentKeys;
             if ($this->log instanceof RedisEventLog) {
                 $this->whisperFanout = $this->log->whisperFanout($this->config->relayPrefix);
             }
             $whisper = new WhisperHandler(
                 $this->config, $registry, $this->hub, $accepting, $this->metrics, $this->loop, $this->relay, $this->whisperFanout,
-                $relayBudget, $deadNodes, $deadHandles,
             );
         }
         $change = $registry === null
             ? null
             : new SubscriptionChangeHandler(
                 $this->config, $registry, $this->authorizer, $accepting, $this->metrics, $this->relay,
-                loop: $this->loop, whisper: $whisper, relayBudget: $relayBudget, deadNodes: $deadNodes, deadHandles: $deadHandles,
+                loop: $this->loop, whisper: $whisper,
             );
         $sse = new SseHandler(
             $this->config,

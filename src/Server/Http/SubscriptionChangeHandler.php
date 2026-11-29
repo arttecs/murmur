@@ -85,15 +85,12 @@ class SubscriptionChangeHandler
         int $relayTableCapacity = 10000,
         protected ?LoopInterface $loop = null,
         protected ?WhisperHandler $whisper = null,
-        ?RateLimiter $relayBudget = null,
-        ?RecentKeys $deadNodes = null,
-        ?RecentKeys $deadHandles = null,
     ) {
         $this->envelope = new RelayEnvelope($config->secret);
         $this->relayLimiter = new RateLimiter($config->subscriptionChangesPerMinute, $relayTableCapacity);
-        $this->relayBudget = $relayBudget ?? new RateLimiter($config->relaySendsPerMinute, 1);
-        $this->deadHandles = $deadHandles ?? new RecentKeys($relayTableCapacity);
-        $this->deadNodes = $deadNodes ?? new RecentKeys($relayTableCapacity);
+        $this->relayBudget = new RateLimiter($config->relaySendsPerMinute, 1);
+        $this->deadHandles = new RecentKeys($relayTableCapacity);
+        $this->deadNodes = new RecentKeys($relayTableCapacity);
         $this->invalidSenders = new RecentKeys($relayTableCapacity);
     }
 
@@ -327,10 +324,14 @@ class SubscriptionChangeHandler
             throw $error;
         }
 
+        if (($payload['type'] ?? null) === 'whisper' && $this->whisper === null) {
+            return $this->envelope->reply($request, $this->notFound()->toArray() + ['invalid_request' => true]);
+        }
+
         try {
             $result = match ($payload['type'] ?? null) {
                 null => $this->applyRelayed($payload),
-                'whisper' => $this->whisper?->receive($payload) ?? $this->notFound(),
+                'whisper' => $this->whisper->receive($payload),
                 default => throw new InvalidArgumentException('Unknown relay request type.'),
             };
         } catch (InvalidArgumentException $error) {
