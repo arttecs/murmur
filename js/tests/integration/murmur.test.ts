@@ -86,6 +86,7 @@ function client(
   /** Records and forwards an SSE request with an independently interruptible signal. */
   const observe: typeof fetch = async (input, request) => {
     const url = new URL(input instanceof Request ? input.url : input)
+    if (url.pathname.endsWith('/whisper')) return fetch(input, request)
     if (url.pathname.endsWith('/subscriptions')) {
       const response = await fetch(input, request)
       onChange?.(response.clone())
@@ -840,4 +841,35 @@ it.each(['eventsource', 'fetch'] as const)('tracks live presence across %s conne
   b.close()
   await vi.waitFor(() => expect(leaving).toHaveBeenCalledExactlyOnceWith({ id: 'b' }), waitOptions)
   expect(channel.members()).toEqual([{ id: 'a' }])
+})
+
+it.each([
+  ['eventsource', 'private'],
+  ['fetch', 'private'],
+  ['eventsource', 'presence'],
+  ['fetch', 'presence'],
+] as const)('delivers a %s whisper on a %s channel', async (transport, kind) => {
+  const name = 'whisper-' + transport + '-' + kind
+  const sender = client('fetch', { authorizer: async topics => tokenFor(topics, 60, { id: 'alice' }) })
+  const receiver = client(transport, { authorizer: async topics => tokenFor(topics, 60, { id: 'bob' }) })
+  const from = kind === 'private' ? sender.private(name) : sender.presence(name)
+  const to = kind === 'private' ? receiver.private(name) : receiver.presence(name)
+  const senderAttached = vi.fn()
+  const receiverAttached = vi.fn()
+  const delivered = vi.fn()
+  const self = vi.fn()
+  from.onAttached(senderAttached)
+  to.onAttached(receiverAttached)
+  from.listenForWhisper('typing', self)
+  to.listenForWhisper('typing', delivered)
+  await vi.waitFor(() => {
+    expect(senderAttached).toHaveBeenCalledOnce()
+    expect(receiverAttached).toHaveBeenCalledOnce()
+  }, waitOptions)
+
+  expect(await from.whisper('typing', { active: true })).toBe(true)
+  await vi.waitFor(() => expect(delivered).toHaveBeenCalledExactlyOnceWith(
+    { active: true }, kind === 'presence' ? { member: 'alice' } : {},
+  ), waitOptions)
+  expect(self).not.toHaveBeenCalled()
 })

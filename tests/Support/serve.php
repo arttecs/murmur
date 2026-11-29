@@ -12,7 +12,7 @@ use function React\Async\await;
 require dirname(__DIR__, 2).'/vendor/autoload.php';
 
 $loop = Loop::get();
-$config = new ServerConfig(secret: $argv[2], host: '127.0.0.1', port: (int) $argv[1], heartbeatSeconds: (float) ($argv[4] ?? 20), publicOrigin: $argv[3] ?? null, presenceLeaveGraceSeconds: 0.35);
+$config = new ServerConfig(secret: $argv[2], host: '127.0.0.1', port: (int) $argv[1], heartbeatSeconds: (float) ($argv[4] ?? 20), publicOrigin: $argv[3] ?? null, presenceLeaveGraceSeconds: 0.35, clientEvents: true);
 $log = isset($argv[5]) ? new SlowReplayLog((float) $argv[5]) : new MemoryEventLog;
 $server = new Server($config, $log, $loop);
 

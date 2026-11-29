@@ -98,6 +98,43 @@ export class SubscriptionSync {
     return Boolean(this.control)
   }
 
+  /** Sends one ephemeral client event using the current stream credential. */
+  public async whisper(topic: string, event: string, data: unknown): Promise<boolean> {
+    if (!this.control) return false
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), Math.min(this.options.timeoutMs, 2 ** 31 - 1))
+    const generation = this.generation
+    try {
+      const url = this.controlUrl('whisper')
+      const cancelled = new Promise<boolean>(resolve => {
+        controller.signal.addEventListener('abort', () => resolve(false), { once: true })
+      })
+      const sent = this.options.fetch(url, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer ' + this.control, 'Content-Type': 'application/json' },
+        credentials: this.options.credentials,
+        cache: 'no-store',
+        body: JSON.stringify({ topic, event, data }),
+        signal: controller.signal,
+      }).then(response => {
+        void response.body?.cancel().catch(() => {})
+        return generation === this.generation && response.status === 202
+      })
+      return await Promise.race([sent, cancelled])
+    } catch {
+      return false
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  private controlUrl(endpoint: string): string {
+    const url = new URL(this.options.url, globalThis.location?.href)
+    url.pathname = url.pathname.replace(/\/$/, '') + '/' + endpoint
+    for (const field of ['topics', 'token', 'connection', 'lastEventId', 'fresh']) url.searchParams.delete(field)
+    return url.href
+  }
+
   /** Sends one change and classifies the response, including timeout and cancellation. */
   public async send(topics: string[], tokens: string[], signal: AbortSignal): Promise<ChangeOutcome> {
     const reconnect = { kind: 'reconnect' } as const
@@ -110,14 +147,12 @@ export class SubscriptionSync {
     const timer = setTimeout(abort, Math.min(this.options.timeoutMs, 2 ** 31 - 1))
     signal.addEventListener('abort', abort, { once: true })
     try {
-      const url = new URL(this.options.url, globalThis.location?.href)
-      url.pathname = url.pathname.replace(/\/$/, '') + '/subscriptions'
-      for (const field of ['topics', 'token', 'connection', 'lastEventId', 'fresh']) url.searchParams.delete(field)
+      const url = this.controlUrl('subscriptions')
       const cancelled = new Promise<ChangeOutcome>(resolve => {
         controller.signal.addEventListener('abort', () => resolve(signal.aborted ? reconnect : transportFailure), { once: true })
       })
       const fetch = this.options.fetch
-      const result = fetch(url.href, {
+      const result = fetch(url, {
         method: 'POST',
         headers: { Authorization: 'Bearer ' + this.control, 'Content-Type': 'application/json' },
         credentials: this.options.credentials,

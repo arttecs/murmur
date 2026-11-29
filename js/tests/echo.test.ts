@@ -190,21 +190,42 @@ it('throws an unsupported-channel error for encrypted channels', () => {
   expect(() => connectorOf(instance).encryptedPrivateChannel('orders')).toThrow(/Murmur does not support encrypted private channels/)
 })
 
-it('keeps whisper methods chainable without registering or sending client events', async () => {
-  const channel = echo().private('orders')
+it.each(['private', 'presence'] as const)('routes marked client events separately on %s channels', async kind => {
+  const send = vi.fn<typeof fetch>(async () => new Response(null, { status: 202 }))
+  const instance = echo({ streamFetch: send })
+  const channel = kind === 'private' ? instance.private('orders') : instance.join('orders')
   const whisper = vi.fn()
-  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
   const broadcast = vi.fn()
   expect(channel.listenForWhisper('typing', whisper).whisper('typing', { id: 1 })).toBe(channel)
-  channel.listen('.client-typing', broadcast).stopListeningForWhisper('typing')
+  channel.listen('.client-typing', broadcast)
   const source = await connection()
 
-  source.emit('client-typing', { topic: 'private-orders', data: { id: 2 } }, '1-0')
+  source.emit('murmur.connected', {
+    connection_id: 'a'.repeat(32), protocol: 1, control: 'control-echo', capabilities: ['presence', 'whisper'],
+  }, '')
+  source.emit('murmur.attached', {}, '1-0')
+  expect(channel.whisper('typing', { id: 1 })).toBe(channel)
+  expect(send).toHaveBeenCalledExactlyOnceWith('https://app.test/sse/whisper', expect.objectContaining({
+    method: 'POST',
+    headers: { Authorization: 'Bearer control-echo', 'Content-Type': 'application/json' },
+    body: JSON.stringify({ topic: kind + '-orders', event: 'client-typing', data: { id: 1 } }),
+  }))
 
-  expect(whisper).not.toHaveBeenCalled()
-  expect(warn).toHaveBeenCalledExactlyOnceWith('Murmur does not support client events: whisper and listenForWhisper do nothing.')
+  source.emit('client-typing', { topic: kind + '-orders', data: { id: 2 } }, '1-0')
+  source.emit('client-typing', { topic: kind + '-orders', data: { id: 3 }, whisper: true }, '')
+  channel.stopListeningForWhisper('typing', whisper)
+  source.emit('client-typing', { topic: kind + '-orders', data: { id: 4 }, whisper: true }, '')
+
+  expect(whisper).toHaveBeenCalledExactlyOnceWith({ id: 3 })
   expect(broadcast).toHaveBeenCalledExactlyOnceWith({ id: 2 })
-  expect(authFetch.calls).toHaveLength(1)
+})
+
+it('warns once about whispers on public channels', () => {
+  const channel = echo().channel('orders')
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+  const callback = vi.fn()
+  expect(channel.listenForWhisper('typing', callback).listenForWhisper('typing', callback)).toBe(channel)
+  expect(warn).toHaveBeenCalledTimes(1)
 })
 
 it('reports attachment once per channel and again after a transport failure', async () => {

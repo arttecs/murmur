@@ -146,7 +146,7 @@ export class MurmurStream {
     }
 
     const envelope = parseEnvelope(data)
-    if (envelope === undefined) {
+    if (envelope === undefined || envelope.whisper) {
       return
     }
     this.emit(event, envelope.data)

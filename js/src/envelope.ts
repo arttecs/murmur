@@ -4,6 +4,8 @@ export interface Envelope {
   topic: string
   /** The event payload. */
   data: unknown
+  whisper?: true
+  member?: string
 }
 
 /** Parses an event envelope, returning undefined when it is malformed. */
@@ -21,5 +23,10 @@ export function parseEnvelope(raw: string): Envelope | undefined {
   ) {
     return undefined
   }
-  return { topic: envelope.topic, data: envelope.data }
+  const event: Envelope = { topic: envelope.topic, data: envelope.data }
+  if ('whisper' in envelope && envelope.whisper === true) {
+    event.whisper = true
+    if ('member' in envelope && typeof envelope.member === 'string') event.member = envelope.member
+  }
+  return event
 }
