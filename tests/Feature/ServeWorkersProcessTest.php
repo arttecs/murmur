@@ -381,6 +381,37 @@ it('supervises a custom driver returning a memory event log', function () {
     expect(requestServeWorker($this->port))->toContain('200 OK');
 })->skip(! extension_loaded('pcntl') || ! extension_loaded('posix'));
 
+it('refuses client events for workers sharing an in-memory event log', function () {
+    $this->supervisor = startServeWorkers($this->directory, $this->port, env: [
+        'MURMUR_DRIVER' => 'http',
+        'MURMUR_LIVE_SUBSCRIPTIONS' => 'true',
+        'MURMUR_CLIENT_EVENTS' => 'true',
+    ]);
+    waitForServeWorkers(fn () => ! $this->supervisor->isRunning());
+    expect($this->supervisor->getExitCode())->toBe(1);
+    expect($this->supervisor->getOutput())->toContain('MURMUR_CLIENT_EVENTS requires Redis fan-out when several Murmur workers run.');
+})->skip(! extension_loaded('pcntl') || ! extension_loaded('posix'));
+
+it('serves presence topics without members for workers sharing an in-memory event log', function () {
+    fclose($this->listener);
+    $this->supervisor = startServeWorkers($this->directory, $this->port, env: ['MURMUR_DRIVER' => 'http']);
+    waitForServeWorkers(fn () => str_contains($this->supervisor->getOutput(), '(2 workers)'), $this->supervisor);
+    expect($this->supervisor->getOutput())->toContain('Presence membership requires the Redis driver when several Murmur workers run.');
+
+    $token = (new TokenIssuer('test-secret-with-at-least-32-bytes'))->issue(['presence-room'], 60, ['id' => 'ada']);
+    $reader = SseReader::open('http://127.0.0.1:'.$this->port.'/sse?topics=presence-room&token='.rawurlencode($token));
+    try {
+        $reader->next();
+        expect(json_decode($reader->next()['data'], true)['capabilities'])->not->toContain('presence');
+        $reader->attached();
+        $response = await(publishToServeWorker($this->port, ['topic' => 'presence-room', 'event' => 'message', 'data' => 1]));
+        expect($response->getStatusCode())->toBe(202);
+        expect($reader->next())->toMatchArray(['event' => 'message', 'data' => '{"topic":"presence-room","data":1}']);
+    } finally {
+        $reader->close();
+    }
+})->skip(! extension_loaded('pcntl') || ! extension_loaded('posix'));
+
 /** Start two real HTTP workers with explicitly addressable test ports. */
 function startMemoryServeWorkers(string $directory, int $port, array $env = [], bool $testSupervisor = false): array
 {
