@@ -200,7 +200,7 @@ LUA;
 
     public function heartbeat(): PromiseInterface
     {
-        return $this->script(self::HEARTBEAT, [$this->prefix.'nodes', $this->prefix.'node:'.$this->node], [$this->node]);
+        return $this->script(self::HEARTBEAT, [$this->prefix.'nodes', $this->prefix.'node:'.$this->node], [$this->node], min($this->queryTimeout, 4.0));
     }
 
     public function reap(): PromiseInterface
@@ -273,28 +273,33 @@ LUA;
             });
     }
 
-    private function script(string $script, array $keys, array $args = []): PromiseInterface
+    private function script(string $script, array $keys, array $args = [], ?float $seconds = null): PromiseInterface
     {
-        return $this->query('evalsha', sha1($script), count($keys), ...$keys, ...$args)
-            ->catch(function (Throwable $error) use ($script, $keys, $args): PromiseInterface {
+        return $this->request('evalsha', [sha1($script), count($keys), ...$keys, ...$args], $seconds ?? $this->queryTimeout)
+            ->catch(function (Throwable $error) use ($script, $keys, $args, $seconds): PromiseInterface {
                 if (! str_contains($error->getMessage(), 'NOSCRIPT')) {
                     throw $error;
                 }
 
-                return $this->query('eval', $script, count($keys), ...$keys, ...$args);
+                return $this->request('eval', [$script, count($keys), ...$keys, ...$args], $seconds ?? $this->queryTimeout);
             });
     }
 
     private function query(string $command, string|int ...$args): PromiseInterface
     {
-        return resolve(null)->then(function () use ($command, $args): PromiseInterface {
+        return $this->request($command, $args, $this->queryTimeout);
+    }
+
+    private function request(string $command, array $args, float $seconds): PromiseInterface
+    {
+        return resolve(null)->then(function () use ($command, $args, $seconds): PromiseInterface {
             if ($this->closed) {
                 throw new \RuntimeException('The Redis presence store is closed.');
             }
 
             $client = $this->client ??= ($this->connect)();
 
-            return timeout($client->{$command}(...$args), $this->queryTimeout, $this->loop)
+            return timeout($client->{$command}(...$args), $seconds, $this->loop)
                 ->catch(function (Throwable $error) use ($client): never {
                     if ($this->client === $client && ! str_contains($error->getMessage(), 'NOSCRIPT')) {
                         $this->client = null;

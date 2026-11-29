@@ -2,6 +2,7 @@
 
 use Arttecs\Murmur\Server\Log\RedisEventLog;
 use Arttecs\Murmur\Server\Presence\RedisPresenceStore;
+use Arttecs\Murmur\Tests\Support\ManualPresenceLoop;
 use Clue\React\Redis\Client;
 use Evenement\EventEmitter;
 use React\EventLoop\Loop;
@@ -64,5 +65,34 @@ it('passes the Redis log query timeout to its presence store', function () {
     } finally {
         await($store->close());
         $log->close();
+    }
+});
+
+it('clamps heartbeat deadlines while retaining the join and leave query timeout', function () {
+    $loop = new ManualPresenceLoop(Loop::get());
+    $factory = fn () => new class extends EventEmitter implements Client
+    {
+        public function __call($name, $args)
+        {
+            return (new Deferred)->promise();
+        }
+
+        public function end() {}
+
+        public function close() {}
+    };
+    $store = new RedisPresenceStore('redis://localhost', 'events', 'node', 100, 10, loop: $loop, queryTimeout: 20, connect: $factory);
+    try {
+        foreach ([
+            4.0 => fn () => $store->heartbeat(),
+            20.0 => fn () => $store->leave('presence-room', 'node.a'),
+        ] as $seconds => $request) {
+            $pending = $request();
+            expect($loop->nextDelay())->toBe((float) $seconds);
+            $loop->fire();
+            expect(fn () => await($pending))->toThrow(TimeoutException::class);
+        }
+    } finally {
+        await($store->close());
     }
 });
