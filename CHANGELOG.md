@@ -6,7 +6,7 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Added
 
-- Share one JavaScript client stream across same-origin browser tabs with opt-in `shareAcrossTabs`, including Laravel Echo, leader takeover, and tab-scoped sender exclusion. Returning tabs catch up from a bounded buffer and receive an individual gap notification when their cursor is too old.
+- Share one JavaScript client stream across same-origin browser tabs with opt-in `shareAcrossTabs`, including Laravel Echo, leader takeover, and tab-scoped sender exclusion with single and replicated HTTP workers. Returning tabs catch up from a bounded buffer and receive an individual gap notification when their cursor is too old.
 - Report the browser sharing role in `stats().sharing` and the group size in the leader’s `stats().tabs`.
 - Accept tab-suffixed socket IDs for sender exclusion. Advertise `tab-exclusion` in `murmur.connected` and send a server-set `except_tab` field on matching streams during live delivery and replay.
 - Expose `Event::$exceptConnection` and `Event::$exceptTab` for the parsed exclusion and `Event::excludes()` to check whether a connection should skip the event.
