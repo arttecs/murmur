@@ -737,3 +737,25 @@ it('reuses presence aliases and maps primitive and array info before leaving', a
   expect(here).not.toHaveBeenCalled()
   expect(connector.murmur.stats().channels).toBe(0)
 })
+
+it('always prefixes Echo whisper names and stops every callback for the name', async () => {
+  const send = vi.fn<typeof fetch>(async () => new Response(null, { status: 202 }))
+  const channel = echo({ streamFetch: send }).private('orders')
+  const first = vi.fn()
+  const second = vi.fn()
+  channel.listenForWhisper('client-x', first).listenForWhisper('client-x', second)
+  const source = await connection()
+  source.emit('murmur.connected', {
+    connection_id: 'a'.repeat(32), protocol: 1, control: 'echo-control', capabilities: ['whisper'],
+  }, '')
+  source.emit('murmur.attached', {}, '')
+  channel.whisper('client-x', {})
+  expect(JSON.parse(String(send.mock.calls[0]?.[1]?.body)).event).toBe('client-client-x')
+  const envelope = { topic: 'private-orders', data: 12, whisper: true }
+  source.emit('client-x', { ...envelope, data: 11 }, '')
+  source.emit('client-client-x', envelope, '')
+  channel.stopListeningForWhisper('client-x')
+  source.emit('client-client-x', envelope, '')
+  expect(first).toHaveBeenCalledExactlyOnceWith(12)
+  expect(second).toHaveBeenCalledExactlyOnceWith(12)
+})
