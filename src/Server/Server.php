@@ -22,6 +22,7 @@ use Arttecs\Murmur\Server\Relay\RedisSubscriptionRelay;
 use Arttecs\Murmur\Server\Relay\WhisperFanout;
 use Arttecs\Murmur\Server\Sse\Frame;
 use Closure;
+use InvalidArgumentException;
 use LogicException;
 use Psr\Http\Message\ResponseInterface;
 use Psr\Http\Message\ServerRequestInterface;
@@ -191,10 +192,10 @@ class Server
         protected ?ChannelSubscriptionRelay $workerRelay = null,
     ) {
         if ($config->clientEvents && $log instanceof ReplicaEventLog && $whisperFanout === null) {
-            throw new \InvalidArgumentException('Murmur replica client events require worker whisper fan-out.');
+            throw new InvalidArgumentException('Murmur replica client events require worker whisper fan-out.');
         }
         if ($config->clientEvents && $relay !== null && ! $log instanceof RedisEventLog && ! ($log instanceof ReplicaEventLog && $whisperFanout !== null)) {
-            throw new \InvalidArgumentException('MURMUR_CLIENT_EVENTS requires Redis fan-out when a subscription relay is configured.');
+            throw new InvalidArgumentException('MURMUR_CLIENT_EVENTS requires Redis fan-out when a subscription relay is configured.');
         }
 
         $this->authorizer = $authorizer ?? new JwtSubscriptionAuthorizer($config->secret, $config->presenceMaxMemberBytes);

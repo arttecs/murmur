@@ -1,7 +1,11 @@
 <?php
 
+use Arttecs\Murmur\Server\Process\BatchLog;
+use Arttecs\Murmur\Server\Process\Channel;
+use Arttecs\Murmur\Server\Process\Sequencer;
 use Arttecs\Murmur\Server\Process\Supervisor;
 use React\EventLoop\StreamSelectLoop;
+use React\Stream\ThroughStream;
 
 function makeTestSupervisor(): Supervisor
 {
@@ -134,3 +138,34 @@ it('refuses a lock directory that is a symbolic link', function () {
         rmdir($root);
     }
 })->skip(! extension_loaded('posix'));
+
+it('uses the larger snapshot frame limit only for supervisor output', function () {
+    $report = static fn () => null;
+    $sequencer = new Sequencer(new BatchLog(10), 1, 8192, inboundFrameLimit: 1024);
+    $supervisor = new class(new StreamSelectLoop, 2, 1, '', $report, $report, $report, '127.0.0.1:0', sequencer: $sequencer) extends Supervisor
+    {
+        public function channel(ThroughStream $input, ThroughStream $output): Channel
+        {
+            return $this->workerChannel($input, $output);
+        }
+    };
+    $input = new ThroughStream;
+    $wire = new ThroughStream;
+    $channel = $supervisor->channel($input, $wire);
+    $snapshot = ['type' => 'presence_result', 'members' => array_fill(0, 100, '{"id":"member"}')];
+    $written = [];
+    $wire->on('data', function (string $frame) use (&$written): void {
+        $written[] = $frame;
+    });
+    $received = [];
+    $channel->receive(function (array $message) use (&$received): void {
+        $received[] = $message;
+    });
+
+    expect($channel->send($snapshot))->toBeTrue()
+        ->and($written)->toBe([Channel::encode($snapshot)]);
+    $input->write(Channel::encode(['type' => 'ready']));
+    $input->write(Channel::encode($snapshot));
+    expect($received)->toBe([['type' => 'ready']])
+        ->and($channel->writable())->toBeFalse();
+});

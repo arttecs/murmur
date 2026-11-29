@@ -26,6 +26,12 @@ class ChannelSubscriptionRelay implements SubscriptionRelay
     /** Maximum outstanding relay requests per incarnation. */
     protected const MAX_PENDING = 1000;
 
+    /** Maximum outstanding forwarded whispers per incarnation. */
+    protected const MAX_WHISPER_PENDING = 32;
+
+    /** Track outgoing forwarded whispers independently. */
+    protected PendingRequests $whispers;
+
     /** Track outgoing subscription changes. */
     protected PendingRequests $requests;
 
@@ -45,6 +51,7 @@ class ChannelSubscriptionRelay implements SubscriptionRelay
     public function __construct(protected Channel $channel, LoopInterface $loop)
     {
         $this->requests = new PendingRequests($loop, $channel);
+        $this->whispers = new PendingRequests($loop, $channel);
         $channel->onClose($this->close(...));
         $channel->onDrain($this->flushUnregister(...));
     }
@@ -68,12 +75,13 @@ class ChannelSubscriptionRelay implements SubscriptionRelay
             return resolve($unsent);
         }
 
-        return $this->requests->send(
+        return ($whisper ? $this->whispers : $this->requests)->send(
             ['type' => 'relay_send', 'node' => $node, 'body' => $request,
                 'deadline' => hrtime(true) + (int) min(PHP_INT_MAX / 2, $timeoutSeconds * 1e9)],
             $timeoutSeconds,
             static fn (array $message): bool => ($message['node'] ?? null) === $node && ($whisper || ($message['busy'] ?? false) !== true),
-            maxPending: self::MAX_PENDING,
+            lost: $unsent,
+            maxPending: $whisper ? self::MAX_WHISPER_PENDING : self::MAX_PENDING,
             waitForDrain: ! $whisper,
             unsent: $unsent,
         );
@@ -88,7 +96,8 @@ class ChannelSubscriptionRelay implements SubscriptionRelay
         }
 
         if ($type === 'relay_result' && ($message['body'] === null || is_array($message['body']))) {
-            $this->requests->receive($message, ($message['busy'] ?? false) === true ? self::WHISPER_UNAVAILABLE : $message['body']);
+            $this->requests->receive($message, $message['body']);
+            $this->whispers->receive($message, ($message['busy'] ?? false) === true ? self::WHISPER_UNAVAILABLE : $message['body']);
 
             return;
         }
@@ -119,6 +128,7 @@ class ChannelSubscriptionRelay implements SubscriptionRelay
         $this->reply($response, $reply);
     }
 
+    /** Send the response or fall back to a compact transport failure. */
     protected function reply(array $response, mixed $reply): void
     {
         try {
@@ -147,6 +157,7 @@ class ChannelSubscriptionRelay implements SubscriptionRelay
         $this->closed = true;
         $this->handler = null;
         $this->requests->close();
+        $this->whispers->close();
         $this->unregisterPending = $this->node !== null;
         $this->flushUnregister();
     }

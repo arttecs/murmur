@@ -35,6 +35,12 @@ class BatchLog
         $this->position = $this->floor = (string) $ids->next();
     }
 
+    /** Maximum number of retained events, apart from a single oversized batch. */
+    public function capacity(): int
+    {
+        return $this->capacity;
+    }
+
     /** Assign IDs and retain one frame containing the original payload bytes. */
     public function append(array $message, int $frameLimit = PHP_INT_MAX): ?array
     {

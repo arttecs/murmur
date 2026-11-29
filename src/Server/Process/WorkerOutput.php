@@ -163,7 +163,7 @@ class WorkerOutput
         if ($this->channel->fits($frame)) {
             $this->presenceBytes += strlen($frame);
             $this->presenceCount++;
-            $this->publishes->enqueue([$position, $frame, true]);
+            $this->publishes->enqueue([$position, $frame, $message['request']]);
             $this->pump();
         }
     }
@@ -189,13 +189,17 @@ class WorkerOutput
     /** Refuse an operation before changing membership. */
     public function rejectPresence(string $request): void
     {
-        if ($this->presenceRefusals->count() >= WorkerBus::PRESENCE_PENDING) {
-            $this->channel->close();
-
-            return;
-        }
-        $this->presenceRefusals->enqueue(Channel::encode(['type' => 'presence_result', 'request' => $request, 'status' => 'unavailable']));
+        $this->queuePresenceRefusal($request, 'unavailable');
         $this->pump();
+    }
+
+    /** Keep the newest compact replies when the worker stops draining. */
+    protected function queuePresenceRefusal(string $request, string $status): void
+    {
+        if ($this->presenceRefusals->count() >= WorkerBus::PRESENCE_PENDING) {
+            $this->presenceRefusals->dequeue();
+        }
+        $this->presenceRefusals->enqueue(Channel::encode(['type' => 'presence_result', 'request' => $request, 'status' => $status]));
     }
 
     /** Start monitoring pipe progress once the server is ready. */
@@ -247,6 +251,7 @@ class WorkerOutput
             && $this->whisperBytes + $bytes <= max(self::WHISPER_BYTES, $bytes);
     }
 
+    /** Queue a delivery after checking its destination budget. */
     public function queueWhisper(string $frame): void
     {
         $this->whispers->enqueue($frame);
@@ -275,17 +280,15 @@ class WorkerOutput
     public function pump(): void
     {
         while ($this->blockedAt === null && $this->channel->writable()) {
-            $frame = $this->nextFrame();
-            $whisper = $frame === null;
-            if ($whisper) {
-                if (! $this->whisperResults->isEmpty()) {
-                    $frame = $this->whisperResults->dequeue();
-                } elseif ($this->whispers->isEmpty()) {
+            $frame = $this->whisperResults->isEmpty() ? null : $this->whisperResults->dequeue();
+            $whisper = $frame !== null;
+            if ($frame === null && ($frame = $this->nextFrame()) === null) {
+                if ($this->whispers->isEmpty()) {
                     return;
-                } else {
-                    $frame = $this->whispers->dequeue();
-                    $this->whisperBytes -= strlen($frame);
                 }
+                $frame = $this->whispers->dequeue();
+                $this->whisperBytes -= strlen($frame);
+                $whisper = true;
             }
             if (! $this->channel->write($frame)) {
                 $this->blockedAt = $this->stallStartedAt = hrtime(true);
@@ -334,9 +337,10 @@ class WorkerOutput
                 $count = $this->publishes->count();
                 for ($index = 0; $index < $count; $index++) {
                     $marker = $this->publishes->dequeue();
-                    if ($marker[2] ?? false) {
+                    if (isset($marker[2])) {
                         $this->presenceCount--;
                         $this->presenceBytes -= strlen($marker[1]);
+                        $this->queuePresenceRefusal($marker[2], 'retry');
                     } else {
                         $this->publishes->enqueue($marker);
                     }
@@ -349,7 +353,7 @@ class WorkerOutput
 
         if (! $this->publishes->isEmpty() && $this->publishes->bottom()[0] <= $this->cursor) {
             $marker = $this->publishes->dequeue();
-            if ($marker[2] ?? false) {
+            if (isset($marker[2])) {
                 $this->presenceCount--;
                 $this->presenceBytes -= strlen($marker[1]);
             }

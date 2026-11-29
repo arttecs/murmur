@@ -33,6 +33,7 @@ class RedisWhisperFanout extends RedisSubscriptionRelay implements WhisperFanout
         return $this->publishRaw($this->channel(''), $message, $timeout);
     }
 
+    /** Redis fan-out publishes without waiting for admission. */
     public function awaitsAdmission(): bool
     {
         return false;

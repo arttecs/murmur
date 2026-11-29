@@ -1,16 +1,23 @@
 <?php
 
+use Arttecs\Murmur\Server\Log\ReplicaEventLog;
 use Arttecs\Murmur\Server\Process\BatchLog;
 use Arttecs\Murmur\Server\Process\Channel;
 use Arttecs\Murmur\Server\Process\PendingRequests;
 use Arttecs\Murmur\Server\Process\Sequencer;
+use Arttecs\Murmur\Server\Process\WorkerBus;
 use Arttecs\Murmur\Server\Process\WorkerOutput;
 use Arttecs\Murmur\Server\Process\WorkerProtocol;
 use Arttecs\Murmur\Server\Relay\ChannelSubscriptionRelay;
+use Arttecs\Murmur\Server\Relay\ChannelWhisperFanout;
+use Arttecs\Murmur\Server\Server;
+use Arttecs\Murmur\Server\ServerConfig;
 use Evenement\EventEmitter;
 use React\EventLoop\StreamSelectLoop;
 use React\Stream\ThroughStream;
 use React\Stream\WritableStreamInterface;
+
+use function React\Async\await;
 
 /** A worker pipe that accepts one frame and waits for an explicit drain. */
 class SequencerTestPipe extends EventEmitter implements WritableStreamInterface
@@ -144,7 +151,7 @@ it('routes relay bursts in both directions while also streaming the log', functi
         ->and(array_column($results, 'busy'))->toBe([]);
 })->with([1000, 2000]);
 
-it('reports busy when the relay queue exceeds its byte budget', function () {
+it('reports busy when a forwarded whisper exceeds the owner relay queue byte budget', function () {
     $sequencer = new Sequencer(new BatchLog(4), 2, 65_537);
     [$origin, $originPipe, $input] = sequencerTestWorker($sequencer);
     [$target, $targetPipe] = sequencerTestWorker($sequencer);
@@ -155,7 +162,7 @@ it('reports busy when the relay queue exceeds its byte budget', function () {
     foreach (range(1, 33) as $index) {
         $sequencer->receive($origin, [
             'type' => 'relay_send', 'request' => sprintf('%032x', $index),
-            'node' => $node, 'body' => ['data' => str_repeat('x', 65_000)], 'deadline' => hrtime(true) + 4_000_000_000,
+            'node' => $node, 'body' => ['type' => 'whisper', 'data' => str_repeat('x', 65_000)], 'deadline' => hrtime(true) + 4_000_000_000,
         ]);
     }
     $originPipe->flush();
@@ -384,6 +391,7 @@ it('validates and sequences worker membership mutations by owned entry', functio
 
     $sequencer->detach($b);
     $sequencer->detach($b);
+    $sequencer->checkProgress();
     $aPipe->flush();
     expect($log->head())->toBe(2)
         ->and(array_column($aPipe->frames, 'name'))->toBe(['murmur.presence.joined', 'murmur.presence.left']);
@@ -405,7 +413,9 @@ it('keeps a worker presence entry when its replica falls off retained history', 
 
     expect($log->head())->toBe(3)
         ->and(array_column($pipe->frames, 'name'))->toBe(['murmur.presence.joined', 'update'])
-        ->and(array_column($pipe->frames, 'status'))->toBe([]);
+        ->and(array_slice(array_column($pipe->frames, 'type'), 3, 2))->toBe(['reset', 'presence_result'])
+        ->and(array_column($pipe->frames, 'status'))->toBe(['retry'])
+        ->and(array_column($pipe->frames, 'request'))->toBe([str_repeat('a', 32)]);
 });
 
 it('caps a whisper-only stall and gives reliable frames priority after drain', function () {
@@ -451,7 +461,7 @@ function sequencerWhisper(int $index, string $payload = 'small'): array
 
 it('keeps healthy membership through a detach burst larger than retained history', function () {
     $log = new BatchLog(3);
-    $sequencer = new Sequencer($log, 2, 8192, maxMembers: 20);
+    $sequencer = new Sequencer($log, 2, 8192, maxMembers: 6, workers: 2);
     [$a, $first] = sequencerTestWorker($sequencer);
     [$b, $second] = sequencerTestWorker($sequencer);
     $survivor = sequencerPresenceJoin(100, 'survivor');
@@ -462,28 +472,37 @@ it('keeps healthy membership through a detach burst larger than retained history
         $second->flush();
     }
 
+    $before = count($second->frames);
     $sequencer->detach($a);
+    $sequencer->receive($b, sequencerPresenceJoin(101, 'new-member'));
+    $sequencer->receive($b, sequencerPresenceJoin(102, 'member-5'));
     $second->flush();
-    expect($log->head())->toBe(11)
-        ->and(array_count_values(array_column($second->frames, 'type'))['reset'])->toBe(2);
+    expect($log->head())->toBe(6)
+        ->and(array_slice(array_column($second->frames, 'status'), -2))->toBe(['full', 'joined']);
+
+    foreach (range(1, 5) as $tick) {
+        $sequencer->checkProgress();
+        $second->flush();
+        expect($log->head())->toBe(6 + min($tick, 4));
+    }
+    expect(array_column(array_slice($second->frames, $before), 'type'))->not->toContain('reset');
     $sequencer->receive($b, $survivor);
     $second->flush();
-    expect($log->head())->toBe(11)
-        ->and(end($second->frames)['members'])->toBe(['{"id":"survivor"}']);
+    expect($log->head())->toBe(10)
+        ->and(end($second->frames)['members'])->toBe(['{"id":"survivor"}', '{"id":"member-5"}']);
 });
 
-it('refuses entry changes, entry overflow and expired requests without modifying membership', function () {
+it('refuses entry changes and expired requests without modifying membership', function () {
     $log = new BatchLog(20);
-    $sequencer = new Sequencer($log, 2, 8192, maxMembers: 20, presenceEntries: 1);
+    $sequencer = new Sequencer($log, 2, 8192, maxMembers: 20);
     [$worker, $pipe] = sequencerTestWorker($sequencer);
     $sequencer->receive($worker, sequencerPresenceJoin(1));
     $sequencer->receive($worker, sequencerPresenceJoin(1, 'different'));
-    $sequencer->receive($worker, sequencerPresenceJoin(2));
     $sequencer->receive($worker, ['deadline' => 0] + sequencerPresenceJoin(1));
     $pipe->flush();
 
     expect($log->head())->toBe(1)
-        ->and(array_count_values(array_column($pipe->frames, 'status')))->toMatchArray(['joined' => 1, 'unavailable' => 3]);
+        ->and(array_count_values(array_column($pipe->frames, 'status')))->toMatchArray(['joined' => 1, 'unavailable' => 2]);
 });
 
 it('refuses presence frames when presence is disabled', function () {
@@ -549,7 +568,7 @@ it('queues blocked admissions and refuses malformed, oversized and expired whisp
         ->and(array_count_values(array_column($recipient->frames, 'type'))['whisper'])->toBe(1);
 });
 
-it('starts a fresh stall window when a reliable batch queues behind a whisper', function () {
+it('starts a fresh stall window when reliable traffic queues behind a whisper', function (string $traffic) {
     $killed = false;
     $log = new BatchLog(10);
     $pipe = new SequencerTestPipe;
@@ -564,12 +583,19 @@ it('starts a fresh stall window when a reliable batch queues behind a whisper', 
     $output->checkProgress($now, 1);
     expect($killed)->toBeFalse();
 
-    $log->append(sequencerTestPublish(1));
+    match ($traffic) {
+        'batch' => $log->append(sequencerTestPublish(1)),
+        'relay' => $output->relay(['type' => 'relay_call']),
+        'publish' => $output->mark(0, ['type' => 'published'], true),
+        'publish refusal' => $output->reject(str_repeat('a', 32)),
+        'presence refusal' => $output->rejectPresence(str_repeat('a', 32)),
+        'barrier' => $output->mark(0, ['type' => 'barrier_done']),
+    };
     $output->checkProgress($now, 1);
     expect($killed)->toBeFalse();
     $output->checkProgress($now + 1_000_000_000, 1);
     expect($killed)->toBeTrue();
-});
+})->with(['batch', 'relay', 'publish', 'publish refusal', 'presence refusal', 'barrier']);
 
 it('reports a busy whisper relay promptly when its local pipe or supervisor is saturated', function () {
     $pipe = new SequencerTestPipe;
@@ -590,4 +616,143 @@ it('reports a busy whisper relay promptly when its local pipe or supervisor is s
     }
 
     expect($replies)->toBe(array_fill(0, 2, ChannelSubscriptionRelay::WHISPER_UNAVAILABLE));
+});
+
+it('drops the oldest presence refusals without disconnecting the worker', function () {
+    $log = new BatchLog(100);
+    $sequencer = new Sequencer($log, 2, 8192, maxMembers: 10);
+    [$worker, $pipe] = sequencerTestWorker($sequencer);
+    $sequencer->receive($worker, sequencerPresenceJoin(1, 'ada'));
+
+    foreach (range(2, 2051) as $index) {
+        $sequencer->receive($worker, ['deadline' => 0] + sequencerPresenceJoin($index));
+    }
+
+    $pipe->flush();
+    $refusals = array_filter($pipe->frames, fn (array $frame) => ($frame['status'] ?? null) === 'unavailable');
+    expect($pipe->isWritable())->toBeTrue()
+        ->and(array_column($refusals, 'request'))->toBe(array_map(fn (int $index) => sprintf('%032x', $index), range(4, 2051)))
+        ->and($log->head())->toBe(1);
+});
+
+it('prioritizes only the bounded whisper results over queued batches and deliveries', function () {
+    $sequencer = new Sequencer(new BatchLog(100), 2, 8192, whisperBytes: 4096);
+    [$a, $sender] = sequencerTestWorker($sequencer);
+    [$b, $target] = sequencerTestWorker($sequencer);
+
+    $sequencer->receive($b, sequencerTestPublish(1));
+    $sequencer->receive($b, sequencerTestPublish(2));
+    $sequencer->receive($b, sequencerWhisper(100));
+    $target->flush();
+    foreach (range(1, 33) as $index) {
+        $sequencer->receive($a, sequencerWhisper($index));
+    }
+
+    $sender->flush();
+    $target->flush();
+    expect(array_slice(array_column($sender->frames, 'type'), 3))->toBe([
+        ...array_fill(0, 32, 'whisper_result'), 'batch', 'whisper',
+    ])->and(array_count_values(array_column($target->frames, 'type'))['whisper'])->toBe(32);
+});
+
+it('reserves independent supervisor marker slots for publishes and presence', function () {
+    $log = new BatchLog(2000);
+    $sequencer = new Sequencer($log, 2, 8192, maxMembers: 20);
+    [$worker, $pipe] = sequencerTestWorker($sequencer);
+    $sequencer->receive($worker, sequencerPresenceJoin(1, 'ada'));
+    foreach (range(2, 1026) as $index) {
+        $sequencer->receive($worker, sequencerTestPublish($index));
+    }
+    $sequencer->receive($worker, sequencerPresenceJoin(1027, 'ben'));
+
+    $pipe->flush();
+    expect(array_count_values(array_column($pipe->frames, 'type')))->toMatchArray([
+        'reset' => 1, 'caught_up' => 1, 'batch' => 1026, 'published' => 1024,
+        'rejected' => 1, 'presence_result' => 2,
+    ])->and(array_column($pipe->frames, 'status'))->toBe(['joined', 'joined']);
+});
+
+it('reports expiry of routed whispers separately from a missing or detached owner', function () {
+    $sequencer = new Sequencer(new BatchLog(10), 2, 8192);
+    [$origin, $pipe] = sequencerTestWorker($sequencer);
+    [$owner] = sequencerTestWorker($sequencer);
+    $node = str_repeat('a', 16);
+    $request = ['type' => 'relay_send', 'node' => $node, 'body' => ['type' => 'whisper']];
+    $send = fn (int $index, int $deadline) => $sequencer->receive($origin, $request + [
+        'request' => sprintf('%032x', $index), 'deadline' => $deadline,
+    ]);
+
+    $send(1, hrtime(true) + 5_000_000_000);
+    $sequencer->receive($owner, ['type' => 'register', 'node' => $node]);
+    $send(2, hrtime(true) + 100_000_000);
+    $send(3, hrtime(true) + 5_000_000_000);
+    $loop = new StreamSelectLoop;
+    $loop->addTimer(0.15, $sequencer->checkProgress(...));
+    $loop->run();
+    $sequencer->detach($owner);
+    $pipe->flush();
+
+    $results = array_values(array_filter($pipe->frames, fn (array $frame) => $frame['type'] === 'relay_result'));
+    expect(array_column($results, 'request'))->toBe(array_map(fn (int $index) => sprintf('%032x', $index), [1, 2, 3]))
+        ->and(array_column($results, 'busy'))->toBe([false, true, false]);
+});
+
+it('times out forwarded whispers independently of subscription changes', function () {
+    $pipe = new ThroughStream;
+    $input = new ThroughStream;
+    $loop = new StreamSelectLoop;
+    $relay = new ChannelSubscriptionRelay(new Channel($input, $pipe), $loop);
+    $node = str_repeat('a', 16);
+    $frames = [];
+    $pipe->on('data', function (string $frame) use (&$frames): void {
+        $frames[] = json_decode($frame, true, flags: JSON_THROW_ON_ERROR);
+    });
+
+    $first = $relay->send($node, ['type' => 'whisper'], 0.1);
+    foreach (range(2, 32) as $index) {
+        $relay->send($node, ['type' => 'whisper'], 5);
+    }
+    expect(await($relay->send($node, ['type' => 'whisper'], 5)))
+        ->toBe(ChannelSubscriptionRelay::WHISPER_UNAVAILABLE);
+    $relay->send($node, ['type' => 'replace'], 5);
+    $value = null;
+    $first->then(function ($result) use (&$value, $loop): void {
+        $value = $result;
+        $loop->stop();
+    });
+    $loop->run();
+
+    expect($value)->toBe(ChannelSubscriptionRelay::WHISPER_UNAVAILABLE)
+        ->and($frames)->toHaveCount(33)
+        ->and(end($frames)['body'])->toBe(['type' => 'replace']);
+    $input->close();
+});
+
+it('records one slow whisper drop per saturated destination in the sender metrics', function () {
+    $sequencer = new Sequencer(new BatchLog(10), 1, 8192, whisperBytes: 4096);
+    $input = new ThroughStream;
+    $output = new ThroughStream;
+    $worker = new Channel($input, $output);
+    $log = new ReplicaEventLog(10);
+    $loop = new StreamSelectLoop;
+    $fanout = new ChannelWhisperFanout(new WorkerBus($worker, $loop, $log));
+    $server = new Server(new ServerConfig('test-secret-with-at-least-32-bytes', clientEvents: true), $log, $loop, whisperFanout: $fanout);
+    $fanout->startFanout(str_repeat('a', 16), fn () => null);
+
+    $supervisor = new Channel($output, $input);
+    $sender = $sequencer->attach($supervisor, fn () => null);
+    $supervisor->receive(fn (array $message) => $sequencer->receive($sender, $message));
+    $worker->send(['type' => 'ready']);
+    sequencerTestWorker($sequencer);
+    sequencerTestWorker($sequencer);
+    [, $healthy] = sequencerTestWorker($sequencer);
+
+    $data = sequencerWhisper(1)['data'];
+    foreach (range(1, 33) as $index) {
+        expect(await($fanout->broadcast($data, 2)))->toBe(1);
+        $healthy->flush();
+    }
+    expect($server->metrics()->value('murmur_whispers_dropped_total', ['reason' => 'slow']))->toBeNull();
+    expect(await($fanout->broadcast($data, 2)))->toBe(1)
+        ->and($server->metrics()->toPrometheus())->toContain('murmur_whispers_dropped_total{reason="slow"} 2'."\n");
 });
