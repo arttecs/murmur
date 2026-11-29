@@ -183,10 +183,9 @@ it('keeps one authorized subscription for a private wire name', async () => {
   expect(connectorOf(instance).murmur.stats().channels).toBe(0)
 })
 
-it('throws an unsupported-channel error for presence and encrypted channels', () => {
+it('throws an unsupported-channel error for encrypted channels', () => {
   const instance = echo()
 
-  expect(() => instance.join('orders')).toThrow(/Murmur does not support presence channels/)
   expect(() => instance.encryptedPrivate('orders')).toThrow(/does not support encrypted private channels\.$/)
   expect(() => connectorOf(instance).encryptedPrivateChannel('orders')).toThrow(/Murmur does not support encrypted private channels/)
 })
@@ -663,4 +662,32 @@ it('reports reconnecting and connected across a watchdog retry', async () => {
   const second = await connection(1)
   second.dispatchEvent(new Event('open'))
   expect(instance.connectionStatus()).toBe('connected')
+})
+
+it('joins and leaves a presence channel with Echo member payloads', async () => {
+  const instance = echo()
+  const here = vi.fn()
+  const joining = vi.fn()
+  const leaving = vi.fn()
+  const error = vi.fn()
+  const ordinary = vi.fn()
+  instance.join('orders').here(here).joining(joining).leaving(leaving).error(error).listen('.updated', ordinary)
+  const source = await connection()
+  const topic = 'presence-orders'
+  expect(topicsOf(source)).toEqual([topic])
+  source.emit('murmur.connected', { connection_id: 'a'.repeat(32), protocol: 1, capabilities: ['presence'] }, '')
+  source.emit('murmur.presence.members', {
+    topic, position: null, part: 0, members: [{ id: 'a', info: { name: 'Alice' } }],
+  }, '')
+  source.emit('murmur.presence.joined', { topic, data: { id: 'b' } }, '1-0')
+  source.emit('murmur.presence.left', { topic, data: { id: 'a' } }, '2-0')
+  source.emit('murmur.presence.failed', { topic, reason: 'full' }, '')
+  source.emit('updated', { topic, data: 42 }, '3-0')
+  expect(here).toHaveBeenCalledExactlyOnceWith([{ name: 'Alice' }])
+  expect(joining).toHaveBeenCalledExactlyOnceWith({ id: 'b' })
+  expect(leaving).toHaveBeenCalledExactlyOnceWith({ name: 'Alice' })
+  expect(error).toHaveBeenCalledExactlyOnceWith({ reason: 'full' })
+  expect(ordinary).toHaveBeenCalledExactlyOnceWith(42)
+  instance.leave('orders')
+  expect(connectorOf(instance).murmur.stats().channels).toBe(0)
 })
