@@ -75,12 +75,16 @@ function redisTestUrl(): string
 /**
  * Create a Redis stream fixture that is deleted after the test.
  *
+ * Run the loop once before the deadline starts. A loop that caches its clock
+ * would otherwise measure the deadline from before a blocking test step.
+ *
  * @return array{Client, string, string}
  */
 function redisStream(): array
 {
     $url = redisTestUrl();
     $client = (new Factory)->createLazyClient($url);
+    delay(0.001);
 
     try {
         await(timeout($client->ping(), 1.0));
