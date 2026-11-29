@@ -16,6 +16,7 @@ export const presenceEvents = [
 type Transition = { id: string; member: PresenceMember; joined: boolean }
 type Snapshot = { position: string | null; part: number; members: Map<string, PresenceMember> }
 
+/** Compares member info as JSON values. */
 function equalInfo(left: unknown, right: unknown): boolean {
   if (left === right) return true
   if (left === null || right === null || typeof left !== 'object' || typeof right !== 'object' ||
@@ -26,10 +27,12 @@ function equalInfo(left: unknown, right: unknown): boolean {
     entries.every(([key, value]) => Object.hasOwn(other, key) && equalInfo(value, other[key]))
 }
 
+/** Checks the wire member shape. */
 function isMember(value: unknown): value is PresenceMember {
   return value !== null && typeof value === 'object' && 'id' in value && typeof value.id === 'string'
 }
 
+/** Applies a transition by member ID. */
 function apply(members: Map<string, PresenceMember>, { member, joined }: Transition): void {
   if (joined) members.set(member.id, member)
   else members.delete(member.id)
@@ -52,21 +55,31 @@ export class PresenceChannel extends Channel {
     return structuredClone([...this.list.values()])
   }
 
+  /** Delivers the initial roster, or queues a copy of an already initialized roster. */
   public here(callback: (members: PresenceMember[]) => void): this {
+    if (this.hereCallbacks.has(callback)) return this
     this.hereCallbacks.add(callback)
+    if (this.initialized) {
+      queueMicrotask(() => {
+        if (this.initialized && this.hereCallbacks.has(callback)) invokeListener(callback, this.members())
+      })
+    }
     return this
   }
 
+  /** Registers a callback for newly added members and replacement info. */
   public joining(callback: (member: PresenceMember) => void): this {
     this.joiningCallbacks.add(callback)
     return this
   }
 
+  /** Registers a callback for removed members and superseded info. */
   public leaving(callback: (member: PresenceMember) => void): this {
     this.leavingCallbacks.add(callback)
     return this
   }
 
+  /** Registers a callback for presence availability errors. */
   public presenceError(callback: (error: PresenceError) => void): this {
     this.presenceErrors.add(callback)
     return this
@@ -120,10 +133,12 @@ export class PresenceChannel extends Channel {
         const oldest = this.tail.keys().next()
         if (!oldest.done) this.tail.delete(oldest.value)
       }
+      if (!this.initialized) return
       const previous = this.list.get(transition.member.id)
       apply(this.list, transition)
       if (transition.joined) {
         if (previous === undefined || !equalInfo(previous.info, transition.member.info)) {
+          if (previous !== undefined) this.notify(this.leavingCallbacks, previous)
           this.notify(this.joiningCallbacks, transition.member)
         }
       } else if (previous !== undefined) {
@@ -146,18 +161,25 @@ export class PresenceChannel extends Channel {
     this.snapshot = undefined
     this.position = position
     const next = snapshot.members
-    const transitions = [...this.tail.values()].filter(({ id }) => position === null || isLaterEventId(id, position))
-    transitions.sort((left, right) => isLaterEventId(left.id, right.id) ? 1 : -1)
-    for (const transition of transitions) apply(next, transition)
+    if (position === null) {
+      this.tail.clear()
+    } else {
+      const transitions = [...this.tail.values()].filter(({ id }) => isLaterEventId(id, position))
+      transitions.sort((left, right) => isLaterEventId(left.id, right.id) ? 1 : -1)
+      for (const transition of transitions) apply(next, transition)
+    }
     const previous = this.list
     this.list = next
     if (!this.initialized) {
       this.initialized = true
-      for (const callback of this.hereCallbacks) invokeListener(callback, this.members())
+      for (const callback of [...this.hereCallbacks]) {
+        if (this.initialized && this.hereCallbacks.has(callback)) invokeListener(callback, this.members())
+      }
       return
     }
     for (const member of previous.values()) {
-      if (!next.has(member.id)) this.notify(this.leavingCallbacks, member)
+      const replacement = next.get(member.id)
+      if (!replacement || !equalInfo(member.info, replacement.info)) this.notify(this.leavingCallbacks, member)
     }
     for (const member of next.values()) {
       const old = previous.get(member.id)

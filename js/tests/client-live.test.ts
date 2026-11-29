@@ -3,7 +3,7 @@ import { Murmur, type MurmurOptions } from '../src/client.js'
 
 /** Opens a controllable SSE stream and records every change request. */
 function harness(answer: (body: { rev: number; topics: string[]; tokens: string[] }) => Response | Promise<Response>,
-  options: Partial<MurmurOptions> = {}, control = 'credential', attached = true, capabilities?: string[] | (() => string[] | undefined)) {
+  options: Partial<MurmurOptions> = {}, control = 'credential', attached = true, capabilities?: string[] | (() => string[] | undefined), beforeAnnouncement?: (emit: (event: string, data: unknown, id?: string) => void, attempt: number) => void) {
   const streams: ReadableStreamDefaultController<Uint8Array>[] = []
   const encoder = new TextEncoder()
   const change = vi.fn(answer)
@@ -25,6 +25,7 @@ function harness(answer: (body: { rev: number; topics: string[]; tokens: string[
     return new Response(new ReadableStream({
       start(controller) {
         streams.push(controller)
+        beforeAnnouncement?.(frame, streams.length)
         frame('murmur.connected', {
           connection_id: 'a'.repeat(32), protocol: 1, control,
           capabilities: typeof capabilities === 'function' ? capabilities() : capabilities,
@@ -664,7 +665,8 @@ it('reconciles a multipart presence snapshot with numbered transitions', async (
     await vi.waitFor(() => expect(h.ready).toHaveBeenCalled())
     h.frame('murmur.presence.members', { topic, part: 0, position: '9-2', members: [{ id: 'first' }], more: true })
     h.frame('murmur.presence.joined', { topic, data: { id: 'later' } }, '10-2')
-    await vi.waitFor(() => expect(channel.members()).toEqual([{ id: 'later' }]))
+    await vi.waitFor(() => expect(h.client.stats().lastEventId).toBe('10-2'))
+    expect(channel.members()).toEqual([])
     expect(here).not.toHaveBeenCalled()
     h.frame('murmur.presence.members', { topic, part: 1, position: '9-2', members: [{ id: 'second' }] })
     await vi.waitFor(() => expect(here).toHaveBeenCalledWith([{ id: 'first' }, { id: 'second' }, { id: 'later' }]))
@@ -729,7 +731,7 @@ it('restarts partial snapshots, applies ordered replay, and diffs a refresh', as
     h.frame('murmur.presence.failed', { topic, reason: 'unavailable' })
     await vi.waitFor(() => expect(error.mock.calls).toEqual([[{ reason: 'full' }], [{ reason: 'unavailable' }]]))
     expect(joining).toHaveBeenCalledExactlyOnceWith({ id: 'a', info: { x: 1, y: 2 } })
-    expect(leaving).toHaveBeenCalledExactlyOnceWith({ id: 'b' })
+    expect(leaving.mock.calls).toEqual([[{ id: 'b' }], [{ id: 'a', info: 10 }]])
     expect(here).toHaveBeenCalledOnce()
     expect(channel.members()).toEqual([{ id: 'a', info: { x: 1, y: 2 } }])
   } finally {
@@ -756,7 +758,7 @@ it('retains only the last 1024 unique transitions across reconnect', async () =>
     h.streams.at(-1)?.close()
     await vi.waitFor(() => expect(h.ready).toHaveBeenCalledTimes(2))
     expect(channel.members()).toHaveLength(1025)
-    h.frame('murmur.presence.members', { topic, part: 0, position: null, members: [] })
+    h.frame('murmur.presence.members', { topic, part: 0, position: '0-0', members: [] })
     await vi.waitFor(() => expect(leaving).toHaveBeenCalledExactlyOnceWith({ id: '1' }))
     expect(channel.members()).toHaveLength(1024)
     expect(here).toHaveBeenCalledOnce()
@@ -820,6 +822,230 @@ it('takes a fresh snapshot when leaving and rejoining presence in the same tick'
     h.frame('murmur.presence.members', { topic, part: 0, position: null, members: [{ id: 'new' }] })
     await vi.waitFor(() => expect(here).toHaveBeenCalledExactlyOnceWith([{ id: 'new' }]))
   } finally {
+    h.client.close()
+  }
+})
+
+it('freezes membership through an unsupported stream and reports again for a new channel instance', async () => {
+  let capabilities = ['presence']
+  const h = harness(({ topics }) => applied(topics), { transport: 'fetch', authorizer: async () => ({
+    token: 'member-token', expires_at: Math.floor(Date.now() / 1000) + 60,
+  }) }, 'credential', true, () => capabilities)
+  try {
+    const topic = 'presence-room'
+    const errors = vi.fn()
+    const here = vi.fn()
+    const changes: string[] = []
+    const channel = h.client.presence('room').presenceError(errors).here(here)
+      .joining(member => changes.push('join ' + member.id)).leaving(member => changes.push('left ' + member.id))
+    expect(errors).not.toHaveBeenCalled()
+    await vi.waitFor(() => expect(h.ready).toHaveBeenCalledOnce())
+    h.frame('murmur.presence.members', { topic, part: 0, position: '1-0', members: [{ id: 'a' }] })
+    await vi.waitFor(() => expect(here).toHaveBeenCalledOnce())
+    capabilities = []
+    h.streams.at(-1)?.close()
+    await vi.waitFor(() => expect(errors).toHaveBeenCalledExactlyOnceWith({ reason: 'unsupported' }))
+    h.frame('murmur.presence.members', { topic, part: 0, position: '2-0', members: [{ id: 'ignored' }] })
+    expect(channel.members()).toEqual([{ id: 'a' }])
+    capabilities = ['presence']
+    h.streams.at(-1)?.close()
+    await vi.waitFor(() => expect(h.ready).toHaveBeenCalledTimes(3))
+    h.frame('murmur.presence.members', { topic, part: 0, position: '3-0', members: [{ id: 'b' }] })
+    await vi.waitFor(() => expect(changes).toEqual(['left a', 'join b']))
+    expect(here).toHaveBeenCalledOnce()
+    capabilities = []
+    h.streams.at(-1)?.close()
+    await vi.waitFor(() => expect(h.ready).toHaveBeenCalledTimes(4))
+    expect(errors).toHaveBeenCalledOnce()
+    h.client.leave('room')
+    const again = vi.fn()
+    h.client.presence('room').presenceError(again)
+    await vi.waitFor(() => expect(again).toHaveBeenCalledExactlyOnceWith({ reason: 'unsupported' }))
+  } finally {
+    h.client.close()
+  }
+})
+
+it('assembles interleaved topics and discards partial snapshots on reconnect and leave', async () => {
+  const h = harness(({ topics }) => applied(topics), { authorizer: async topics => ({
+    token: 'member-token', channels: topics, expires_at: Math.floor(Date.now() / 1000) + 60,
+  }) }, 'credential', true, ['presence'])
+  try {
+    const hereA = vi.fn()
+    const hereB = vi.fn()
+    const a = h.client.presence('a').here(hereA)
+    h.client.presence('b').here(hereB)
+    await vi.waitFor(() => expect(h.ready).toHaveBeenCalledOnce())
+    const frame = (name: string, id: string, part: number, more = false) =>
+      h.frame('murmur.presence.members', { topic: 'presence-' + name, part, position: '1-0', members: [{ id }], more })
+    frame('a', 'a0', 0, true)
+    frame('b', 'b0', 0, true)
+    frame('a', 'a1', 1)
+    await vi.waitFor(() => expect(hereA).toHaveBeenCalledExactlyOnceWith([{ id: 'a0' }, { id: 'a1' }]))
+    expect(hereB).not.toHaveBeenCalled()
+    h.streams.at(-1)?.close()
+    await vi.waitFor(() => expect(h.ready).toHaveBeenCalledTimes(2))
+    frame('b', 'stale', 1)
+    frame('a', 'ignored', 0, true)
+    h.frame('murmur.heartbeat', {}, '2-0')
+    await vi.waitFor(() => expect(h.client.stats().lastEventId).toBe('2-0'))
+    h.client.leave('a')
+    frame('a', 'late', 1)
+    frame('b', 'new', 0)
+    await vi.waitFor(() => expect(hereB).toHaveBeenCalledExactlyOnceWith([{ id: 'new' }]))
+    expect(a.members()).toEqual([])
+    expect(hereA).toHaveBeenCalledOnce()
+  } finally {
+    h.client.close()
+  }
+})
+
+it('reauthorizes a denied presence channel and reports the unprefixed name', async () => {
+  const topic = 'presence-room'
+  const authorize = vi.fn(async () => ({ token: 'member-token', expires_at: Math.floor(Date.now() / 1000) + 60 }))
+  const h = harness(({ topics }) => applied(topics), { authorizer: authorize }, 'credential', true, ['presence'])
+  try {
+    const unauthorized = vi.fn()
+    const here = vi.fn()
+    h.client.on('unauthorized', unauthorized)
+    await vi.waitFor(() => expect(h.ready).toHaveBeenCalledOnce())
+    h.change.mockReturnValueOnce(applied(['news'], null, [topic]))
+    h.client.presence('room').here(here)
+    await vi.waitFor(() => expect(unauthorized).toHaveBeenCalledExactlyOnceWith(403, 'room'))
+    h.client.reauthorize('room')
+    await vi.waitFor(() => expect(h.change).toHaveBeenCalledTimes(2))
+    expect(authorize.mock.calls).toHaveLength(2)
+    h.frame('murmur.presence.members', { topic, part: 0, position: null, members: [{ id: 'fresh' }] })
+    await vi.waitFor(() => expect(here).toHaveBeenCalledExactlyOnceWith([{ id: 'fresh' }]))
+  } finally {
+    h.client.close()
+  }
+})
+
+it('routes presence by its full wire topic and reserves membership event names', async () => {
+  const h = harness(({ topics }) => applied(topics), { authorizer: async topics => ({
+    token: 'grants', channels: topics, expires_at: Math.floor(Date.now() / 1000) + 60,
+  }) }, 'credential', true, ['presence'])
+  try {
+    const ordinary = vi.fn()
+    const privateEvent = vi.fn()
+    const presenceEvent = vi.fn()
+    const reserved = vi.fn()
+    const here = vi.fn()
+    const alias = h.client.channel('presence-room').listen('.updated', ordinary).listen('.murmur.presence.joined', reserved)
+    h.client.private('room').listen('.updated', privateEvent)
+    h.client.presence('room').listen('.updated', presenceEvent).here(here)
+    await vi.waitFor(() => expect(h.ready).toHaveBeenCalledOnce())
+    h.frame('murmur.presence.members', { topic: '123456789room', part: 0, position: '1-0', members: [{ id: 'wrong' }] })
+    h.frame('murmur.presence.joined', { topic: alias.name, data: { id: 'right' } }, '2-0')
+    h.frame('murmur.presence.members', { topic: alias.name, part: 0, position: '2-0', members: [{ id: 'right' }] })
+    h.frame('updated', { topic: alias.name, data: 'presence' }, '3-0')
+    h.frame('updated', { topic: 'private-room', data: 'private' }, '4-0')
+    await vi.waitFor(() => expect(privateEvent).toHaveBeenCalledExactlyOnceWith('private'))
+    expect(here).toHaveBeenCalledExactlyOnceWith([{ id: 'right' }])
+    expect(ordinary).toHaveBeenCalledExactlyOnceWith('presence')
+    expect(presenceEvent).toHaveBeenCalledExactlyOnceWith('presence')
+    expect(reserved).not.toHaveBeenCalled()
+  } finally {
+    h.client.close()
+  }
+})
+
+it('reopens for a presence rejoin while the live removal response is pending', async () => {
+  let finish!: (value: Response) => void
+  const pending = new Promise<Response>(resolve => { finish = resolve })
+  const h = harness(({ topics }) => applied(topics), { authorizer: async () => ({
+    token: 'member', expires_at: Math.floor(Date.now() / 1000) + 60,
+  }) }, 'credential', true, ['presence'])
+  try {
+    h.client.presence('room')
+    await vi.waitFor(() => expect(h.ready).toHaveBeenCalledOnce())
+    h.change.mockReturnValueOnce(pending)
+    h.client.leave('room')
+    await vi.waitFor(() => expect(h.change).toHaveBeenCalledOnce())
+    const here = vi.fn()
+    h.client.presence('room').here(here)
+    await vi.waitFor(() => expect(h.opens).toHaveBeenCalledTimes(2))
+    finish(applied(['news']))
+    h.frame('murmur.presence.members', { topic: 'presence-room', part: 0, position: '1-0', members: [{ id: 'a' }] })
+    await vi.waitFor(() => expect(here).toHaveBeenCalledOnce())
+  } finally {
+    finish(applied(['news']))
+    h.client.close()
+  }
+})
+
+it('does not announce unsupported on disconnect or to a denied channel', async () => {
+  let capabilities: string[] = []
+  const h = harness(({ topics }) => applied(topics), { transport: 'fetch', authorizer: async topics => ({
+    token: 'member-token', channels: topics, expires_at: Math.floor(Date.now() / 1000) + 60,
+  }) }, 'credential', true, () => capabilities)
+  try {
+    const early = vi.fn()
+    h.client.on('disconnected', () => h.client.presence('late').presenceError(early))
+    await vi.waitFor(() => expect(h.ready).toHaveBeenCalledOnce())
+    capabilities = ['presence']
+    h.streams.at(-1)?.close()
+    await vi.waitFor(() => expect(h.ready).toHaveBeenCalledTimes(2))
+    expect(early).not.toHaveBeenCalled()
+    const denied = vi.fn()
+    const unsupported = vi.fn()
+    h.change.mockReturnValueOnce(applied(['news', 'presence-late'], null, ['presence-denied']))
+    h.client.presence('denied').error(denied).presenceError(unsupported)
+    await vi.waitFor(() => expect(denied).toHaveBeenCalledOnce())
+    capabilities = []
+    h.streams.at(-1)?.close()
+    await vi.waitFor(() => expect(h.ready).toHaveBeenCalledTimes(3))
+    expect(early).toHaveBeenCalledOnce()
+    expect(unsupported).not.toHaveBeenCalled()
+  } finally {
+    h.client.close()
+  }
+})
+
+it('requires a fresh capability announcement on a replacement stream', async () => {
+  const h = harness(({ topics }) => applied(topics), { authorizer: async () => ({
+    token: 'member-token', expires_at: Math.floor(Date.now() / 1000) + 60,
+  }) }, '', true, ['presence'], (frame, attempt) => {
+    if (attempt === 2) frame('murmur.presence.members', {
+      topic: 'presence-room', part: 0, position: '2-0', members: [{ id: 'too-early' }],
+    })
+  })
+  try {
+    const here = vi.fn()
+    const channel = h.client.presence('room').here(here)
+    await vi.waitFor(() => expect(h.ready).toHaveBeenCalledOnce())
+    h.client.channel('other')
+    await vi.waitFor(() => expect(h.ready).toHaveBeenCalledTimes(2))
+    expect(channel.members()).toEqual([])
+    expect(here).not.toHaveBeenCalled()
+  } finally {
+    h.client.close()
+  }
+})
+
+it('gets a replacement snapshot after leaving a presence join still awaiting its response', async () => {
+  let finish!: (value: Response) => void
+  const pending = new Promise<Response>(resolve => { finish = resolve })
+  const h = harness(({ topics }) => applied(topics), { authorizer: async () => ({
+    token: 'member', expires_at: Math.floor(Date.now() / 1000) + 60,
+  }) }, 'credential', true, ['presence'])
+  try {
+    await vi.waitFor(() => expect(h.ready).toHaveBeenCalledOnce())
+    h.change.mockReturnValueOnce(pending)
+    const oldHere = vi.fn()
+    h.client.presence('room').here(oldHere)
+    await vi.waitFor(() => expect(h.change).toHaveBeenCalledOnce())
+    h.frame('murmur.presence.members', { topic: 'presence-room', part: 0, position: '1-0', members: [{ id: 'a' }] })
+    await vi.waitFor(() => expect(oldHere).toHaveBeenCalledOnce())
+    h.client.leave('room')
+    const newHere = vi.fn()
+    h.client.presence('room').here(newHere)
+    await vi.waitFor(() => expect(h.opens).toHaveBeenCalledTimes(2))
+    h.frame('murmur.presence.members', { topic: 'presence-room', part: 0, position: '2-0', members: [{ id: 'b' }] })
+    await vi.waitFor(() => expect(newHere).toHaveBeenCalledExactlyOnceWith([{ id: 'b' }]))
+  } finally {
+    finish(applied(['news', 'presence-room']))
     h.client.close()
   }
 })
