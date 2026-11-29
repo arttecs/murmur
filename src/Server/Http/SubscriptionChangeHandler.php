@@ -84,12 +84,16 @@ class SubscriptionChangeHandler
         protected ?SubscriptionRelay $relay = null,
         int $relayTableCapacity = 10000,
         protected ?LoopInterface $loop = null,
+        protected ?WhisperHandler $whisper = null,
+        ?RateLimiter $relayBudget = null,
+        ?RecentKeys $deadNodes = null,
+        ?RecentKeys $deadHandles = null,
     ) {
         $this->envelope = new RelayEnvelope($config->secret);
         $this->relayLimiter = new RateLimiter($config->subscriptionChangesPerMinute, $relayTableCapacity);
-        $this->relayBudget = new RateLimiter($config->relaySendsPerMinute, 1);
-        $this->deadHandles = new RecentKeys($relayTableCapacity);
-        $this->deadNodes = new RecentKeys($relayTableCapacity);
+        $this->relayBudget = $relayBudget ?? new RateLimiter($config->relaySendsPerMinute, 1);
+        $this->deadHandles = $deadHandles ?? new RecentKeys($relayTableCapacity);
+        $this->deadNodes = $deadNodes ?? new RecentKeys($relayTableCapacity);
         $this->invalidSenders = new RecentKeys($relayTableCapacity);
     }
 
@@ -120,10 +124,7 @@ class SubscriptionChangeHandler
             return Cors::refusal();
         }
 
-        $bearer = $request->getHeaderLine('Authorization');
-        $credential = preg_match('/\ABearer +(\S+)\z/i', $bearer, $match)
-            ? ControlCredential::verify($this->config->secret, $match[1])
-            : null;
+        $credential = ControlCredential::fromAuthorization($this->config->secret, $request->getHeaderLine('Authorization'));
 
         if ($credential === null) {
             return new Response(401, $headers + ['WWW-Authenticate' => 'Bearer']);
@@ -327,7 +328,11 @@ class SubscriptionChangeHandler
         }
 
         try {
-            $result = $this->applyRelayed($payload);
+            $result = match ($payload['type'] ?? null) {
+                null => $this->applyRelayed($payload),
+                'whisper' => $this->whisper?->receive($payload) ?? $this->notFound(),
+                default => throw new InvalidArgumentException('Unknown relay request type.'),
+            };
         } catch (InvalidArgumentException $error) {
             $now = hrtime(true) / 1e9;
             if (! $this->invalidSenders->has($request['from'], $now)) {

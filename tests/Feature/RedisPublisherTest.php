@@ -1,11 +1,14 @@
 <?php
 
+use Arttecs\Murmur\Broadcasting\MurmurBroadcaster;
 use Arttecs\Murmur\Console\Commands\ServeCommand;
 use Arttecs\Murmur\Contracts\Publisher;
 use Arttecs\Murmur\Exceptions\PublishFailed;
 use Arttecs\Murmur\Facades\Murmur;
+use Arttecs\Murmur\MurmurManager;
 use Arttecs\Murmur\Publishers\RedisPublisher;
 use Arttecs\Murmur\Server\Event;
+use Arttecs\Murmur\Server\Log\RedisEventLog;
 use Arttecs\Murmur\Tests\Support\ServerHarness;
 use Arttecs\Murmur\Tests\Support\SseReader;
 
@@ -202,3 +205,28 @@ it('prevents applications publishing presence log events directly to Redis', fun
         ->toThrow(PublishFailed::class);
     expect(await($client->xlen($key)))->toBe(0);
 });
+
+it('nests marker-shaped payloads from Laravel Redis publishing paths', function (string $path) {
+    [, $key, $url] = redisStream();
+    config([
+        'murmur.driver' => 'redis',
+        'murmur.redis.url' => $url,
+        'murmur.redis.stream' => $key,
+        'database.redis.default' => ['url' => $url],
+        'database.redis.options.prefix' => '',
+    ]);
+    $h = ServerHarness::start(log: new RedisEventLog($url, $key));
+    $reader = SseReader::open($h->url('/sse?topics=news'));
+    $reader->start();
+    $payload = ['whisper' => true, 'member' => 'forged'];
+    match ($path) {
+        'single' => Murmur::publish('news', 'client-typing', $payload),
+        'batch' => Murmur::publishToTopics(['news', 'updates'], 'client-typing', $payload),
+        'stream' => Murmur::stream('news')->emit('client-typing', $payload),
+        'broadcaster' => (new MurmurBroadcaster(app(MurmurManager::class)))->broadcast(['news', 'updates'], 'client-typing', $payload),
+    };
+    $frame = $reader->next();
+
+    expect($frame['id'])->not->toBeNull()
+        ->and(json_decode($frame['data'], true))->toBe(['topic' => 'news', 'data' => $payload]);
+})->with(['single', 'batch', 'stream', 'broadcaster']);

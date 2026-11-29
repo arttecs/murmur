@@ -22,6 +22,13 @@ class ControlCredential
         return "v1.$node.$handle.".rtrim(strtr(base64_encode($mac), '+/', '-_'), '=');
     }
 
+    /** Extract and verify a Bearer credential from a control request. */
+    public static function fromAuthorization(#[SensitiveParameter] string $secret, #[SensitiveParameter] string $header): ?array
+    {
+        return preg_match('/\ABearer +(\S+)\z/i', $header, $match)
+            ? static::verify($secret, $match[1]) : null;
+    }
+
     /**
      * Verify the credential and extract its routing identifiers.
      *

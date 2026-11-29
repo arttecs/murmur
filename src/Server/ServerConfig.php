@@ -70,8 +70,25 @@ readonly class ServerConfig
         public int $presenceMaxMembers = 100,
         public int $presenceMaxMemberBytes = 2048,
         public float $presenceLeaveGraceSeconds = 5.0,
+        public bool $clientEvents = false,
+        public int $maxWhisperBytes = 4096,
+        public int $whispersPerMinute = 300,
+        public int $whisperSendsPerMinute = 6000,
+        public string $relayPrefix = 'murmur:relay',
     ) {
         Secret::assertValid($secret);
+
+        if ($clientEvents && ! $liveSubscriptions) {
+            throw new InvalidArgumentException('MURMUR_CLIENT_EVENTS requires MURMUR_LIVE_SUBSCRIPTIONS.');
+        }
+
+        if ($maxWhisperBytes < 64 || ($clientEvents && $maxWhisperBytes > $maxPayloadBytes)) {
+            throw new InvalidArgumentException('MURMUR_MAX_WHISPER_BYTES must be at least 64 and, when client events are enabled, no greater than MURMUR_MAX_PAYLOAD_BYTES.');
+        }
+
+        if ($whispersPerMinute < 1 || $whisperSendsPerMinute < 1) {
+            throw new InvalidArgumentException('MURMUR_WHISPERS_PER_MINUTE and MURMUR_WHISPER_SENDS_PER_MINUTE must be at least 1.');
+        }
 
         $origins = [];
 

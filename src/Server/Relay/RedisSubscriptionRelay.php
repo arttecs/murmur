@@ -82,13 +82,13 @@ class RedisSubscriptionRelay implements SubscriptionRelay
      * @param  ?LoopInterface  $loop  Event loop.
      * @param  int  $maxTopicsPerConnection  Maximum topics used to size relay envelopes.
      */
-    public function __construct(protected string $redisUrl, protected string $prefix = 'murmur:relay', ?LoopInterface $loop = null, int $maxTopicsPerConnection = 50, protected int $presenceMaxMemberBytes = 2048)
+    public function __construct(protected string $redisUrl, protected string $prefix = 'murmur:relay', ?LoopInterface $loop = null, int $maxTopicsPerConnection = 50, protected int $presenceMaxMemberBytes = 2048, int $maxWhisperBytes = 0)
     {
         if (preg_match('/\A[^\p{Z}\p{C}\s]+\z/u', $prefix) !== 1) {
             throw new InvalidArgumentException('The Redis subscription relay prefix must be nonempty and contain no whitespace or control characters.');
         }
 
-        $this->baseMessageBytes = 4096 + 4 * 1280 * $maxTopicsPerConnection;
+        $this->baseMessageBytes = max(4096 + 4 * 1280 * $maxTopicsPerConnection, 1024 + 4 * (int) ceil($maxWhisperBytes / 3));
         $this->maxMessageBytes = $this->baseMessageBytes + 3 * (2 * $presenceMaxMemberBytes + 16) * $maxTopicsPerConnection;
         $this->loop = $loop ?? Loop::get();
     }
@@ -100,8 +100,14 @@ class RedisSubscriptionRelay implements SubscriptionRelay
             return;
         }
 
-        $this->node = $node;
         $this->handler = Closure::fromCallable($handler);
+        $this->start($node);
+    }
+
+    /** Start the subscriber after configuring the message handler. */
+    protected function start(string $node): void
+    {
+        $this->node = $node;
         $this->subscribe();
     }
 
@@ -218,18 +224,24 @@ class RedisSubscriptionRelay implements SubscriptionRelay
     /** Encode and publish one bounded envelope. */
     protected function publish(string $node, string $type, string $id, array $payload, float $deadline): PromiseInterface
     {
-        if ($this->publishing >= 1000) {
-            throw new RuntimeException('Subscription relay publisher is at capacity.');
-        }
-
         $message = json_encode(['type' => $type, 'id' => $id, 'from' => $this->node, 'payload' => $payload], JSON_THROW_ON_ERROR | JSON_PRESERVE_ZERO_FRACTION);
         if (strlen($message) > min($this->maxMessageBytes, $this->baseMessageBytes + $this->memberBytes($payload))) {
             throw new InvalidArgumentException('Subscription relay envelope exceeds its size limit.');
         }
 
+        return $this->publishRaw($this->channel($node), $message, $deadline);
+    }
+
+    /** Publish through the bounded, non-blocking command connection. */
+    protected function publishRaw(string $channel, string $message, float $deadline): PromiseInterface
+    {
+        if ($this->publishing >= 1000) {
+            throw new RuntimeException('Subscription relay publisher is at capacity.');
+        }
+
         $client = $this->commands ??= (new Factory($this->loop))->createLazyClient($this->redisUrl);
 
-        $operation = $client->publish($this->channel($node), $message);
+        $operation = $client->publish($channel, $message);
         $this->publishing++;
 
         return timeout($operation, $deadline, $this->loop)

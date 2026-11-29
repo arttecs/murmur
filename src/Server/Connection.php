@@ -103,6 +103,20 @@ class Connection
         return true;
     }
 
+    /** Drop ephemeral frames under backpressure without affecting durable events. */
+    public function sendWhisper(string $frame): void
+    {
+        if ($this->bufferedBytes > $this->maxBufferBytes / 2 || $this->bufferedBytes + strlen($frame) > $this->maxBufferBytes) {
+            $this->metrics?->increment('murmur_whispers_dropped_total', labels: ['reason' => 'slow']);
+
+            return;
+        }
+
+        if ($this->writeFrame($frame)) {
+            $this->metrics?->increment('murmur_whispers_delivered_total');
+        }
+    }
+
     /**
      * Encode and write an event to the stream.
      *

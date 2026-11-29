@@ -514,6 +514,15 @@ class ServeCommand extends Command
             presenceMaxMembers: $presenceMaxMembers,
             presenceMaxMemberBytes: $presenceMaxMemberBytes,
             presenceLeaveGraceSeconds: (float) $presenceLeaveGrace,
+            clientEvents: filter_var(config('murmur.server.client_events', false), FILTER_VALIDATE_BOOL, FILTER_NULL_ON_FAILURE)
+                ?? throw new InvalidArgumentException('The murmur.server.client_events setting must be a boolean.'),
+            maxWhisperBytes: filter_var(config('murmur.server.max_whisper_bytes', 4096), FILTER_VALIDATE_INT, FILTER_NULL_ON_FAILURE)
+                ?? throw new InvalidArgumentException('The murmur.server.max_whisper_bytes setting must be an integer.'),
+            whispersPerMinute: filter_var(config('murmur.server.whispers_per_minute', 300), FILTER_VALIDATE_INT, FILTER_NULL_ON_FAILURE)
+                ?? throw new InvalidArgumentException('The murmur.server.whispers_per_minute setting must be an integer.'),
+            whisperSendsPerMinute: filter_var(config('murmur.server.whisper_sends_per_minute', 6000), FILTER_VALIDATE_INT, FILTER_NULL_ON_FAILURE)
+                ?? throw new InvalidArgumentException('The murmur.server.whisper_sends_per_minute setting must be an integer.'),
+            relayPrefix: config('murmur.redis.relay_prefix', 'murmur:relay'),
         );
 
         if ($presence && config('murmur.driver') === 'redis') {

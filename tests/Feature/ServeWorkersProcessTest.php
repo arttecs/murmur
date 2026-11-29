@@ -1,6 +1,11 @@
 <?php
 
+use Arttecs\Murmur\Server\Auth\TokenIssuer;
+use Arttecs\Murmur\Tests\Support\SseReader;
+use React\Http\Browser;
 use Symfony\Component\Process\Process;
+
+use function React\Async\await;
 
 beforeEach(function () {
     $this->directory = sys_get_temp_dir().'/murmur-workers-'.bin2hex(random_bytes(8));
@@ -366,3 +371,49 @@ it('refuses a custom driver returning a memory event log', function () {
     expect($this->supervisor->getExitCode())->toBe(1);
     expect($this->supervisor->getOutput())->toContain('The configured driver uses an in-memory event log');
 })->skip(! extension_loaded('pcntl') || ! extension_loaded('posix'));
+
+it('delivers whispers across Redis workers sharing a listening port', function () {
+    [$redis, $key, $url] = redisStream();
+    fclose($this->listener);
+    $this->supervisor = startServeWorkers($this->directory, $this->port, env: [
+        'MURMUR_DRIVER' => 'redis',
+        'MURMUR_REDIS_URL' => $url,
+        'MURMUR_REDIS_STREAM' => $key,
+        'MURMUR_REDIS_RELAY_PREFIX' => $key,
+        'MURMUR_PRESENCE' => 'false',
+        'MURMUR_LIVE_SUBSCRIPTIONS' => 'true',
+        'MURMUR_CLIENT_EVENTS' => 'true',
+    ]);
+    waitForServeWorkers(fn () => str_contains($this->supervisor->getOutput(), '(2 workers)'), $this->supervisor);
+    $address = 'http://127.0.0.1:'.$this->port;
+    $topic = 'private-room';
+    $token = (new TokenIssuer('test-secret-with-at-least-32-bytes'))->issue([$topic], 60);
+    $streams = [];
+    try {
+        for ($attempt = 0; $attempt < 40 && count($streams) < 2; $attempt++) {
+            $reader = SseReader::open($address.'/sse?topics='.$topic.'&token='.rawurlencode($token));
+            $reader->next();
+            $control = json_decode($reader->next()['data'], true)['control'];
+            $reader->attached();
+            [, $node] = explode('.', $control);
+            if (isset($streams[$node])) {
+                $reader->close();
+            } else {
+                $streams[$node] = [$reader, $control];
+            }
+        }
+        expect($streams)->toHaveCount(2);
+        waitForServeWorkers(fn () => (int) await($redis->pubsub('NUMSUB', $key.':whisper'))[1] === 2, $this->supervisor);
+        [[, $control], [$receiver]] = array_values($streams);
+        $response = await((new Browser)->withRejectErrorResponse(false)->post($address.'/sse/whisper', [
+            'Authorization' => 'Bearer '.$control,
+        ], '{"topic":"private-room","event":"client-typing","data":true}'));
+
+        expect($response->getStatusCode())->toBe(202)
+            ->and($receiver->next())->toMatchArray(['event' => 'client-typing', 'id' => null]);
+    } finally {
+        foreach ($streams as [$reader]) {
+            $reader->close();
+        }
+    }
+})->skip(PHP_OS_FAMILY !== 'Linux' || ! extension_loaded('pcntl') || ! extension_loaded('posix'));

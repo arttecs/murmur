@@ -238,6 +238,20 @@ class Hub
         }
     }
 
+    /** Dispatch an ephemeral frame, excluding only the stream that sent it. */
+    public function dispatchWhisper(string $topic, string $handle, string $frame): void
+    {
+        $connections = $this->topics[$topic] ?? null;
+        if ($connections !== null) {
+            $this->sendTo($connections, function (Connection $connection) use ($handle, $frame): void {
+                if ($connection instanceof HeldConnection
+                    && $connection->handle !== $handle && $connection->isAttached()) {
+                    $connection->sendWhisper($frame);
+                }
+            });
+        }
+    }
+
     /** Suppress membership events from a shared log when this node cannot provide membership. */
     public function allowsEvent(Event $event): bool
     {

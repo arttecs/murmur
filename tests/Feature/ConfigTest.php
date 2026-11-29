@@ -83,6 +83,27 @@ class ConfigTest extends TestCase
         $this->assertSame(2.0, config('murmur.server.relay_timeout'));
     }
 
+    public function test_client_events_are_disabled_by_default(): void
+    {
+        $this->assertFalse(config('murmur.server.client_events'));
+        $this->assertSame(4096, config('murmur.server.max_whisper_bytes'));
+        $this->assertSame(300, config('murmur.server.whispers_per_minute'));
+        $this->assertSame(6000, config('murmur.server.whisper_sends_per_minute'));
+    }
+
+    public function test_rejects_invalid_client_events_setting(): void
+    {
+        $previous = getenv('MURMUR_CLIENT_EVENTS');
+        putenv('MURMUR_CLIENT_EVENTS=disabled');
+
+        try {
+            $this->expectExceptionMessage('MURMUR_CLIENT_EVENTS');
+            require __DIR__.'/../../config/murmur.php';
+        } finally {
+            putenv($previous === false ? 'MURMUR_CLIENT_EVENTS' : 'MURMUR_CLIENT_EVENTS='.$previous);
+        }
+    }
+
     public function test_rejects_invalid_live_subscription_setting(): void
     {
         $previous = getenv('MURMUR_LIVE_SUBSCRIPTIONS');
@@ -141,6 +162,11 @@ class ConfigTest extends TestCase
             ['MURMUR_REDIS_RELAY_PREFIX', '', 'redis.relay_prefix', 'murmur:relay'],
             ['MURMUR_RELAY_TIMEOUT', '0.5', 'server.relay_timeout', 0.5],
             ['MURMUR_RELAY_SENDS_PER_MINUTE', '42', 'server.relay_sends_per_minute', 42],
+            ['MURMUR_CLIENT_EVENTS', 'true', 'server.client_events', true],
+            ['MURMUR_CLIENT_EVENTS', 'false', 'server.client_events', false],
+            ['MURMUR_MAX_WHISPER_BYTES', '1024', 'server.max_whisper_bytes', 1024],
+            ['MURMUR_WHISPERS_PER_MINUTE', '15', 'server.whispers_per_minute', 15],
+            ['MURMUR_WHISPER_SENDS_PER_MINUTE', '200', 'server.whisper_sends_per_minute', 200],
             ['MURMUR_MAX_PAYLOAD_BYTES', '32000', 'server.max_payload_bytes', 32000],
             ['MURMUR_PRESENCE', 'false', 'server.presence', false],
             ['MURMUR_PRESENCE_MAX_MEMBERS', '17', 'server.presence_max_members', 17],
