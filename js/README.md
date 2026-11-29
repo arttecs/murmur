@@ -95,6 +95,25 @@ echo.private('orders.1')
   .listen('OrderShipped', event => console.log(event))
 ```
 
+## Client events
+
+On a private or presence channel, register a whisper listener and send a client event after the channel attaches.
+
+```js
+const room = client.presence('room')
+room.listenForWhisper('typing', (data, { member }) => {
+  console.log(member, data.active)
+})
+const accepted = await room.whisper('typing', { active: true })
+room.stopListeningForWhisper('typing')
+```
+
+`whisper()` resolves to `true` when the server returns `202`. It resolves to `false` when the stream lacks the capability, the request fails, or a newer pending payload supersedes it. Each channel and event name can have one request in flight and one pending payload. A failed send keeps the stream open. Calling `whisper()` on a public channel throws a `TypeError`.
+
+Both transports send whispers through `POST /sse/whisper` using the connection's control credential. The wire name starts with `client-` and the SSE envelope has `topic`, `data`, and `whisper: true`, with an optional signed `member` ID on presence channels. Only the server sets the top-level marker and member field. Ordinary listeners and whisper listeners can use the same wire name and receive their respective frames.
+
+Echo private and presence channels expose chainable `whisper`, `listenForWhisper`, and `stopListeningForWhisper` methods. Echo passes only the whisper payload to its callback. Use the native client when the sender's presence member ID is needed.
+
 ## Documentation
 
 - [JavaScript client](https://murmur.arttecs.com/docs/javascript/)

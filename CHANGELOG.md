@@ -6,6 +6,7 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Added
 
+- Enable ephemeral client events on private and presence channels with `MURMUR_CLIENT_EVENTS=true`. Supports both JavaScript transports, Laravel Echo, and HTTP and Redis servers. 202 means the whisper was accepted; delivery is best effort and a whisper can be lost if the Redis fan-out fails after acceptance.
 - Add `client.presence(name)` with member snapshots, membership callbacks, and presence errors on both JavaScript transports.
 - Support Laravel Echo `join(name)` with presence callbacks and Echo user info payloads.
 - Count joined presence channels in `stats().presenceChannels`.
