@@ -2,6 +2,8 @@
 
 use Arttecs\Murmur\Contracts\SubscriptionRelay;
 use Arttecs\Murmur\Server\Auth\ControlCredential;
+use Arttecs\Murmur\Server\Auth\Grant;
+use Arttecs\Murmur\Server\ChangeResult;
 use Arttecs\Murmur\Server\Connection;
 use Arttecs\Murmur\Server\ErrorReporter;
 use Arttecs\Murmur\Server\Event;
@@ -9,12 +11,17 @@ use Arttecs\Murmur\Server\Http\HeldConnection;
 use Arttecs\Murmur\Server\Http\WhisperHandler;
 use Arttecs\Murmur\Server\Hub;
 use Arttecs\Murmur\Server\Metrics;
+use Arttecs\Murmur\Server\Relay\ChannelSubscriptionRelay;
+use Arttecs\Murmur\Server\Relay\WhisperFanout;
 use Arttecs\Murmur\Server\ServerConfig;
 use Arttecs\Murmur\Server\SubscriptionRegistry;
 use Psr\Log\LoggerInterface;
 use React\EventLoop\StreamSelectLoop;
 use React\Http\Message\ServerRequest;
 use React\Stream\ThroughStream;
+
+use function React\Async\await;
+use function React\Promise\resolve;
 
 it('drops whispers under backpressure without dropping ordinary events', function () {
     $stream = new ThroughStream;
@@ -196,6 +203,66 @@ it('caps pending forwarded whispers before calling the relay', function () {
     expect($response->getStatusCode())->toBe(429)
         ->and($response->getHeaderLine('Retry-After'))->toBe('1');
 });
+
+it('gives the owning worker four fifths of the relay timeout to admit a forwarded whisper', function () {
+    $relay = Mockery::mock(ChannelSubscriptionRelay::class);
+    $relay->shouldReceive('healthy')->once()->andReturn(true);
+    $sent = null;
+    $relay->shouldReceive('send')->once()->andReturnUsing(function (string $node, array $request) use (&$sent) {
+        $sent = $request;
+
+        return resolve(ChannelSubscriptionRelay::WHISPER_UNAVAILABLE);
+    });
+    [$handler, , , , $config] = whisperUnit($relay);
+    $credential = ControlCredential::issue($config->secret, str_repeat('a', 16), str_repeat('b', 32));
+    $before = hrtime(true);
+    $response = await($handler(new ServerRequest('POST', '/sse/whisper', ['Authorization' => 'Bearer '.$credential], '{}')));
+    $after = hrtime(true);
+    $budget = (int) ($config->relayTimeoutSeconds * 0.8 * 1e9);
+
+    expect($response->getStatusCode())->toBe(503)
+        ->and($sent['admission_deadline'])->toBeGreaterThanOrEqual($before + $budget)
+        ->and($sent['admission_deadline'])->toBeLessThanOrEqual($after + $budget);
+});
+
+it('bounds supervisor admission of a forwarded whisper by its admission deadline', function (?int $offsetMs, int $status, ?float $longest) {
+    $config = new ServerConfig(str_repeat('x', 32), clientEvents: true, maxWhisperBytes: 64);
+    $hub = new Hub;
+    $loop = new StreamSelectLoop;
+    $registry = new SubscriptionRegistry($config, $hub, $loop);
+    $timeouts = [];
+    $fanout = Mockery::mock(WhisperFanout::class);
+    $fanout->shouldReceive('canPublish')->andReturn(true);
+    $fanout->shouldReceive('awaitsAdmission')->andReturn(true);
+    $fanout->shouldReceive('broadcast')->andReturnUsing(function (string $message, float $timeout) use (&$timeouts) {
+        $timeouts[] = $timeout;
+
+        return resolve(1);
+    });
+    $handler = new WhisperHandler($config, $registry, $hub, static fn () => true, new Metrics, $loop, null, $fanout);
+    $connection = new HeldConnection(new ThroughStream, 4096, null);
+    $connection->release();
+    $registry->register($connection, ['private-room'], [new Grant(['private-room'], PHP_INT_MAX)], static fn () => null);
+    $payload = ['handle' => $connection->handle, 'body' => strtr(base64_encode('{"topic":"private-room","event":"client-typing","data":1}'), '+/', '-_')];
+    if ($offsetMs !== null) {
+        $payload['admission_deadline'] = hrtime(true) + $offsetMs * 1_000_000;
+    }
+    $result = $handler->receive($payload);
+
+    expect(($result instanceof ChangeResult ? $result : await($result))->status)->toBe($status);
+    if ($longest === null) {
+        expect($timeouts)->toBe([]);
+    } else {
+        expect($timeouts)->toHaveCount(1)
+            ->and($timeouts[0])->toBeGreaterThan(0.0)
+            ->and($timeouts[0])->toBeLessThanOrEqual($longest);
+    }
+    $connection->close();
+})->with([
+    'expired' => [-1, 503, null],
+    'remaining time below the relay timeout' => [500, 202, 0.5],
+    'no deadline' => [null, 202, 2.0],
+]);
 
 it('rechecks draining after reading a local whisper request', function () {
     $checks = 0;
