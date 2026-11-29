@@ -4,6 +4,7 @@ use Arttecs\Murmur\Contracts\SubscriptionRelay;
 use Arttecs\Murmur\Server\Log\RedisEventLog;
 use Arttecs\Murmur\Server\Relay\RedisSubscriptionRelay;
 use Arttecs\Murmur\Server\Relay\RelayEnvelope;
+use Arttecs\Murmur\Tests\Support\InMemorySubscriptionRelay;
 use Arttecs\Murmur\Tests\Support\ServerHarness;
 use Arttecs\Murmur\Tests\Support\SseReader;
 use React\Http\Browser;
@@ -54,13 +55,13 @@ function whisperRelayPair(array $config = [], array $ownerConfig = [], ?Closure 
     $owner = ServerHarness::start($ownerConfig + $config + $common, new RedisEventLog($url, $key), relay: $ownerRelay);
     $ingress = ServerHarness::start($config + $common, new RedisEventLog($url, $key), relay: $ingressRelay);
     for ($i = 0; $i < 100; $i++) {
-        if ($ingressRelay->healthy() && $ownerRelay->healthy() && (int) await($client->pubsub('NUMSUB', $key.':whisper'))[1] >= 1) {
+        if ($ingressRelay->healthy() && $ownerRelay->healthy() && $ingressRelay->whisperHealthy() && $ownerRelay->whisperHealthy() && (int) await($client->pubsub('NUMSUB', $key.':whisper'))[1] >= 1) {
             break;
         }
         delay(0.01);
     }
 
-    return [$owner, $ingress, $ingressRelay];
+    return [$owner, $ingress, $ingressRelay, $ownerRelay, $client, $key];
 }
 
 function whisperRelayControl(ServerHarness $node): string
@@ -183,4 +184,110 @@ it('keeps Redis live changes working when all whisper relay slots are occupied',
         $pending->setValue($relay, []);
         $count->setValue($relay, 0);
     }
+});
+
+it('uses a dedicated whisper subscriber and reports its owner outage without losing live changes', function () {
+    [$owner, $ingress, , $ownerRelay, $redis, $prefix] = whisperRelayPair();
+    $control = whisperRelayControl($owner);
+    [, $node] = explode('.', $control);
+    $counts = await($redis->pubsub('NUMSUB', $prefix.':'.$node, $prefix.':'.$node.':whisper'));
+    expect(array_map('intval', [$counts[1], $counts[3]]))->toBe([1, 1]);
+
+    $whisperRelay = (new ReflectionProperty(RedisSubscriptionRelay::class, 'whisperRelay'))->getValue($ownerRelay);
+    $whisperRelay->close();
+    expect(await(relayWhisper($ingress, $control))->getStatusCode())->toBe(503)
+        ->and(await(relayWhisper($owner, $control))->getStatusCode())->toBe(503)
+        ->and(relayWhisperChange($ingress, $control))->toBe(200);
+});
+
+it('budgets owner whisper requests per sending node before authenticating them', function () {
+    [$owner, $ingress, , , $redis, $prefix] = whisperRelayPair(ownerConfig: ['whisperSendsPerMinute' => 1]);
+    $control = whisperRelayControl($owner);
+    [, $node, $handle] = explode('.', $control);
+    $secret = 'test-secret-with-at-least-32-bytes';
+    $envelope = new RelayEnvelope($secret);
+    $channel = $prefix.':'.$node.':whisper';
+    $sender = str_repeat('a', 16);
+    $request = [
+        'type' => 'whisper', 'handle' => $handle,
+        'body' => base64_encode('{"topic":"private-room","event":"client-typing","data":true}'),
+    ];
+    $publish = function (string $from, array $payload) use ($redis, $channel): PromiseInterface {
+        return $redis->publish($channel, json_encode([
+            'type' => 'request', 'id' => bin2hex(random_bytes(16)), 'from' => $from, 'payload' => $payload,
+        ], JSON_THROW_ON_ERROR));
+    };
+    allowErrorReport();
+    $changeControl = whisperRelayControl($owner);
+    $errors = $owner->metrics()->value('murmur_errors_total');
+    $invalid = $envelope->request($sender, $node, $request);
+    $invalid['mac'] = str_repeat('0', 64);
+    expect(await($publish($sender, $invalid)))->toBe(1);
+    $flood = [];
+    for ($i = 0; $i < 25; $i++) {
+        $flood[] = $publish($sender, $invalid);
+    }
+    $flood[] = $publish($sender, $envelope->request($sender, $node, $request));
+    expect(relayWhisperChange($ingress, $changeControl))->toBe(200);
+    await(\React\Promise\all($flood));
+    expect(await(relayWhisper($ingress, $control))->getStatusCode())->toBe(202)
+        ->and($owner->metrics()->value('murmur_whispers_dropped_total', ['reason' => 'budget']))->toBe(26)
+        ->and($owner->metrics()->value('murmur_relay_timeouts_total'))->toBe(0)
+        ->and($owner->metrics()->value('murmur_errors_total'))->toBe($errors + 2);
+});
+
+it('isolates capped Redis whisper writers in both forwarding directions', function () {
+    [$owner, $ingress, $ingressRelay, $ownerRelay] = whisperRelayPair();
+    $control = whisperRelayControl($owner);
+    expect(relayWhisperChange($ingress, $control))->toBe(200);
+    $control = whisperRelayControl($owner);
+    $commands = new ReflectionProperty(RedisSubscriptionRelay::class, 'commands');
+    $publishing = new ReflectionProperty(RedisSubscriptionRelay::class, 'publishing');
+    $lane = new ReflectionProperty(RedisSubscriptionRelay::class, 'whisperRelay');
+    $changeClient = $commands->getValue($ingressRelay);
+    try {
+        $publishing->setValue($ingressRelay, 1000);
+        $publishing->setValue($ownerRelay, 1000);
+        expect(await(relayWhisper($ingress, $control))->getStatusCode())->toBe(202);
+    } finally {
+        $publishing->setValue($ingressRelay, 0);
+        $publishing->setValue($ownerRelay, 0);
+    }
+    $publisher = $lane->getValue($ingressRelay);
+    try {
+        $publishing->setValue($publisher, 1000);
+        expect(await(relayWhisper($ingress, $control))->getStatusCode())->toBe(404)
+            ->and(relayWhisperChange($ingress, $control))->toBe(200)
+            ->and($commands->getValue($ingressRelay))->toBe($changeClient);
+    } finally {
+        $publishing->setValue($publisher, 0);
+    }
+});
+
+it('returns an authenticated owner 413 to the forwarded whisper caller', function () {
+    [$owner, $ingress, $relay] = whisperRelayPair(ownerConfig: ['maxWhisperBytes' => 64]);
+    expect(await(relayWhisper($ingress, whisperRelayControl($owner), str_repeat('x', 65)))->getStatusCode())->toBe(413)
+        ->and($relay->verifiedWhisperReply['status'] ?? null)->toBe(413);
+});
+
+it('multiplexes whispers and changes through the registered custom relay listener', function () {
+    [$redis, $key, $url] = redisStream();
+    $ownerRelay = new InMemorySubscriptionRelay;
+    $ingressRelay = new InMemorySubscriptionRelay(fn (string $node, array $request) => ($ownerRelay->handler)($request));
+    $config = ['clientEvents' => true, 'relayPrefix' => $key, 'presence' => false];
+    $owner = ServerHarness::start($config, new RedisEventLog($url, $key), relay: $ownerRelay);
+    $ingress = ServerHarness::start($config, new RedisEventLog($url, $key), relay: $ingressRelay);
+    $control = whisperRelayControl($owner);
+    for ($i = 0; $i < 100; $i++) {
+        if ((int) await($redis->pubsub('NUMSUB', $key.':whisper'))[1] === 2) {
+            break;
+        }
+        delay(0.01);
+    }
+
+    expect(await(relayWhisper($ingress, $control))->getStatusCode())->toBe(202)
+        ->and(relayWhisperChange($ingress, $control))->toBe(200)
+        ->and($ingressRelay->sent[0][1]['type'])->toBe('whisper')
+        ->and($ingressRelay->sent[1][1])->toHaveKey('rev')
+        ->and((int) await($redis->pubsub('NUMSUB', $key.':'.$ownerRelay->node.':whisper'))[1])->toBe(0);
 });

@@ -15,6 +15,7 @@ use Arttecs\Murmur\Server\Log\MemoryEventLog;
 use Arttecs\Murmur\Server\Log\RedisEventLog;
 use Arttecs\Murmur\Server\Presence\MemoryPresenceStore;
 use Arttecs\Murmur\Server\Presence\PresenceTracker;
+use Arttecs\Murmur\Server\Relay\RedisSubscriptionRelay;
 use Arttecs\Murmur\Server\Relay\RedisWhisperFanout;
 use Arttecs\Murmur\Server\Sse\Frame;
 use Closure;
@@ -371,6 +372,10 @@ class Server
         if ($change !== null && $this->relay !== null) {
             try {
                 $this->relay->listen($registry->node, $change->receive(...));
+                if ($this->relay instanceof RedisSubscriptionRelay) {
+                    $this->relay->listenForWhispers($registry->node, $this->config->whisperSendsPerMinute,
+                        fn () => $this->metrics->increment('murmur_whispers_dropped_total', labels: ['reason' => 'budget']));
+                }
             } catch (Throwable $error) {
                 ErrorReporter::report($error);
             }

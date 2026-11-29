@@ -1,14 +1,17 @@
 <?php
 
 use Arttecs\Murmur\Console\Commands\ServeCommand;
+use Arttecs\Murmur\Contracts\EventLog;
 use Arttecs\Murmur\Contracts\SubscriptionAuthorizer;
 use Arttecs\Murmur\Facades\Murmur;
+use Arttecs\Murmur\MurmurManager;
 use Arttecs\Murmur\Server\Auth\Grant;
 use Arttecs\Murmur\Server\Event;
 use Arttecs\Murmur\Server\EventId;
 use Arttecs\Murmur\Server\Log\MemoryEventLog;
 use Arttecs\Murmur\Server\Log\RedisEventLog;
 use Arttecs\Murmur\Server\Server;
+use Arttecs\Murmur\Server\ServerConfig;
 use Arttecs\Murmur\Tests\Support\CallbackSubscriptionAuthorizer;
 use Arttecs\Murmur\Tests\Support\InMemorySubscriptionRelay;
 use Arttecs\Murmur\Tests\Support\ServerHarness;
@@ -538,4 +541,19 @@ it('accepts a small HTTP payload limit with presence enabled', function () {
     $command->setLaravel(app());
     $command->setInput(new ArrayInput(['--port' => '12345'], $command->getDefinition()));
     expect($command->makeConfig()->maxPayloadBytes)->toBe(1024);
+});
+
+it('refuses to supervise a relay with client events and a log without Redis fan-out', function () {
+    config(['murmur.driver' => 'whisper-custom']);
+    $log = Mockery::mock(EventLog::class);
+    $log->shouldReceive('close')->once();
+    $manager = Mockery::mock(MurmurManager::class);
+    $manager->shouldReceive('eventLog')->once()->andReturn($log);
+    $manager->shouldNotReceive('metricsConfiguration');
+    $command = app(ServeCommand::class);
+    $method = new ReflectionMethod($command, 'makeSupervisor');
+    $config = new ServerConfig(str_repeat('x', 32), clientEvents: true);
+
+    expect(fn () => $method->invoke($command, new StreamSelectLoop, $manager, $config, true, 2, null))
+        ->toThrow(InvalidArgumentException::class, 'MURMUR_CLIENT_EVENTS requires Redis fan-out');
 });

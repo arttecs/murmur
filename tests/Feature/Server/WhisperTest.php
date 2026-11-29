@@ -188,10 +188,10 @@ it('routes a whisper through Redis from both the owner and another node', functi
     }
     expect(await($client->xlen($key)))->toBe(0);
 
-    await($client->publish($key.':whisper', str_repeat('0', 64).'.["forged"]'));
+    await($client->publish($key.':whisper', $topic."\n".str_repeat('0', 64).'.["forged"]'));
     $invalid = '["malformed"]';
     $mac = hash_hmac('sha256', 'murmur-whisper-v1', 'test-secret-with-at-least-32-bytes', true);
-    await($client->publish($key.':whisper', hash_hmac('sha256', $invalid, $mac).'.'.$invalid));
+    await($client->publish($key.':whisper', $topic."\n".hash_hmac('sha256', $invalid, $mac).'.'.$invalid));
     $sentinel = xadd($key, $topic, 'sentinel');
     expect($sender->next())->toMatchArray(['id' => $sentinel, 'event' => 'sentinel']);
     expect($receiver->next())->toMatchArray(['id' => $sentinel, 'event' => 'sentinel']);

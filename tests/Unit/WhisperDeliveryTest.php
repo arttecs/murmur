@@ -3,6 +3,7 @@
 use Arttecs\Murmur\Contracts\SubscriptionRelay;
 use Arttecs\Murmur\Server\Auth\ControlCredential;
 use Arttecs\Murmur\Server\Connection;
+use Arttecs\Murmur\Server\ErrorReporter;
 use Arttecs\Murmur\Server\Event;
 use Arttecs\Murmur\Server\Http\HeldConnection;
 use Arttecs\Murmur\Server\Http\WhisperHandler;
@@ -10,6 +11,7 @@ use Arttecs\Murmur\Server\Hub;
 use Arttecs\Murmur\Server\Metrics;
 use Arttecs\Murmur\Server\ServerConfig;
 use Arttecs\Murmur\Server\SubscriptionRegistry;
+use Psr\Log\LoggerInterface;
 use React\EventLoop\StreamSelectLoop;
 use React\Http\Message\ServerRequest;
 use React\Stream\ThroughStream;
@@ -53,25 +55,35 @@ it('refuses to forward a whisper if draining begins while reading the request', 
     expect($response->getStatusCode())->toBe(503);
 });
 
-it('rejects stale and future signed whispers and skips decoding on unsubscribed nodes', function () {
-    $config = new ServerConfig(str_repeat('x', 32), clientEvents: true);
-    $hub = new Hub;
-    $loop = new StreamSelectLoop;
-    $metrics = new Metrics;
-    $registry = new SubscriptionRegistry($config, $hub, $loop);
-    $handler = new WhisperHandler($config, $registry, $hub, static fn () => true, $metrics, $loop, null, null);
+it('logs observed stale whisper skew once per minute for subscribed topics', function () {
+    [$handler, $hub, , $metrics, $config] = whisperUnit();
+    $hub->attach(new HeldConnection(new ThroughStream), ['private-room']);
     $secret = hash_hmac('sha256', 'murmur-whisper-v1', $config->secret, true);
     $now = (int) floor(microtime(true) * 1000);
-    $send = function (int $timestamp, string $data) use ($handler, $secret): void {
-        $message = json_encode(['private-room', $timestamp, str_repeat('b', 32), 'client-typing', $data], JSON_THROW_ON_ERROR);
-        $handler->receiveFanout(hash_hmac('sha256', $message, $secret).'.'.$message);
+    $send = function (int $timestamp) use ($handler, $secret): void {
+        $message = json_encode(['private-room', $timestamp, str_repeat('b', 32), 'client-typing', '{}'], JSON_THROW_ON_ERROR);
+        $handler->receiveFanout("private-room\n".hash_hmac('sha256', $message, $secret).'.'.$message);
     };
+    $logger = Mockery::mock(LoggerInterface::class);
+    $logger->shouldReceive('error')->once()->withArgs(fn (string $message) => preg_match('/stale.*skew.*[+]6[0-9]{4} ms/i', $message) === 1);
+    $logger->shouldReceive('error')->once()->withArgs(fn (string $message) => preg_match('/stale.*skew.*-6[0-9]{4} ms/i', $message) === 1);
+    ErrorReporter::logUsing($logger);
 
-    $send($now - 61000, '{}');
-    $send($now + 61000, '{}');
-    $send($now, 'invalid-but-unused');
-    expect($metrics->value('murmur_whispers_dropped_total', ['reason' => 'stale']))->toBe(2)
-        ->and($metrics->value('murmur_whispers_dropped_total', ['reason' => 'unauthenticated']))->toBeNull();
+    try {
+        $send($now - 61000);
+        $send($now + 61000);
+        (new ReflectionProperty($handler, 'lastStaleReport'))->setValue($handler, hrtime(true) - 61_000_000_000);
+        $send($now + 61000);
+        expect($metrics->value('murmur_whispers_dropped_total', ['reason' => 'stale']))->toBe(3);
+    } finally {
+        ErrorReporter::logUsing(null);
+    }
+});
+
+it('ignores an unsubscribed topic before checking the MAC or decoding its body', function () {
+    [$handler, , , $metrics] = whisperUnit();
+    $handler->receiveFanout("private-unsubscribed\n".str_repeat('0', 64).'.invalid-and-unsigned');
+    expect($metrics->value('murmur_whispers_dropped_total', ['reason' => 'unauthenticated']))->toBeNull();
 });
 
 it('caps whisper rates at one million', function (string $setting) {
@@ -134,11 +146,16 @@ it('accepts only authenticated, fresh and structurally valid whisper frames', fu
         'wrong MAC' => str_repeat('0', 64).'.'.$message,
         default => hash_hmac('sha256', $message, $secret).'.'.$message,
     };
-    $handler->receiveFanout($wire);
+    $prefix = match ($case) {
+        'prefix mismatch' => 'private-room',
+        'invalid topic' => 'presence-room',
+        default => $wireTopic,
+    };
+    $handler->receiveFanout($prefix."\n".$wire);
 
     expect($output)->toBe('')
         ->and($metrics->value('murmur_whispers_dropped_total', ['reason' => 'unauthenticated']))->toBe(1);
-})->with(['unsigned', 'wrong MAC', 'public topic', 'invalid topic', 'topic mismatch', 'wrong marker', 'missing marker', 'private member', 'wrong member', 'empty member', 'long member', 'control in member', 'SSE newline', 'oversized']);
+})->with(['unsigned', 'wrong MAC', 'public topic', 'invalid topic', 'topic mismatch', 'prefix mismatch', 'wrong marker', 'missing marker', 'private member', 'wrong member', 'empty member', 'long member', 'control in member', 'SSE newline', 'oversized']);
 
 it('delivers a whisper to an attached subscriber and skips one still replaying', function () {
     [$handler, $hub, , $metrics, $config] = whisperUnit();
@@ -151,7 +168,7 @@ it('delivers a whisper to an attached subscriber and skips one still replaying',
     $data = '{"topic":"private-room","data":true,"whisper":true}';
     $message = json_encode([$topic, (int) floor(microtime(true) * 1000), str_repeat('b', 32), 'client-typing', $data]);
     $key = hash_hmac('sha256', 'murmur-whisper-v1', $config->secret, true);
-    $handler->receiveFanout(hash_hmac('sha256', $message, $key).'.'.$message);
+    $handler->receiveFanout($topic."\n".hash_hmac('sha256', $message, $key).'.'.$message);
 
     expect($metrics->value('murmur_whispers_delivered_total'))->toBe(1);
 });
