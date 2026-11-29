@@ -365,7 +365,7 @@ class ServeCommand extends Command
         if ($sequencer !== null) {
             $command .= ' --internal-memory='.$log->capacity();
             if ($config->presence) {
-                $this->warn('Presence membership requires the Redis driver when several Murmur workers run. Presence channels deliver events without members.');
+                $this->warn('Presence membership requires the Redis driver when several Murmur workers run. Presence channels deliver events without members. Set MURMUR_PRESENCE=false to hide this notice.');
             }
         }
 

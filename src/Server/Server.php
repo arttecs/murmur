@@ -188,12 +188,12 @@ class Server
         ?Closure $makePresenceStore = null,
         protected ?Closure $forwardPublish = null,
     ) {
-        if ($config->clientEvents && $relay !== null && ! $log instanceof RedisEventLog) {
-            throw new \InvalidArgumentException('MURMUR_CLIENT_EVENTS requires Redis fan-out when a subscription relay is configured.');
-        }
-
         if ($config->clientEvents && $log instanceof ReplicaEventLog) {
             throw new \InvalidArgumentException('MURMUR_CLIENT_EVENTS requires Redis fan-out when several Murmur workers run.');
+        }
+
+        if ($config->clientEvents && $relay !== null && ! $log instanceof RedisEventLog) {
+            throw new \InvalidArgumentException('MURMUR_CLIENT_EVENTS requires Redis fan-out when a subscription relay is configured.');
         }
 
         $this->authorizer = $authorizer ?? new JwtSubscriptionAuthorizer($config->secret, $config->presenceMaxMemberBytes);
@@ -205,8 +205,9 @@ class Server
         $heartbeatSlices = (int) max(1, min(50, floor($config->heartbeatSeconds / 0.1)));
         $this->node = bin2hex(random_bytes(8));
         if ($config->presence) {
-            $store = $makePresenceStore !== null ? $makePresenceStore($this->node) : match (true) {
+            $store = match (true) {
                 $log instanceof ReplicaEventLog => null,
+                $makePresenceStore !== null => $makePresenceStore($this->node),
                 $log instanceof MemoryEventLog => new MemoryPresenceStore($log, $config->presenceMaxMembers, $config->presenceMaxMemberBytes),
                 $log instanceof RedisEventLog => $log->presenceStore($this->node, $config->presenceMaxMembers, $config->presenceMaxMemberBytes),
                 default => null,
