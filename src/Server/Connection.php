@@ -54,12 +54,16 @@ class Connection
 
         $this->metrics?->increment('murmur_connections_opened_total');
 
-        $this->stream->on('drain', function (): void {
-            $this->bufferedBytes = 0;
-        });
+        $this->stream->on('drain', $this->handleDrain(...));
 
         $this->stream->on('error', fn () => $this->close('error'));
-        $this->stream->on('close', $this->close(...));
+        $this->stream->on('close', [$this, 'close']);
+    }
+
+    /** Reset legacy stream accounting when its buffer drains. */
+    protected function handleDrain(): void
+    {
+        $this->bufferedBytes = 0;
     }
 
     /**

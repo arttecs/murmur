@@ -203,7 +203,7 @@ class SseHandler
 
         $endStream = fn (string $reason) => $this->endStream($connection, $client, $reason);
 
-        $expire = fn () => $endStream('expired');
+        $expire = fn () => $this->endStream($connection, $client, 'expired');
         $control = $this->registry?->register($connection, $topics, $grants, $expire);
 
         if ($this->registry === null && $expiresAt !== null) {

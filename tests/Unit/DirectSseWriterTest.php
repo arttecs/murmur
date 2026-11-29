@@ -41,12 +41,17 @@ it('closes a blocked TCP subscriber when unsent bytes exceed the configured limi
         }
 
         expect($writer->bufferedBytes())->toBeGreaterThan(0);
-        $connection->send(str_repeat('x', 4096 - $writer->bufferedBytes()));
+        $pending = $writer->bufferedBytes();
+        $connection->sendWhisper(str_repeat('w', 4096));
+        expect($writer->bufferedBytes())->toBe($pending);
 
+        $connection->send(str_repeat('x', 3072 - $pending));
+        $connection->sendWhisper('must be dropped');
+        expect($writer->bufferedBytes())->toBe(3072);
+
+        $connection->send($frame);
         expect($writer->bufferedBytes())->toBe(4096)
             ->and($connection->isClosed())->toBeFalse();
-        $connection->sendWhisper('must be dropped');
-        expect($writer->bufferedBytes())->toBe(4096);
         $connection->send($frame);
         expect($reason)->toBe('slow_consumer')
             ->and($writer->bufferedBytes())->toBe(0);
