@@ -3,6 +3,7 @@
 namespace Arttecs\Murmur\Server\Log;
 
 use Arttecs\Murmur\Contracts\EventLog;
+use Arttecs\Murmur\Server\ConnectionId;
 use Arttecs\Murmur\Server\ErrorReporter;
 use Arttecs\Murmur\Server\Event;
 use Arttecs\Murmur\Server\EventId;
@@ -546,11 +547,26 @@ class RedisEventLog implements EventLog
             return null;
         }
 
+        $except = $values['except'] ?? null;
+        $tab = $values['except_tab'] ?? null;
+
+        if ($except !== null && ! ConnectionId::isValid($except)) {
+            return null;
+        }
+
+        if ($tab !== null) {
+            if ($except === null) {
+                return null;
+            }
+
+            $except .= '.'.$tab;
+        }
+
         try {
             $data = json_decode($values['data'], flags: JSON_THROW_ON_ERROR);
             json_encode(['topic' => $values['topic'], 'data' => $data], JSON_THROW_ON_ERROR);
 
-            return new Event($values['topic'], $values['name'], $data, $id, $values['except'] ?? null);
+            return new Event($values['topic'], $values['name'], $data, $id, $except);
         } catch (InvalidArgumentException|JsonException) {
             return null;
         }

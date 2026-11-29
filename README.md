@@ -84,11 +84,11 @@ Read the [Murmur documentation](https://murmur.arttecs.com/docs/).
 
 ## Tab exclusion wire protocol
 
-Protocol 1 servers advertise `tab-exclusion` in `murmur.connected`. A client can then send `<connection id>.<tab>` as its Laravel `X-Socket-ID`, where `<tab>` is 16 lowercase hexadecimal characters. Publish APIs accept the same value in `except`, including single and multi-topic HTTP requests. A plain connection ID excludes every stream with that ID.
+Servers that support tab exclusion advertise `tab-exclusion` in `murmur.connected`. A client can then send `<connection id>.<tab>` as its Laravel `X-Socket-ID`, where `<tab>` is 16 lowercase hexadecimal characters. Publish APIs accept the same value in `except`, including single and multi-topic HTTP requests. A plain connection ID excludes every stream with that ID.
 
 A suffixed socket ID delivers the event to every subscribed stream. Streams with the matching connection ID receive a server-set `except_tab` alongside `topic` and `data`. A shared-stream client uses that marker to skip delivery to the named tab. Other streams receive the usual envelope. Replay follows the same rule and preserves the event ID. Fields provided by publishers stay inside `data`.
 
-During a Redis rolling upgrade, upgrade every reader of the shared stream before enabling clients to send suffixed socket IDs. Previous-release readers drop entries with a suffixed `except` during live delivery and replay.
+During a mixed-version Redis deployment, nodes on the previous release exclude every tab of the acting connection.
 
 ## Whisper wire protocol
 

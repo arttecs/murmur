@@ -5,6 +5,7 @@ namespace Arttecs\Murmur\Publishers;
 use Arttecs\Murmur\Contracts\Publisher;
 use Arttecs\Murmur\Contracts\PublishesToManyTopics;
 use Arttecs\Murmur\Exceptions\PublishFailed;
+use Arttecs\Murmur\Server\ConnectionId;
 use Arttecs\Murmur\Server\Event;
 use Arttecs\Murmur\Server\EventId;
 use Illuminate\Contracts\Redis\Factory;
@@ -49,7 +50,8 @@ class RedisPublisher implements Publisher, PublishesToManyTopics
             $id = $connection->executeRaw([
                 'XADD', $this->stream, 'MAXLEN', '~', $this->maxLength, '*',
                 'topic', $event->topic, 'name', $event->name, 'data', $data,
-                ...($event->except === null ? [] : ['except', $event->except]),
+                ...($event->exceptConnection === null ? [] : ['except', $event->exceptConnection]),
+                ...($event->exceptTab === null ? [] : ['except_tab', $event->exceptTab]),
             ]);
 
             if (! is_string($id) || EventId::tryParse($id) === null) {
@@ -81,16 +83,26 @@ class RedisPublisher implements Publisher, PublishesToManyTopics
             throw new PublishFailed('The event name is reserved or invalid.');
         }
 
+        $socket = $except === null ? null : ConnectionId::parseSocketId($except);
+
+        if ($except !== null && $socket === null) {
+            throw new PublishFailed('Invalid excluded connection ID.');
+        }
+
         try {
             $data = $this->encodeData($data);
             $connection = $this->redis->connection($this->connection);
             $script = <<<'LUA'
                 local ids = {}
-                for i = 5, #ARGV do
+                for i = 6, #ARGV do
                     local fields = {'topic', ARGV[i], 'name', ARGV[2], 'data', ARGV[3]}
                     if ARGV[4] ~= '' then
                         fields[#fields + 1] = 'except'
                         fields[#fields + 1] = ARGV[4]
+                    end
+                    if ARGV[5] ~= '' then
+                        fields[#fields + 1] = 'except_tab'
+                        fields[#fields + 1] = ARGV[5]
                     end
                     ids[#ids + 1] = redis.call('XADD', KEYS[1], 'MAXLEN', '~', ARGV[1], '*', unpack(fields))
                 end
@@ -98,7 +110,7 @@ class RedisPublisher implements Publisher, PublishesToManyTopics
                 LUA;
             $ids = $connection->executeRaw([
                 'EVAL', $script, '1', $this->stream,
-                $this->maxLength, $name, $data, $except ?? '', ...$topics,
+                $this->maxLength, $name, $data, $socket[0] ?? '', $socket[1] ?? '', ...$topics,
             ]);
 
             if (! is_array($ids) || count($ids) !== count($topics)) {
