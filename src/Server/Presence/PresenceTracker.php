@@ -79,7 +79,11 @@ class PresenceTracker
                 if (! $state->wanted && $state->replacement === null) {
                     if ($state->member->id !== $members[$topic]->id) {
                         $state->replacement = $members[$topic];
-                        if ($state->due && $state->timer === null) {
+                        if (! $state->due) {
+                            $this->cancel($state);
+                            $state->due = true;
+                        }
+                        if ($state->timer === null) {
                             $this->run($state);
                         }
 
@@ -301,6 +305,7 @@ class PresenceTracker
                             $state->refresh = true;
                         } else {
                             $state->staleSnapshots = 0;
+                            $this->failed($state, 'unavailable');
                             $this->retry($state);
                         }
 
