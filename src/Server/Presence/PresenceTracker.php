@@ -301,13 +301,7 @@ class PresenceTracker
                 $state->joined = true;
                 if ($state->wanted && ! $state->forgotten && ! $state->refresh) {
                     if ($start !== null && ($result->position === null || $result->position->compare($start) < 0)) {
-                        if (++$state->staleSnapshots <= self::STALE_RETRIES) {
-                            $state->refresh = true;
-                        } else {
-                            $state->staleSnapshots = 0;
-                            $this->failed($state, 'unavailable');
-                            $this->retry($state);
-                        }
+                        $this->stale($state);
 
                         return;
                     }
@@ -316,6 +310,11 @@ class PresenceTracker
                     $this->snapshot($state, $result);
                 }
             } elseif ($state->wanted && ! $state->forgotten && ! $state->refresh) {
+                if ($result === PresenceFailure::Retry) {
+                    $this->stale($state);
+
+                    return;
+                }
                 $state->joined = false;
                 $this->failed($state, $result->value);
             }
@@ -329,6 +328,20 @@ class PresenceTracker
             $state->busy = false;
             $this->run($state);
         })->catch(ErrorReporter::report(...));
+    }
+
+    /** Request an overtaken snapshot again, and report the topic unavailable after repeated attempts. */
+    private function stale(PresenceEntry $state): void
+    {
+        if (++$state->staleSnapshots <= self::STALE_RETRIES) {
+            $state->refresh = true;
+
+            return;
+        }
+
+        $state->staleSnapshots = 0;
+        $this->failed($state, 'unavailable');
+        $this->retry($state);
     }
 
     private function snapshot(PresenceEntry $state, PresenceSnapshot $result): void

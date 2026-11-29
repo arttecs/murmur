@@ -1,12 +1,14 @@
 <?php
 
 use Arttecs\Murmur\Server\Auth\Member;
+use Arttecs\Murmur\Server\ErrorReporter;
 use Arttecs\Murmur\Server\Event;
 use Arttecs\Murmur\Server\EventId;
 use Arttecs\Murmur\Server\Http\HeldConnection;
 use Arttecs\Murmur\Server\Log\MemoryEventLog;
 use Arttecs\Murmur\Server\Metrics;
 use Arttecs\Murmur\Server\Presence\MemoryPresenceStore;
+use Arttecs\Murmur\Server\Presence\PresenceFailure;
 use Arttecs\Murmur\Server\Presence\PresenceSnapshot;
 use Arttecs\Murmur\Server\Presence\PresenceStore;
 use Arttecs\Murmur\Server\Presence\PresenceTracker;
@@ -245,6 +247,34 @@ it('discards stale and null snapshots below a live delivery start and rejoins im
     expect($snapshots)->toHaveCount(1);
     expect($snapshots[0])->toContain('"position":"10-2"');
     expect($this->loop->pendingTimers())->toBe(0);
+});
+
+it('requests an overtaken snapshot again without reporting an error or a failure', function () {
+    $errors = 0;
+    $counter = function () use (&$errors): void {
+        $errors++;
+    };
+    ErrorReporter::countUsing($counter);
+    $this->store->joinResponses = [resolve(PresenceFailure::Retry)];
+    try {
+        $this->tracker->update($this->connection, ['presence-room'], ['presence-room' => $this->member]);
+    } finally {
+        ErrorReporter::forget($counter, null);
+    }
+
+    expect(trackerFrames($this->frames, 'members'))->toHaveCount(1)
+        ->and(trackerFrames($this->frames, 'failed'))->toBe([])
+        ->and($errors)->toBe(0)
+        ->and($this->loop->pendingTimers())->toBe(0);
+});
+
+it('reports a topic unavailable after repeated overtaken snapshots', function () {
+    $this->store->joinResponses = array_fill(0, 8, resolve(PresenceFailure::Retry));
+    $this->tracker->update($this->connection, ['presence-room'], ['presence-room' => $this->member]);
+
+    expect(trackerFrames($this->frames, 'failed'))->toHaveCount(1)
+        ->and(trackerFrames($this->frames, 'failed')[0])->toContain('"reason":"unavailable"')
+        ->and($this->loop->pendingTimers())->toBe(1);
 });
 
 it('shares encoded queued snapshots and discards the old chunks on refresh or drop', function (string $action) {
