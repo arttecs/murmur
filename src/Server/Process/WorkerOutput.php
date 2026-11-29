@@ -174,13 +174,15 @@ class WorkerOutput
         return $this->publishes->count() - $this->presenceCount < self::MARKER_LIMIT;
     }
 
-    /** Send a compact response for a publish that was never appended. */
+    /**
+     * Send a compact response for a publish that was never appended.
+     *
+     * A full queue drops its oldest refusal, whose request then ends at its own deadline.
+     */
     public function reject(string $request): void
     {
         if ($this->rejections->count() >= self::PUBLISH_REFUSALS) {
-            $this->channel->close();
-
-            return;
+            $this->rejections->dequeue();
         }
         $this->rejections->enqueue(Channel::encode(['type' => 'rejected', 'request' => $request]));
         $this->pump();
