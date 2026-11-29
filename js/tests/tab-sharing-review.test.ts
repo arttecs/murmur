@@ -20,6 +20,7 @@ afterEach(() => {
   FakeEventSource.instances.length = 0
   vi.unstubAllGlobals()
   vi.restoreAllMocks()
+  vi.useRealTimers()
 })
 
 /** Simulates task destruction and browser-owned lock release without a goodbye. */
@@ -58,8 +59,12 @@ it('prunes a crashed follower’s subscriptions and cursor', async () => {
   b.channel('news').listen('.update', vi.fn())
   c.channel('news').listen('.update', vi.fn())
   c.channel('ghost-only').listen('.update', vi.fn())
-  await vi.waitFor(() => expect(FakeEventSource.instances).toHaveLength(1))
-  const source = FakeEventSource.instances[0]!
+  await vi.waitFor(() => {
+    const active = FakeEventSource.instances.filter(source => !source.closed)
+    expect(active).toHaveLength(1)
+    expect(new URL(active[0]!.url).searchParams.get('topics')).toContain('ghost-only')
+  })
+  const source = FakeEventSource.instances.at(-1)!
   source.emit('update', { topic: 'news', data: 1 }, '3-0')
   await vi.waitFor(() => expect(c.stats().lastEventId).toBe('3-0'))
   await sleep(1100)
@@ -354,7 +359,7 @@ it('probes a slow leader and leaves it in charge when it responds during grace',
   let silence = false
   const traffic = observeBus(message => {
     if (message.type === 'leader') leader ??= message.from
-    if (message.type === 'probe') silence = false
+    if (message.type === 'probe') setTimeout(() => { silence = false }, 40)
     return !(silence && message.from === leader)
   })
   const options = { shareAcrossTabs: { key: 'probe' }, lifecycle: false as const, heartbeatTimeoutMs: 100 }
@@ -366,7 +371,7 @@ it('probes a slow leader and leaves it in charge when it responds during grace',
   silence = true
   await vi.waitFor(() => expect(traffic.some(message => message.type === 'probe')).toBe(true))
   await sleep(400)
-  expect(traffic.filter(message => message.type === 'leader')).toHaveLength(1)
+  expect(new Set(traffic.filter(message => message.type === 'leader').map(message => message.epoch)).size).toBe(1)
   expect(a.stats().sharing).toBe('leader')
 })
 
@@ -396,7 +401,7 @@ it('elects exactly one replacement when two followers lose the same silent leade
   silence = true
   await vi.waitFor(() => expect(FakeEventSource.instances).toHaveLength(2))
   await sleep(400)
-  expect(traffic.filter(message => message.type === 'leader')).toHaveLength(2)
+  expect(new Set(traffic.filter(message => message.type === 'leader').map(message => message.epoch)).size).toBe(2)
   expect([b.stats().sharing, c.stats().sharing].sort()).toEqual(['follower', 'leader'])
 })
 
@@ -454,7 +459,10 @@ it('recovers a cached tab from its cursor and orders a frame sent during recover
   }
 })
 
-it('signals a gap only on a tab whose cached cursor is older than the frame buffer', async () => {
+it.each([
+  { limit: 'frame count', count: 260, payload: 0 },
+  { limit: 'byte budget', count: 6, payload: 100_000 },
+])('signals a local gap when recovery exceeds the $limit', async ({ count, payload }) => {
   ports()
   const pageHooks: EventListener[] = []
   vi.stubGlobal('addEventListener', (name: string, listener: EventListener) => {
@@ -476,11 +484,11 @@ it('signals a gap only on a tab whose cached cursor is older than the frame buff
   source.emit('murmur.attached', {}, '1-0')
   await vi.waitFor(() => expect(b.stats().lastEventId).toBe('1-0'))
   pageHooks[2]!(Object.assign(new Event('pagehide'), { persisted: true }))
-  for (let i = 2; i <= 260; i++) source.emit('update', { topic: 'news', data: i }, i + '-0')
+  for (let i = 2; i <= count; i++) source.emit('update', { topic: 'news', data: 'x'.repeat(payload) }, i + '-0')
   pageHooks[3]!(Object.assign(new Event('pageshow'), { persisted: true }))
   await vi.waitFor(() => expect(followGap).toHaveBeenCalledOnce())
   expect(leadGap).not.toHaveBeenCalled()
-  expect(b.stats().lastEventId).toBe('260-0')
+  expect(b.stats().lastEventId).toBe(count + '-0')
   expect(FakeEventSource.instances).toHaveLength(1)
 })
 
@@ -579,10 +587,14 @@ it('ignores another sender’s frames and refuses unjoined topics and invalid wh
       value: { event: 'update', data: '{"topic":"private-chat","data":99}', id: '9-0' } })
     inject.postMessage({ ...base, type: 'whisper', to: elected.from, key: 'private:leader-only', event: 'client-typing', request: 100, data: 1 })
     inject.postMessage({ ...base, type: 'whisper', to: elected.from, key: 'private:chat', event: 'typing', request: 101, data: 2 })
+    inject.postMessage({ ...base, type: 'whisper', to: 'e'.repeat(16), key: 'private:chat', event: 'client-typing', request: 102, data: 3 })
+    inject.postMessage({ ...base, type: 'leader', from: 'e'.repeat(16), epoch: Number(elected.epoch) - 1 })
     await sleep(40)
     expect(fetch).not.toHaveBeenCalled()
     expect(FakeEventSource.instances).toHaveLength(1)
     expect(got).not.toHaveBeenCalled()
+    source.emit('update', { topic: 'private-chat', data: 4 }, '2-0')
+    await vi.waitFor(() => expect(got).toHaveBeenCalledExactlyOnceWith(4))
     expect(await leaderChat.whisper('typing', 3)).toBe(true)
     expect(leaderWhisper).not.toHaveBeenCalled()
     expect(fetch).toHaveBeenCalledOnce()
@@ -689,7 +701,7 @@ it('re-arms a thawing follower before it can probe a healthy leader', async () =
   bPage.dispatchEvent(new Event('resume'))
   await vi.waitFor(() => expect(a.stats().tabs).toBe(2))
   await sleep(400)
-  expect(traffic.filter(message => message.type === 'leader')).toHaveLength(1)
+  expect(new Set(traffic.filter(message => message.type === 'leader').map(message => message.epoch)).size).toBe(1)
   expect(FakeEventSource.instances).toHaveLength(1)
 })
 
@@ -756,4 +768,171 @@ it('refreshes the leader’s advertised cursor without sending a peer update per
       (message.value as { cursor?: string }).cursor === '100-0')).toBe(true)
   }, { timeout: 1500 })
   expect(traffic.filter(message => message.type === 'peer' && message.from === elected.from).length - peerUpdates).toBeLessThan(3)
+})
+
+it.each([10, 75, 175])('discovers the replacement after reloading %i ms into takeover', async delay => {
+  ports()
+  const traffic = observeBus()
+  const options = { shareAcrossTabs: true, lifecycle: false as const, heartbeatTimeoutMs: 200 }
+  const a = client(options)
+  const b = client(options)
+  a.channel('news')
+  b.channel('news')
+  await vi.waitFor(() => expect(FakeEventSource.instances).toHaveLength(1))
+  a.close()
+  await vi.waitFor(() => expect(b.stats().sharing).toBe('leader'), { interval: 2 })
+  await sleep(delay)
+  const reload = client(options)
+  reload.channel('news')
+  await sleep(850)
+  expect(new Set(traffic.filter(message => message.type === 'leader').map(message => message.epoch)).size).toBe(2)
+  expect(FakeEventSource.instances).toHaveLength(2)
+})
+
+it.each([false, true])('keeps reauthorization requested during takeover (successor %s)', async successor => {
+  ports()
+  const auth = vi.fn().mockResolvedValue([])
+  const options = { shareAcrossTabs: true, lifecycle: false as const, authorizer: auth }
+  const a = client(options)
+  const b = client(options)
+  const c = client(options)
+  a.channel('news')
+  b.channel('news')
+  const denied = vi.fn()
+  c.private('orders').error(denied)
+  await vi.waitFor(() => expect(denied).toHaveBeenCalledOnce())
+  a.close()
+  if (successor) b.reauthorize('orders')
+  else c.reauthorize('orders')
+  await vi.waitFor(() => expect(denied).toHaveBeenCalledTimes(2))
+  expect(auth).toHaveBeenCalledTimes(2)
+})
+
+it('rediscovers leadership after freezing and immediately resuming', async () => {
+  const page = new EventTarget()
+  vi.stubGlobal('navigator', { locks: new FakeLocks() })
+  vi.stubGlobal('document', page)
+  const traffic = observeBus()
+  const options = { shareAcrossTabs: true, heartbeatTimeoutMs: 200 }
+  const a = client(options)
+  vi.stubGlobal('document', new EventTarget())
+  const b = client(options)
+  a.channel('news')
+  b.channel('news')
+  await vi.waitFor(() => expect(FakeEventSource.instances).toHaveLength(1))
+  page.dispatchEvent(new Event('freeze'))
+  await vi.waitFor(() => expect(b.stats().sharing).toBe('leader'), { interval: 2 })
+  await sleep(10)
+  page.dispatchEvent(new Event('resume'))
+  await sleep(850)
+  expect(new Set(traffic.filter(message => message.type === 'leader').map(message => message.epoch)).size).toBe(2)
+  expect(FakeEventSource.instances).toHaveLength(2)
+})
+
+it('keeps a throttled hidden follower for 90 seconds then signals a gap on return', async () => {
+  const locks = new FakeLocks()
+  vi.stubGlobal('navigator', { locks: { request: locks.request.bind(locks) } })
+  vi.useFakeTimers({ toFake: ['Date'] })
+  const start = Date.now()
+  let muted = false
+  let elected: unknown
+  observeBus(message => {
+    if (message.type === 'leader') elected ??= message.from
+    return !(muted && message.type === 'peer' && message.from !== elected)
+  })
+  vi.stubGlobal('document', new EventTarget())
+  const a = client({ shareAcrossTabs: true })
+  vi.stubGlobal('document', Object.assign(new EventTarget(), { hidden: true }))
+  const b = client({ shareAcrossTabs: true })
+  const gap = vi.fn()
+  const received = vi.fn()
+  b.on('gap', gap)
+  a.channel('news').listen('.update', vi.fn())
+  b.channel('tab-view').listen('.update', received)
+  await vi.waitFor(() => expect(a.stats().tabs).toBe(2))
+  await vi.waitFor(() => expect(FakeEventSource.instances).toHaveLength(1))
+  FakeEventSource.instances[0]!.emit('murmur.attached', {}, '1-0')
+  await vi.waitFor(() => expect(b.stats().lastEventId).toBe('1-0'))
+  muted = true
+  vi.setSystemTime(start + 60_000)
+  await sleep(1100)
+  expect(a.stats().tabs).toBe(2)
+  vi.setSystemTime(start + 91_000)
+  await vi.waitFor(() => expect(a.stats().tabs).toBe(1), { timeout: 1600 })
+  await vi.waitFor(() => expect(FakeEventSource.instances).toHaveLength(2))
+  FakeEventSource.instances[1]!.emit('update', { topic: 'news', data: 2 }, '2-0')
+  await vi.waitFor(() => expect(b.stats().lastEventId).toBe('2-0'))
+  muted = false
+  await vi.waitFor(() => expect(gap).toHaveBeenCalledOnce(), { timeout: 1600 })
+  await vi.waitFor(() => expect(FakeEventSource.instances).toHaveLength(3))
+  FakeEventSource.instances[2]!.emit('update', { topic: 'tab-view', data: 3 }, '3-0')
+  await vi.waitFor(() => expect(received).toHaveBeenCalledExactlyOnceWith(3))
+})
+
+it('drops a transition older than the transferred roster position even when the tab cursor is behind', async () => {
+  ports()
+  const options = {
+    shareAcrossTabs: true, lifecycle: false as const,
+    authorizer: async () => ({ token: 'jwt', expires_at: Math.floor(Date.now() / 1000) + 120 }),
+  }
+  const a = client(options)
+  a.presence('room')
+  await vi.waitFor(() => expect(FakeEventSource.instances).toHaveLength(1))
+  const source = FakeEventSource.instances[0]!
+  source.dispatchEvent(new Event('open'))
+  source.emit('murmur.connected', { connection_id: 'a'.repeat(32), protocol: 1, capabilities: ['presence'] }, '')
+  source.emit('murmur.attached', {}, '1-0')
+  source.emit('murmur.presence.members', { topic: 'presence-room', part: 0, position: '5-0', members: [{ id: 'alice' }] }, '')
+  const b = client(options)
+  const here = vi.fn()
+  const joining = vi.fn()
+  b.presence('room').here(here).joining(joining)
+  await vi.waitFor(() => expect(here).toHaveBeenCalledOnce())
+  expect(b.stats().lastEventId).toBe('1-0')
+  source.emit('murmur.presence.joined', { topic: 'presence-room', data: { id: 'carol' } }, '2-0')
+  await vi.waitFor(() => expect(b.stats().lastEventId).toBe('2-0'))
+  expect(joining).not.toHaveBeenCalled()
+})
+
+it('does not resend identical state on idle leader pulses', async () => {
+  ports()
+  const traffic = observeBus()
+  const options = { shareAcrossTabs: true, lifecycle: false as const, heartbeatTimeoutMs: 200 }
+  const a = client(options)
+  const b = client(options)
+  a.channel('news')
+  b.channel('news')
+  await vi.waitFor(() => expect(FakeEventSource.instances).toHaveLength(1))
+  await sleep(100)
+  const states = traffic.filter(message => message.type === 'state').length
+  const pulses = traffic.filter(message => message.type === 'pulse').length
+  await sleep(250)
+  expect(traffic.filter(message => message.type === 'pulse').length).toBeGreaterThan(pulses)
+  expect(traffic.filter(message => message.type === 'state')).toHaveLength(states)
+})
+
+it.each(['state', 'frame'])('discovers an active leader from a broadcast %s when it missed the announcement', async kind => {
+  ports()
+  let drop = false
+  observeBus(message => !drop || (
+    message.type !== 'leader' && (message.type !== 'state' || (kind === 'state' && message.to === undefined))
+  ))
+  const options = { shareAcrossTabs: true, lifecycle: false as const, heartbeatTimeoutMs: 300 }
+  const a = client(options)
+  a.channel('news').listen('.update', vi.fn())
+  await vi.waitFor(() => expect(FakeEventSource.instances).toHaveLength(1))
+  drop = true
+  const b = client(options)
+  const received = vi.fn()
+  b.channel('news').listen('.update', received)
+  await vi.waitFor(() => expect(a.stats().tabs).toBe(2))
+  const source = FakeEventSource.instances[0]!
+  source.dispatchEvent(new Event('open'))
+  if (kind === 'state') {
+    source.emit('murmur.connected', { connection_id: 'a'.repeat(32), protocol: 1 }, '')
+    await vi.waitFor(() => expect(b.socketId()).toBe('a'.repeat(32)))
+  }
+  source.emit('update', { topic: 'news', data: 1 }, '1-0')
+  await vi.waitFor(() => expect(received).toHaveBeenCalledExactlyOnceWith(1))
+  expect(FakeEventSource.instances).toHaveLength(1)
 })
