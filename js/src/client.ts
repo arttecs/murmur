@@ -298,7 +298,8 @@ export class Murmur {
   /** The private topics waiting for explicit authorization or a new join. */
   protected readonly deniedTopics = new Set<string>()
 
-  private readonly denialStatuses = new Map<string, number>()
+  /** Stores authorization outcomes that a replacement leader can inherit. */
+  private readonly denialStatuses = new Map<string, { status: number; denial: string }>()
 
   /** The subscriptions sent on the attempt waiting for its attach marker. */
   protected attemptSubscriptions: Subscription[] = []
@@ -395,10 +396,18 @@ export class Murmur {
   /** Live joins waiting for the stream cursor to reach their attach position. */
   private readonly liveConfirmations = new Map<Subscription, string | null>()
 
+  /** Coordinates this tab with the shared SSE owner. */
   private sharing?: TabSharing
+
+  /** The last stream state announced by the leader. */
   private sharedState?: State
-  private readonly sharedOutcomes = new Map<string, number>()
+
+  /** Tracks attachments and individual authorization outcomes already delivered. */
+  private readonly sharedOutcomes = new Map<string, string | 0>()
+
+  /** Tracks presence failures already delivered on this tab. */
   private readonly sharedPresenceFailures = new Map<string, PresenceError['reason']>()
+  /** Relays protocol observations from the leader’s ordinary client. */
   private relay?: {
     frame(value: Frame): void
     state(): void
@@ -407,6 +416,8 @@ export class Murmur {
     announcement?: Announcement
     replaying: boolean
     attached: Set<string>
+    epoch: number
+    denials: number
   }
 
   /** Creates a client for the given streaming endpoint. */
@@ -458,7 +469,8 @@ export class Murmur {
       (event, data, id) => {
         this.receive(event, data, id)
         if (this.relay && event !== 'murmur.connected') this.relay.frame({ event, data, id })
-        if (event !== 'murmur.heartbeat') this.relay?.state()
+        if (event === 'murmur.connected' || event === 'murmur.attached' ||
+          event === 'murmur.presence.failed' || event === 'murmur.presence.members') this.relay?.state()
       },
       (event, _madeProgress, kind) => {
         this.openTransport = kind
@@ -486,7 +498,7 @@ export class Murmur {
       () => this.relay?.frame({ event: 'murmur.heartbeat', data: '{}' }),
     )
     this.sharing = TabSharing.create(options, {
-      lead: cursor => this.openTabLeader(cursor),
+      lead: (cursor, denials, epoch) => this.openTabLeader(cursor, denials, epoch),
       frame: ({ event, data, id }) => this.receive(event, data, id),
       state: state => this.applySharedState(state),
       demote: () => this.disconnectSharedState(),
@@ -1342,7 +1354,7 @@ export class Murmur {
   protected deny(topics: string[], status: number): void {
     const denied = new Set(topics)
     for (const topic of denied) {
-      this.denialStatuses.set(topic, status)
+      if (this.relay) this.denialStatuses.set(topic, { status, denial: this.relay.epoch + '-' + ++this.relay.denials })
       this.deniedTopics.add(topic)
       this.cachedTokens.delete(topic)
     }
@@ -1570,7 +1582,7 @@ export class Murmur {
   }
 
   /** Runs the existing protocol client against the union of tab subscriptions. */
-  private openTabLeader(cursor?: string): Leader {
+  private openTabLeader(cursor: string | undefined, denials: Outcome[], epoch: number): Leader {
     const client = new Murmur({ ...this.options, shareAcrossTabs: false, lifecycle: false })
     client.transport.seedReplayCursor(cursor)
     const relay: NonNullable<Murmur['relay']> = client.relay = {
@@ -1580,6 +1592,16 @@ export class Murmur {
       preparation: 'disconnected',
       replaying: cursor !== undefined,
       attached: new Set(),
+      epoch,
+      denials: 0,
+    }
+    for (const { key, status, denial } of denials) {
+      if (denial === undefined) continue
+      const name = key.slice(key.indexOf(':') + 1)
+      const topic = key.startsWith('private:') ? privatePrefix + name :
+        key.startsWith('presence:') ? presencePrefix + name : name
+      client.deniedTopics.add(topic)
+      client.denialStatuses.set(topic, { status, denial })
     }
     let hidden = false
     const lifetime = new AbortController()
@@ -1603,16 +1625,6 @@ export class Murmur {
       },
       wake: online => {
         if (!client.suspended) client.transport.wake(online)
-      },
-      replayFrom: cursor => {
-        const current = client.transport.replayCursor
-        if (current === undefined || !isLaterEventId(current, cursor)) return
-        relay.replaying = true
-        client.resetLiveSession()
-        client.transport.close()
-        client.transport.seedReplayCursor(cursor)
-        relay.announcement = undefined
-        client.scheduleConnection()
       },
       reauthorize: name => client.reauthorize(name),
       whisper: (key, event, data) => {
@@ -1653,12 +1665,14 @@ export class Murmur {
   }
 
   private tabOutcomes(includeRoster: boolean): Outcome[] {
-    return [...this.channels].flatMap(([key, subscription]) => {
+    return [...this.channels].flatMap<Outcome>(([key, subscription]) => {
       const { channel } = subscription
-      if (this.deniedTopics.has(channel.name)) return [{ key, status: this.denialStatuses.get(channel.name) ?? 403 }]
+      const denial = this.denialStatuses.get(channel.name)
+      if (denial && this.deniedTopics.has(channel.name)) return [{ key, ...denial }]
       if (!this.transport.connected || !this.relay?.attached.has(key)) return []
       const members = includeRoster && channel instanceof PresenceChannel && channel.hasRoster ? channel.members() : undefined
-      return [{ key, status: 0, members, presenceFailure: this.sharedPresenceFailures.get(key) }]
+      const history = members !== undefined && channel instanceof PresenceChannel ? channel.rosterHistory() : undefined
+      return [{ key, status: 0, members, ...history, presenceFailure: this.sharedPresenceFailures.get(key) }]
     })
   }
 
@@ -1669,8 +1683,9 @@ export class Murmur {
     }
     this.capabilities.clear()
     this.presenceSupported = undefined
-    this.sharedOutcomes.clear()
-    this.deniedTopics.clear()
+    for (const [key, result] of this.sharedOutcomes) {
+      if (result === 0) this.sharedOutcomes.delete(key)
+    }
     for (const { channel } of this.channels.values()) {
       if (channel instanceof PresenceChannel) channel.discardPartialSnapshot()
     }
@@ -1700,19 +1715,20 @@ export class Murmur {
       this.reportPreparation(state.preparation)
       if (state.preparation === 'failed') this.emit('error', new Error('Murmur could not open the shared stream.'))
     }
-    for (const { key, status, members, presenceFailure } of state.outcomes) {
+    for (const { key, status, denial, members, position, tail, presenceFailure } of state.outcomes) {
       const subscription = this.channels.get(key)
       if (!subscription) continue
       const { channel } = subscription
-      if (status === 0 && channel instanceof PresenceChannel && !channel.hasRoster && members !== undefined) {
-        channel.receivePresence('murmur.presence.members', { part: 0, position: null, more: false, members })
+      if (status === 0 && channel instanceof PresenceChannel && (!channel.hasRoster || state.refreshRoster) && members !== undefined) {
+        channel.receiveRoster(members, position ?? null, tail ?? [])
       }
       if (channel instanceof PresenceChannel && presenceFailure !== undefined && this.sharedPresenceFailures.get(key) !== presenceFailure) {
         this.sharedPresenceFailures.set(key, presenceFailure)
         channel.reportPresenceError(presenceFailure)
       }
-      if (this.sharedOutcomes.get(key) === status) continue
-      this.sharedOutcomes.set(key, status)
+      const result = denial ?? 0
+      if (this.sharedOutcomes.get(key) === result) continue
+      this.sharedOutcomes.set(key, result)
       if (status !== 0) {
         this.deniedTopics.add(channel.name)
         channel.authorizationDenied(status)

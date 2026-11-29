@@ -354,14 +354,9 @@ it('replays for a lagging tab across a frozen leader takeover and cleans up on t
   await vi.waitFor(() => expect(old.closed).toBe(true))
   old.emit('update', { topic: 'news', data: 'stale' }, '4-0')
   await vi.waitFor(() => {
-    expect(FakeEventSource.instances).toHaveLength(3)
     expect(recovered).toHaveBeenCalledOnce()
   })
-  const catchup = FakeEventSource.instances[2]!
-  expect(new URL(catchup.url).searchParams.get('lastEventId')).toBe('1-0')
-  catchup.emit('update', { topic: 'news', data: 'before' }, '1-0')
-  catchup.emit('update', { topic: 'other', data: 'joined during takeover' }, '2-0')
-  catchup.emit('update', { topic: 'news', data: 'after' }, '3-0')
+  expect(FakeEventSource.instances).toHaveLength(2)
   await vi.waitFor(() => expect(one.mock.calls).toEqual([['before'], ['after']]))
   expect(two.mock.calls).toEqual([['before'], ['after']])
   expect(during).toHaveBeenCalledExactlyOnceWith('joined during takeover')

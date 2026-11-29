@@ -13,7 +13,7 @@ export const presenceEvents = [
   'murmur.presence.failed',
 ] as const
 
-type Transition = { id: string; member: PresenceMember; joined: boolean }
+export type PresenceTransition = { id: string; member: PresenceMember; joined: boolean }
 type Snapshot = { position: string | null; part: number; members: Map<string, PresenceMember> }
 
 /** Compares member info as JSON values. */
@@ -33,7 +33,7 @@ function isMember(value: unknown): value is PresenceMember {
 }
 
 /** Applies a transition by member ID. */
-function apply(members: Map<string, PresenceMember>, { member, joined }: Transition): void {
+function apply(members: Map<string, PresenceMember>, { member, joined }: PresenceTransition): void {
   if (joined) members.set(member.id, member)
   else members.delete(member.id)
 }
@@ -41,7 +41,7 @@ function apply(members: Map<string, PresenceMember>, { member, joined }: Transit
 /** A token-authorized topic with a server-provided member list. */
 export class PresenceChannel extends Channel {
   protected list = new Map<string, PresenceMember>()
-  protected readonly tail = new Map<string, Transition>()
+  protected readonly tail = new Map<string, PresenceTransition>()
   protected position: string | null = null
   protected snapshot?: Snapshot
   protected initialized = false
@@ -50,11 +50,43 @@ export class PresenceChannel extends Channel {
   protected readonly leavingCallbacks = new Set<(member: PresenceMember) => void>()
   protected readonly presenceErrors = new Set<(error: PresenceError) => void>()
 
-  /** Returns a copy of the current members in list order. */
+  /**
+   * Reports whether a complete roster is available.
+   *
+   * @internal
+   */
   public get hasRoster(): boolean {
     return this.initialized
   }
 
+  /**
+   * Exports the snapshot position and transitions retained by this roster.
+   *
+   * @internal
+   */
+  public rosterHistory(): { position: string | null; tail: PresenceTransition[] } {
+    return { position: this.position, tail: [...this.tail.values()] }
+  }
+
+  /**
+   * Reconciles a transferred roster while retaining its transition history.
+   *
+   * @internal
+   */
+  public receiveRoster(members: PresenceMember[], position: string | null, tail: PresenceTransition[]): void {
+    let through = position
+    for (const transition of tail) {
+      if (through === null || isLaterEventId(transition.id, through)) through = transition.id
+    }
+    this.receiveSnapshot({ part: 0, members, position: through })
+    for (const transition of tail) this.tail.set(transition.id, transition)
+    if (this.tail.size > 1024) {
+      const ids = [...this.tail.keys()].sort((left, right) => isLaterEventId(left, right) ? 1 : -1)
+      for (const id of ids.slice(0, ids.length - 1024)) this.tail.delete(id)
+    }
+  }
+
+  /** Returns a copy of the current members in list order. */
   public members(): PresenceMember[] {
     return structuredClone([...this.list.values()])
   }
