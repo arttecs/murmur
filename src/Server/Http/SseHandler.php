@@ -124,7 +124,7 @@ class SseHandler
                 return new Response(401, $headers);
             }
 
-            [, $denied, $expiresAt, $members] = SubscriptionRegistry::coverage($topics, $grants, $this->hub->supportsPresence(), $this->config->presenceMaxMemberBytes);
+            [, $denied, $expiresAt, $members] = SubscriptionRegistry::coverage($topics, $grants, $this->config->presenceMaxMemberBytes);
 
             if ($denied !== []) {
                 return new Response(403, $headers);

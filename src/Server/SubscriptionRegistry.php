@@ -61,7 +61,7 @@ class SubscriptionRegistry
         $rev = 0;
         $topics = array_values(array_unique($topics));
         $coverage = static::mergeCoverage([], $grants, 0, $this->config->presenceMaxMemberBytes);
-        $expiresAt = static::partition($topics, $coverage, $this->hub->supportsPresence())[2];
+        $expiresAt = static::partition($topics, $coverage)[2];
         $coverage = $this->trimCoverage($coverage, $topics);
 
         $this->streams[$handle] = compact('connection', 'topics', 'coverage', 'rev', 'expiry');
@@ -143,7 +143,7 @@ class SubscriptionRegistry
         $requested = array_values(array_unique($topics));
         $mismatched = array_intersect($requested, $mismatched);
         $coverage = array_diff_key($coverage, array_fill_keys($mismatched, true));
-        [$topics, $denied, $expiresAt] = static::partition($requested, $coverage, $this->hub->supportsPresence());
+        [$topics, $denied, $expiresAt] = static::partition($requested, $coverage);
 
         if ($topics === [] && $mismatched === []) {
             return new ChangeResult(422, ['error' => 'invalid_token']);
@@ -184,11 +184,11 @@ class SubscriptionRegistry
      * @param  list<Grant>  $grants
      * @return array{list<string>, list<string>, ?int, array<string, ?Member>}
      */
-    public static function coverage(array $topics, array $grants, bool $presence = true, int $maxMemberBytes = Member::DEFAULT_MAX_BYTES): array
+    public static function coverage(array $topics, array $grants, int $maxMemberBytes = Member::DEFAULT_MAX_BYTES): array
     {
         $coverage = static::mergeCoverage([], $grants, 0, $maxMemberBytes);
 
-        return [...static::partition($topics, $coverage, $presence), array_column($coverage, 'member', 'topic')];
+        return [...static::partition($topics, $coverage), array_column($coverage, 'member', 'topic')];
     }
 
     /**
@@ -282,7 +282,7 @@ class SubscriptionRegistry
      * @param  array<string, array{topic: string, expiry: int, member: ?Member}>  $coverage
      * @return array{list<string>, list<string>, ?int}
      */
-    protected static function partition(array $topics, array $coverage, bool $presence): array
+    protected static function partition(array $topics, array $coverage): array
     {
         $accepted = [];
         $denied = [];
@@ -290,7 +290,7 @@ class SubscriptionRegistry
 
         foreach ($topics as $topic) {
             if (Topic::requiresToken($topic)) {
-                if (! isset($coverage[$topic]) || (! $presence && Topic::isPresence($topic))) {
+                if (! isset($coverage[$topic])) {
                     $denied[] = $topic;
 
                     continue;

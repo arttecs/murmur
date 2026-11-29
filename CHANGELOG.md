@@ -33,7 +33,7 @@ All notable changes to this project are documented in this file. The format is b
 
 - Laravel authorizes presence channels against the callback registered for the channel name with its `presence-` prefix removed, just as private authorization removes `private-`. Array callback results supply member info. Other truthy results supply identity alone. Invalid member data returns 403. Broadcasting to a presence channel succeeds, and `PresenceNotSupported` is deprecated.
 - `RedisPublisher` rejects reserved `murmur.*` event names except `murmur.end`.
-- `presence-*` topics now require a signed token with a member. Previously, the server accepted them as public topics. Servers that omit the `presence` capability deny these topics.
+- `presence-*` topics now require a signed token with a member. Previously, the server accepted them as public topics. Servers that omit the `presence` capability still deliver ordinary events on these token-protected topics without a member list.
 - Send unnumbered `murmur.heartbeat` events in place of SSE comments on idle streams and on streams that are held or behind the log.
 - Batch Laravel broadcasts across distinct channels in one HTTP request or Redis command. A channel listed twice in one broadcast is published once. HTTP publishers split a batch that exceeds the server's topic or payload limit and fall back to individual requests when an older server rejects the batch. Redis publishers need permission for `EVAL` in addition to `XADD`.
 - Spread SSE heartbeat writes across the configured heartbeat interval to reduce event-loop stalls.

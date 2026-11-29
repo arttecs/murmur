@@ -84,7 +84,7 @@ Read the [Murmur documentation](https://murmur.arttecs.com/docs/).
 
 ## Presence wire frames
 
-Presence topics require a signed member token and are denied when the server does not advertise `presence` in `murmur.connected`. A member is `{"id":"<string>","info":<optional JSON value>}`.
+Presence topics require a signed member token even when the server does not advertise `presence` in `murmur.connected`. Without that capability, the topic delivers ordinary events without a member list. A member is `{"id":"<string>","info":<optional JSON value>}`.
 
 - `murmur.presence.joined` and `murmur.presence.left` are numbered events. Their frame data is `{"topic":"<topic>","data":{"id":"<string>","info":<optional JSON value>}}`. A left event carries only `id` inside `data`. Joined adds or replaces a member by ID and left removes by ID. A subscriber receives its own joined event under the same rules as other joined events.
 - `murmur.presence.members` is unnumbered. Its frame data has top-level `topic`, `members`, `position`, and zero-based `part` fields, plus `more: true` on every intermediate part. The final part omits `more`. All parts carry the same position. Each frame is capped at the smaller of 65,536 bytes and one eighth of the connection buffer. A new `part: 0` discards any incomplete series for the topic.
