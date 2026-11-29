@@ -110,9 +110,13 @@ room.stopListeningForWhisper('typing')
 
 `whisper()` resolves to `true` when the server returns `202`. It resolves to `false` when the stream lacks the capability, the request fails, or a newer pending payload supersedes it. Each channel and event name can have one request in flight and one pending payload. A failed send keeps the stream open. Calling `whisper()` on a public channel throws a `TypeError`.
 
-Both transports send whispers through `POST /sse/whisper` using the connection's control credential. The wire name starts with `client-` and the SSE envelope has `topic`, `data`, and `whisper: true`, with an optional signed `member` ID on presence channels. Only the server sets the top-level marker and member field. Ordinary listeners and whisper listeners can use the same wire name and receive their respective frames.
+Both transports send whispers through `POST /sse/whisper` using the connection's control credential. The wire name starts with `client-` and the SSE envelope has `topic`, `data`, and `whisper: true`, with an optional signed `member` ID on presence channels. Only the server sets the top-level marker and member field. Ordinary listeners and whisper listeners can use the same wire name and receive their respective frames. Whispers refresh stream activity and are excluded from `stats().events`. The core client adds `client-` only when the name does not already start with it. Native public channels throw a `TypeError` for both `whisper()` and `listenForWhisper()`.
 
-Echo private and presence channels expose chainable `whisper`, `listenForWhisper`, and `stopListeningForWhisper` methods. Echo passes only the whisper payload to its callback. Use the native client when the sender's presence member ID is needed.
+Echo private and presence channels expose chainable `whisper`, `listenForWhisper`, and `stopListeningForWhisper` methods. The previous send and listen methods were no-ops with a warning. Public Echo channels still warn once with “Murmur client events require a private or presence channel.” Echo always prepends `client-`, so `whisper('client-x', data)` sends `client-client-x`.
+
+Pusher and Reverb can deliver client events to a bound `client-x` handler. Murmur Echo excludes whispers from `listen('.client-x')`. Use `listenForWhisper('x', callback)`, which trusts the server-set marker and passes only `data`. The sender's presence member ID is available as `metadata.member` in the core client's callback.
+
+On servers with subscription relays, enabling client events requires Redis fan-out at startup. Redis nodes need clocks within one minute of each other for whispers.
 
 ## Documentation
 
