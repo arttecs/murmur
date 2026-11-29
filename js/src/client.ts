@@ -273,6 +273,8 @@ export class Murmur {
 
   /** The ID most recently announced by the shared connection. */
   protected connectionId?: string
+
+  /** Whether the stream that announced that ID supported tab exclusion. */
   private connectionSupportsTabExclusion = false
 
   /** Whether a protocol mismatch has already been reported. */
