@@ -6,6 +6,9 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Added
 
+- Add `client.presence(name)` with member snapshots, membership callbacks, and presence errors on both JavaScript transports.
+- Support Laravel Echo `join(name)` with presence callbacks and Echo user info payloads.
+
 - Pass a member to `Murmur::token()` or `Stream::url()`. Custom authorizers can pass a `Member` as `Grant::$member`.
 - Send unnumbered `murmur.presence.members` frames with top-level `topic`, `members`, `position`, zero-based `part`, and `more: true` on intermediate chunks. The final chunk omits `more` and replaces the list. A member is `{"id":"<string>","info":<optional JSON value>}`. A new `part: 0` discards an incomplete series. Each chunk is capped at 65,536 bytes or one eighth of the connection buffer, whichever is smaller.
 - Send numbered `murmur.presence.joined` and `murmur.presence.left` events as `{"topic":"<topic>","data":{"id":"<string>","info":<optional JSON value>}}`. Joined adds or replaces by ID, including the subscriber’s own join. Left carries only `id` in `data` and removes by ID. The client keeps the last 1,024 transitions per topic, deduplicated by ID, across reconnects of the same client. After a final snapshot chunk, it reapplies retained transitions above `position` in numeric `<ms>-<seq>` order. A null position means an empty log and reapplies the entire retained tail. Ignore later transitions at or below the snapshot position.
