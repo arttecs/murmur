@@ -23,12 +23,14 @@ class PresenceTracker
 {
     private const STALE_RETRIES = 3;
 
-    private const ENCODED_CACHE_SIZE = 256;
+    private const ENCODED_SWEEP_INTERVAL = 256;
 
     private array $entries = [];
 
     /** @var array<string, WeakReference<PresenceChunks>> */
     private array $encoded = [];
+
+    private int $nextEncodedSweep = self::ENCODED_SWEEP_INTERVAL;
 
     private ?TimerInterface $heartbeat = null;
 
@@ -372,8 +374,9 @@ class PresenceTracker
         }
 
         $chunks = PresenceFrames::snapshot($topic, $result, $limit);
-        if (count($this->encoded) >= self::ENCODED_CACHE_SIZE) {
-            array_shift($this->encoded);
+        if (count($this->encoded) >= $this->nextEncodedSweep) {
+            $this->encoded = array_filter($this->encoded, fn (WeakReference $reference): bool => $reference->get() !== null);
+            $this->nextEncodedSweep = max(self::ENCODED_SWEEP_INTERVAL, 2 * count($this->encoded));
         }
         $this->encoded[$key] = WeakReference::create($chunks);
 

@@ -257,6 +257,13 @@ it('shares encoded queued snapshots and discards the old chunks on refresh or dr
     }
     $position = new EventId(20, 0);
     foreach ($streams as $i => $stream) {
+        if ($i === 1 && $action === 'refresh') {
+            for ($j = 0; $j < 260; $j++) {
+                $topic = 'presence-other-'.$j;
+                $this->tracker->update($this->connection, [$topic], [$topic => $this->member]);
+            }
+            $this->tracker->detach($this->connection, 'shutdown');
+        }
         $stream->on('data', function (string $frame) use (&$writes, $i): void {
             $writes[$i][] = $frame;
         });
