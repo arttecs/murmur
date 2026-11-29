@@ -19,6 +19,13 @@ use Symfony\Component\Console\Input\ArgvInput;
 
 require dirname(__DIR__, 2).'/vendor/autoload.php';
 
+function atomicTestWrite(string $path, string $contents): void
+{
+    $temporary = $path.'.'.getmypid().'.tmp';
+    file_put_contents($temporary, $contents);
+    rename($temporary, $path);
+}
+
 /** @internal */
 class ServeWorkersTestServiceProvider extends ServiceProvider
 {
@@ -121,8 +128,8 @@ class ServeWorkersTestServiceProvider extends ServiceProvider
             $directory = getenv('MURMUR_TEST_WORKERS');
             $index = (new ArgvInput)->getParameterOption('--internal-worker');
             touch($directory.'/pid-'.getmypid());
-            file_put_contents($directory.'/index-'.$index, (string) getmypid());
-            file_put_contents($directory.'/env-'.getmypid(), app()->environment());
+            atomicTestWrite($directory.'/index-'.$index, (string) getmypid());
+            atomicTestWrite($directory.'/env-'.getmypid(), app()->environment());
             if (getenv('MURMUR_TEST_SAMPLE_MEMORY')) {
                 Loop::get()->addPeriodicTimer(0.05, static function () use ($directory): void {
                     foreach (['before', 'after'] as $phase) {
