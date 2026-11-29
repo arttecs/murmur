@@ -316,6 +316,17 @@ class SubscriptionChangeHandler
     /** Validate a remote request before admitting and applying it on the owner. */
     public function receive(array $request): array
     {
+        return $this->receiveRequest($request, false);
+    }
+
+    /** Allow supervised whisper admission to complete over the worker channel. */
+    public function receiveChannel(array $request): array|PromiseInterface
+    {
+        return $this->receiveRequest($request, true);
+    }
+
+    protected function receiveRequest(array $request, bool $channel): array|PromiseInterface
+    {
         try {
             $payload = $this->envelope->verifyRequest($this->registry->node, $request);
         } catch (Throwable $error) {
@@ -324,7 +335,7 @@ class SubscriptionChangeHandler
             throw $error;
         }
 
-        if (($payload['type'] ?? null) === 'whisper' && $this->whisper === null) {
+        if (($payload['type'] ?? null) === 'whisper' && ($this->whisper === null || (! $channel && $this->whisper->awaitsAdmission()))) {
             return $this->envelope->reply($request, $this->notFound()->toArray() + ['invalid_request' => true]);
         }
 
@@ -344,7 +355,9 @@ class SubscriptionChangeHandler
             return $this->envelope->reply($request, $this->notFound()->toArray() + ['invalid_request' => true]);
         }
 
-        return $this->envelope->reply($request, $result->toArray());
+        return $result instanceof PromiseInterface
+            ? $result->then(fn (ChangeResult $reply): array => $this->envelope->reply($request, $reply->toArray()))
+            : $this->envelope->reply($request, $result->toArray());
     }
 
     /** Validate authenticated request fields and apply the change locally. */

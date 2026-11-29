@@ -5,6 +5,7 @@ namespace Arttecs\Murmur\Server\Process;
 use Arttecs\Murmur\Server\Event;
 use Arttecs\Murmur\Server\Log\ReplicaEventLog;
 use Arttecs\Murmur\Server\Relay\ChannelSubscriptionRelay;
+use Closure;
 use React\EventLoop\LoopInterface;
 use React\Promise\Deferred;
 use React\Promise\PromiseInterface;
@@ -25,6 +26,10 @@ class WorkerBus
 
     /** Maximum buffered bytes for worker requests to the supervisor. */
     protected const OUTBOUND_BYTES = 8_388_608;
+
+    protected int $pendingWhispers = 0;
+
+    protected ?Closure $receiveWhisper = null;
 
     /** The tracker for publisher acknowledgements. */
     protected PendingRequests $requests;
@@ -106,6 +111,32 @@ class WorkerBus
         }, lost: 504, maxPending: 2048);
     }
 
+    public function listenForWhispers(Closure $receive): void
+    {
+        $this->receiveWhisper = $receive;
+    }
+
+    public function canWhisper(): bool
+    {
+        return $this->connected() && $this->pendingWhispers < 32;
+    }
+
+    /** Submit ephemeral traffic directly with no retry queue. */
+    public function whisper(string $message, float $timeout): PromiseInterface
+    {
+        $this->pendingWhispers++;
+
+        return $this->requests->send([
+            'type' => 'whisper_send', 'data' => $message,
+            'deadline' => hrtime(true) + (int) ($timeout * 1e9),
+        ], $timeout, static fn (array $reply): bool => ($reply['type'] ?? null) === 'whisper_result'
+            && is_bool($reply['accepted'] ?? null), maxPending: 2048)
+            ->then(static fn (?bool $accepted): int => (int) $accepted)
+            ->finally(function (): void {
+                $this->pendingWhispers--;
+            });
+    }
+
     /** Send a bounded presence operation. The tracker retries a failed leave. */
     public function presence(array $operation): PromiseInterface
     {
@@ -165,6 +196,12 @@ class WorkerBus
             $this->log->finishBootstrap();
         } elseif ($type === 'published') {
             $this->requests->receive($message, $message['ids'] ?? null);
+        } elseif ($type === 'whisper_result') {
+            $this->requests->receive($message, $message['accepted'] ?? null);
+        } elseif ($type === 'whisper' && is_string($message['data'] ?? null)) {
+            if ($this->receiveWhisper !== null) {
+                ($this->receiveWhisper)($message['data']);
+            }
         } elseif ($type === 'presence_result') {
             $this->requests->receive($message, $message);
         } elseif ($type === 'rejected') {

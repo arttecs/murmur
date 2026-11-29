@@ -39,9 +39,17 @@ class WorkerProtocol
         $relay = $relayTopic * min($connectionTopics, intdiv($cap, $relayTopic));
 
         $snapshot = $member * min($maxMembers, intdiv($cap, $member));
-        $whisper = 8 * min($whisperBytes, intdiv($cap, 16)) + $member + 1024;
+        $whisper = self::whisperLimit($whisperBytes, $memberBytes);
 
         return 4096 + max($batch, $relay, $snapshot, $whisper, $member);
+    }
+
+    /** Bound the signed envelope with room for JSON expansion. */
+    public static function whisperLimit(int $payloadBytes, int $memberBytes): int
+    {
+        $cap = intdiv(PHP_INT_MAX, 64);
+
+        return 8 * min($payloadBytes, $cap) + 2 * min($memberBytes, $cap) + 1024;
     }
 
     /** Decode an assigned ID from an untrusted frame. */
@@ -99,6 +107,31 @@ class WorkerProtocol
         } catch (InvalidArgumentException|JsonException) {
             return null;
         }
+    }
+
+    /** Validate a worker fan-out envelope before it consumes output capacity. */
+    public static function validWhisper(string $wire): bool
+    {
+        $prefix = strpos($wire, "\n");
+        if ($prefix === false || $prefix > Topic::MAX_BYTES) {
+            return false;
+        }
+
+        $topic = substr($wire, 0, $prefix);
+        $signed = substr($wire, $prefix + 1);
+        if (! Topic::isValid($topic) || ! Topic::requiresToken($topic)
+            || preg_match('/\A[0-9a-f]{64}\./', $signed) !== 1) {
+            return false;
+        }
+        $body = json_decode(substr($signed, 65), true, 512);
+        if (! is_array($body) || ! array_is_list($body) || count($body) !== 5) {
+            return false;
+        }
+
+        [$name, $time, $handle, $event, $data] = $body;
+
+        return $name === $topic && is_int($time) && self::token($handle) && is_string($event)
+            && $event !== 'client-' && str_starts_with($event, 'client-') && Event::isValidName($event) && is_string($data);
     }
 
     /** Check the address format required by the relay. */

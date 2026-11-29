@@ -25,6 +25,16 @@ class WorkerOutput
     /** Maximum queued publish acknowledgements per worker. */
     protected const MARKER_LIMIT = 1024;
 
+    protected const WHISPER_COUNT = 32;
+
+    protected const WHISPER_BYTES = 262144;
+
+    protected SplQueue $whispers;
+
+    protected int $whisperBytes = 0;
+
+    protected bool $blockedByWhisper = false;
+
     protected int $presenceBytes = 0;
 
     protected int $presenceCount = 0;
@@ -69,11 +79,13 @@ class WorkerOutput
         protected Closure $kill,
         protected ?Closure $reset = null,
     ) {
+        $this->whispers = new SplQueue;
         $this->relays = new SplQueue;
         $this->publishes = new SplQueue;
         $this->rejections = new SplQueue;
         $channel->onDrain(function (): void {
             $this->blockedAt = $this->stallStartedAt = null;
+            $this->blockedByWhisper = false;
             $this->pump();
         });
         $this->pump();
@@ -165,9 +177,48 @@ class WorkerOutput
         }
     }
 
+    /** Keep ephemeral acknowledgements out of the reliable control queues. */
+    public function whisperResult(string $request, bool $accepted): bool
+    {
+        if ($this->blockedAt !== null || ! $this->channel->writable()) {
+            return false;
+        }
+        $frame = Channel::encode(['type' => 'whisper_result', 'request' => $request, 'accepted' => $accepted]);
+        if (! $this->canWhisper($frame)) {
+            return false;
+        }
+        $this->queueWhisper($frame);
+        $this->pump();
+
+        return true;
+    }
+
+    public function canWhisper(string $frame): bool
+    {
+        $bytes = strlen($frame);
+
+        return $this->ready && $this->channel->writable() && $this->channel->fits($frame)
+            && $this->whispers->count() < self::WHISPER_COUNT
+            && $this->whisperBytes + $bytes <= max(self::WHISPER_BYTES, $bytes);
+    }
+
+    public function queueWhisper(string $frame): void
+    {
+        $this->whispers->enqueue($frame);
+        $this->whisperBytes += strlen($frame);
+    }
+
     /** Replace a worker whose writer has stopped draining. */
     public function checkProgress(int $now, float $timeout): void
     {
+        if ($this->blockedByWhisper && $this->blockedAt !== null) {
+            if ($this->cursor === $this->log->head() && $this->relays->isEmpty() && $this->publishes->isEmpty()
+                && $this->rejections->isEmpty() && $this->barrier === null) {
+                return;
+            }
+            $this->blockedByWhisper = false;
+            $this->blockedAt = $this->stallStartedAt = $now;
+        }
         if ($this->ready && $this->blockedAt !== null && ($now - $this->blockedAt >= $timeout * 1e9
             || $now - $this->stallStartedAt >= $timeout * 2e9)) {
             ($this->kill)('worker channel stopped making progress');
@@ -178,9 +229,19 @@ class WorkerOutput
     /** Send until the writer crosses its high-water mark. */
     public function pump(): void
     {
-        while ($this->blockedAt === null && $this->channel->writable() && ($frame = $this->nextFrame()) !== null) {
+        while ($this->blockedAt === null && $this->channel->writable()) {
+            $frame = $this->nextFrame();
+            $whisper = $frame === null;
+            if ($whisper) {
+                if ($this->whispers->isEmpty()) {
+                    return;
+                }
+                $frame = $this->whispers->dequeue();
+                $this->whisperBytes -= strlen($frame);
+            }
             if (! $this->channel->write($frame)) {
                 $this->blockedAt = $this->stallStartedAt = hrtime(true);
+                $this->blockedByWhisper = $whisper;
             }
         }
     }

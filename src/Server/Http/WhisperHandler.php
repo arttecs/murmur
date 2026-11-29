@@ -12,8 +12,8 @@ use Arttecs\Murmur\Server\Hub;
 use Arttecs\Murmur\Server\Metrics;
 use Arttecs\Murmur\Server\RateLimiter;
 use Arttecs\Murmur\Server\Relay\RedisSubscriptionRelay;
-use Arttecs\Murmur\Server\Relay\RedisWhisperFanout;
 use Arttecs\Murmur\Server\Relay\RelayEnvelope;
+use Arttecs\Murmur\Server\Relay\WhisperFanout;
 use Arttecs\Murmur\Server\ServerConfig;
 use Arttecs\Murmur\Server\SubscriptionRegistry;
 use Arttecs\Murmur\Server\Topic;
@@ -60,7 +60,7 @@ class WhisperHandler
         private Metrics $metrics,
         private LoopInterface $loop,
         private ?SubscriptionRelay $relay,
-        private ?RedisWhisperFanout $fanout,
+        private ?WhisperFanout $fanout,
     ) {
         $this->envelope = new RelayEnvelope($config->secret);
         $this->key = hash_hmac('sha256', 'murmur-whisper-v1', $config->secret, true);
@@ -183,8 +183,14 @@ class WhisperHandler
             });
     }
 
+    /** Report whether the fan-out transport returns an asynchronous admission result. */
+    public function awaitsAdmission(): bool
+    {
+        return $this->fanout?->awaitsAdmission() ?? false;
+    }
+
     /** Decode a bounded body from an authenticated relay request. */
-    public function receive(array $payload): ChangeResult
+    public function receive(array $payload): ChangeResult|PromiseInterface
     {
         $handle = $payload['handle'] ?? null;
         $encoded = $payload['body'] ?? null;
@@ -205,7 +211,7 @@ class WhisperHandler
     }
 
     /** Apply the current stream's authorization, rate, and fan-out limits. */
-    private function accept(string $handle, string $body): ChangeResult
+    private function accept(string $handle, string $body): ChangeResult|PromiseInterface
     {
         if (! ($this->accepting)()) {
             return new ChangeResult(503);
@@ -247,12 +253,22 @@ class WhisperHandler
         } else {
             $message = json_encode([$input->topic, (int) floor(microtime(true) * 1000), $handle, $input->event, $data], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR);
             try {
-                $this->fanout->broadcast($input->topic."\n".hash_hmac('sha256', $message, $this->key).'.'.$message, $this->config->relayTimeoutSeconds)
-                    ->then(function (int $subscribers): void {
-                        if ($subscribers === 0) {
-                            throw new RuntimeException('Redis whisper publish reached no subscribers.');
-                        }
-                    })->catch($this->publishFailed(...));
+                $published = $this->fanout->broadcast($input->topic."\n".hash_hmac('sha256', $message, $this->key).'.'.$message, $this->config->relayTimeoutSeconds);
+                if ($this->fanout->awaitsAdmission()) {
+                    return $published->then(
+                        static fn (int $accepted): ChangeResult => new ChangeResult($accepted > 0 ? 202 : 503),
+                        function (Throwable $error): ChangeResult {
+                            $this->publishFailed($error);
+
+                            return new ChangeResult(503);
+                        },
+                    );
+                }
+                $published->then(function (int $subscribers): void {
+                    if ($subscribers === 0) {
+                        throw new RuntimeException('Redis whisper publish reached no subscribers.');
+                    }
+                })->catch($this->publishFailed(...));
             } catch (Throwable $error) {
                 $this->publishFailed($error);
 
