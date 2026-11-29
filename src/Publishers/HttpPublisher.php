@@ -7,6 +7,7 @@ use Arttecs\Murmur\Contracts\PublishesToManyTopics;
 use Arttecs\Murmur\Exceptions\PublishFailed;
 use Arttecs\Murmur\Server\Auth\Signature;
 use Arttecs\Murmur\Server\Event;
+use GuzzleHttp\Exception\ConnectException;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\Factory;
 use Illuminate\Http\Client\HttpClientException;
@@ -69,8 +70,35 @@ class HttpPublisher implements Publisher, PublishesToManyTopics
      */
     public function publishToTopics(array $topics, string $name, mixed $data = null, ?string $except = null): void
     {
+        $accepted = [];
+        try {
+            $this->publishChunks($topics, $name, $data, $except, $accepted);
+        } catch (PublishFailed $exception) {
+            if ($accepted === []) {
+                throw $exception;
+            }
+
+            throw new PublishFailed(
+                'Some topics were already published. '.($exception->getCode() === 503
+                    ? 'The later request was rejected (HTTP 503).' : $exception->getMessage()),
+                $exception->getCode(),
+                $exception,
+                unknownOutcome: $exception->hasUnknownOutcome(),
+                acceptedTopics: $accepted,
+            );
+        }
+    }
+
+    /**
+     * Apply the current topic limit while collecting accepted topics in request order.
+     *
+     * @param  list<string>  $topics
+     * @param  list<string>  $accepted
+     */
+    protected function publishChunks(array $topics, string $name, mixed $data, ?string $except, array &$accepted): void
+    {
         foreach (array_chunk($topics, max(1, $this->maxTopicsPerPublish)) as $chunk) {
-            $this->publishChunk($chunk, $name, $data, $except);
+            $this->publishChunk($chunk, $name, $data, $except, $accepted);
         }
     }
 
@@ -82,14 +110,16 @@ class HttpPublisher implements Publisher, PublishesToManyTopics
      * one request per topic until the downgrade expires and the batch is tried again.
      *
      * @param  list<string>  $topics
+     * @param  list<string>  $accepted
      *
      * @throws PublishFailed
      */
-    protected function publishChunk(array $topics, string $name, mixed $data, ?string $except): void
+    protected function publishChunk(array $topics, string $name, mixed $data, ?string $except, array &$accepted): void
     {
         if (count($topics) === 1 || Carbon::now()->getTimestamp() < $this->downgradedUntil) {
             foreach ($topics as $topic) {
                 $this->publish(new Event($topic, $name, $data, except: $except));
+                $accepted[] = $topic;
             }
 
             return;
@@ -101,27 +131,28 @@ class HttpPublisher implements Publisher, PublishesToManyTopics
 
         if ($status === 422 && ! $response->hasHeader('X-Murmur-Publish-Topics')) {
             $this->downgradedUntil = Carbon::now()->getTimestamp() + static::DOWNGRADE_SECONDS;
-            $this->publishChunk($topics, $name, $data, $except);
+            $this->publishChunk($topics, $name, $data, $except, $accepted);
 
             return;
         }
 
         if ($status === 422 && $limit >= 1 && count($topics) > $limit) {
             $this->maxTopicsPerPublish = $limit;
-            $this->publishToTopics($topics, $name, $data, $except);
+            $this->publishChunks($topics, $name, $data, $except, $accepted);
 
             return;
         }
 
         if ($status === 413) {
             foreach (array_chunk($topics, (int) ceil(count($topics) / 2)) as $half) {
-                $this->publishChunk($half, $name, $data, $except);
+                $this->publishChunk($half, $name, $data, $except, $accepted);
             }
 
             return;
         }
 
         $this->assertAccepted($response);
+        array_push($accepted, ...$topics);
     }
 
     /**
@@ -144,7 +175,8 @@ class HttpPublisher implements Publisher, PublishesToManyTopics
 
             $response = $this->http
                 ->withHeaders([
-                    'X-Murmur-Publish-Timeout' => (string) max(1, (int) floor($this->timeout * 1000)),
+                    ...(is_finite($this->timeout) && $this->timeout > 0 && $this->timeout <= 5
+                        ? ['X-Murmur-Publish-Timeout' => (string) floor($this->timeout * 1000)] : []),
                     'X-Murmur-Timestamp' => (string) $timestamp,
                     'X-Murmur-Signature' => Signature::sign($this->secret, $timestamp, $body),
                 ])
@@ -154,12 +186,42 @@ class HttpPublisher implements Publisher, PublishesToManyTopics
                 ->withoutRedirecting()
                 ->post(rtrim($this->publishUrl, '/').'/publish');
         } catch (ConnectionException $exception) {
-            throw new PublishFailed('The Murmur publish outcome is unknown after a transport failure. Retrying may duplicate the event.', 504, $exception);
+            $unsent = $this->failedBeforeSending($exception);
+
+            throw new PublishFailed(
+                $unsent ? 'The connection to the Murmur server failed before sending the publish.'
+                    : 'The Murmur publish outcome is unknown after a transport failure. Retrying may duplicate the event.',
+                0,
+                $exception,
+                safeToRetry: $unsent,
+                unknownOutcome: ! $unsent,
+            );
         } catch (HttpClientException|JsonException $exception) {
             throw new PublishFailed('The publish request to the Murmur server failed.', 0, $exception);
         }
 
         return $response;
+    }
+
+    /** Identify transport errors that establish that no request was sent. */
+    protected function failedBeforeSending(ConnectionException $exception): bool
+    {
+        $cause = $exception->getPrevious();
+        if (! $cause instanceof ConnectException) {
+            return false;
+        }
+
+        if (! method_exists($cause, 'getHandlerContext')) {
+            return true;
+        }
+
+        $context = $cause->getHandlerContext();
+        $errno = $context['errno'] ?? null;
+
+        return in_array($errno, [5, 6, 7, 35], true)
+            || (($context['request_size'] ?? null) === 0
+                && ! in_array($errno, [18, 52, 55, 56], true)
+                && ($errno !== 28 || ($context['connect_time'] ?? null) === 0.0));
     }
 
     /**

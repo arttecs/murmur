@@ -22,6 +22,9 @@ use stdClass;
  */
 class PublishHandler
 {
+    /** Minimum usable publish timeout hint in milliseconds. */
+    protected const MIN_TIMEOUT_HINT_MS = 100;
+
     /**
      * Create a handler for the server's in-memory log.
      */
@@ -36,7 +39,7 @@ class PublishHandler
     {
         $started = hrtime(true);
         $hint = $this->forward === null ? '' : $request->getHeaderLine('X-Murmur-Publish-Timeout');
-        $timeoutMs = preg_match('/\A[0-9]+\z/', $hint) === 1 && (int) $hint > 0 && (int) $hint <= 5000 ? (int) $hint : null;
+        $timeoutMs = preg_match('/\A[0-9]+\z/', $hint) === 1 && (int) $hint >= self::MIN_TIMEOUT_HINT_MS && (int) $hint <= 5000 ? (int) $hint : null;
         $timestamp = $request->getHeaderLine('X-Murmur-Timestamp');
         $signature = $request->getHeaderLine('X-Murmur-Signature');
 
