@@ -794,3 +794,50 @@ it('flushes an unnumbered heartbeat queued during replay after the attach marker
     await held.stop()
   }
 })
+
+it.each(['eventsource', 'fetch'] as const)('tracks live presence across %s connections and reconnects', async transport => {
+  const name = `members-${transport}`
+  const opened = vi.fn()
+  const a = client(transport, { authorizer: async topics => tokenFor(topics, 60, { id: 'a' }) })
+  a.on('attached', opened)
+  a.channel('presence-test-anchor')
+  await vi.waitFor(() => expect(opened).toHaveBeenCalledOnce(), waitOptions)
+  const hereA = vi.fn()
+  const joining = vi.fn()
+  const leaving = vi.fn()
+  const channel = a.presence(name).here(hereA).joining(joining).leaving(leaving)
+  await vi.waitFor(() => expect(hereA).toHaveBeenCalledWith([{ id: 'a' }]), waitOptions)
+  expect(opened).toHaveBeenCalledOnce()
+  joining.mockClear()
+
+  const attempts: Attempt[] = []
+  const b = client(transport, { retryMs: 10, authorizer: async topics => tokenFor(topics, 60, { id: 'b' }) }, attempts)
+  const hereB = vi.fn()
+  const attachedB = vi.fn()
+  b.on('attached', attachedB)
+  const received = vi.fn()
+  b.presence(name).here(hereB).listen('.updated', received)
+  await vi.waitFor(() => {
+    expect(hereB).toHaveBeenCalledWith([{ id: 'a' }, { id: 'b' }])
+    expect(joining).toHaveBeenCalledExactlyOnceWith({ id: 'b' })
+  }, waitOptions)
+
+  const duplicate = client(transport, { authorizer: async topics => tokenFor(topics, 60, { id: 'b' }) })
+  const duplicateHere = vi.fn()
+  duplicate.presence(name).here(duplicateHere)
+  await vi.waitFor(() => expect(duplicateHere).toHaveBeenCalledOnce(), waitOptions)
+  expect(joining).toHaveBeenCalledTimes(1)
+  duplicate.close()
+
+  attempts[0]!.interrupt()
+  await vi.waitFor(() => expect(attachedB).toHaveBeenCalledTimes(2), waitOptions)
+  await publish(murmur.address, `presence-${name}`, 'updated', 'reconnected')
+  await vi.waitFor(() => expect(received).toHaveBeenCalledWith('reconnected'), waitOptions)
+  expect(hereB).toHaveBeenCalledOnce()
+  expect(channel.members()).toEqual([{ id: 'a' }, { id: 'b' }])
+  expect(leaving).not.toHaveBeenCalled()
+  expect(joining).toHaveBeenCalledTimes(1)
+  b.close()
+  await vi.waitFor(() => expect(leaving).toHaveBeenCalledExactlyOnceWith({ id: 'b' }), waitOptions)
+  expect(channel.members()).toEqual([{ id: 'a' }])
+})
