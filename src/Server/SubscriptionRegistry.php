@@ -23,7 +23,7 @@ class SubscriptionRegistry
     /**
      * Open streams indexed by their server-generated handle.
      *
-     * @var array<string, array{connection: HeldConnection, topics: list<string>, coverage: array<string, array{topic: string, expiry: int, member: ?Member}>, rev: int, expiry: SubscriptionExpiry}>
+     * @var array<string, RegisteredSubscription>
      */
     protected array $streams = [];
 
@@ -67,7 +67,7 @@ class SubscriptionRegistry
         $expiresAt = static::partition($topics, $coverage)[2];
         $coverage = $this->trimCoverage($coverage, $topics);
 
-        $this->streams[$handle] = compact('connection', 'topics', 'coverage', 'rev', 'expiry');
+        $this->streams[$handle] = new RegisteredSubscription($connection, $topics, $coverage, $rev, $expiry);
         $connection->onClose(function () use ($handle, $expiry): void {
             unset($this->streams[$handle]);
             $this->limiter->forget($handle);
@@ -119,9 +119,9 @@ class SubscriptionRegistry
     public function whisperCoverage(string $handle, string $topic): ?array
     {
         $stream = $this->streams[$handle];
-        $coverage = $stream['coverage'][$topic] ?? null;
+        $coverage = $stream->coverage[$topic] ?? null;
 
-        return Topic::requiresToken($topic) && in_array($topic, $stream['topics'], true)
+        return Topic::requiresToken($topic) && in_array($topic, $stream->topics, true)
             && $coverage !== null && $coverage['expiry'] > microtime(true) ? $coverage : null;
     }
 
@@ -136,12 +136,12 @@ class SubscriptionRegistry
             return new ChangeResult(404, ['error' => 'connection_not_found']);
         }
 
-        if (! $stream['connection']->isAttached()) {
+        if (! $stream->connection->isAttached()) {
             return new ChangeResult(409, ['error' => 'not_attached']);
         }
 
-        if ($rev !== null && $rev <= $stream['rev']) {
-            return new ChangeResult(409, ['error' => 'stale_revision', 'rev' => $stream['rev'], 'topics' => $stream['topics']]);
+        if ($rev !== null && $rev <= $stream->rev) {
+            return new ChangeResult(409, ['error' => 'stale_revision', 'rev' => $stream->rev, 'topics' => $stream->topics]);
         }
 
         return null;
@@ -164,9 +164,9 @@ class SubscriptionRegistry
         }
 
         $stream = $this->streams[$handle];
-        $connection = $stream['connection'];
+        $connection = $stream->connection;
         $mismatched = [];
-        $coverage = static::mergeCoverage($stream['coverage'], $grants, $now, $this->config->presenceMaxMemberBytes, $stream['topics'], $mismatched);
+        $coverage = static::mergeCoverage($stream->coverage, $grants, $now, $this->config->presenceMaxMemberBytes, $stream->topics, $mismatched);
         $requested = array_values(array_unique($topics));
         $mismatched = array_intersect($requested, $mismatched);
         $coverage = array_diff_key($coverage, array_fill_keys($mismatched, true));
@@ -178,8 +178,8 @@ class SubscriptionRegistry
 
         $coverage = $this->trimCoverage($coverage, $topics);
         $expiresAt = SubscriptionExpiry::deadline($expiresAt, $now);
-        $expiry = $stream['expiry'];
-        $this->streams[$handle] = compact('connection', 'topics', 'coverage', 'rev', 'expiry');
+        $expiry = $stream->expiry;
+        $this->streams[$handle] = new RegisteredSubscription($connection, $topics, $coverage, $rev, $expiry);
         $expiry->schedule($topics === [] ? 0 : $expiresAt);
 
         $position = $this->hub->position();
