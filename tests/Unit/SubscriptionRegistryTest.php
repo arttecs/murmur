@@ -57,7 +57,7 @@ it('bounds retained coverage and protects subscribed topics from eviction', func
     }
 
     $streams = (new ReflectionProperty($registry, 'streams'))->getValue($registry);
-    expect($streams[$handle]['coverage'])->toHaveCount(4)
+    expect($streams[$handle]->coverage)->toHaveCount(4)
         ->and($registry->apply($handle, 31, ['private-active'], [new Grant(['private-active'], $now + 180)], $now)->body['expires_at'])->toBe($now + 180);
 });
 
