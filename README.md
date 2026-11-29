@@ -84,13 +84,17 @@ Read the [Murmur documentation](https://murmur.arttecs.com/docs/).
 
 ## Presence wire frames
 
-A `presence-*` subscription requires a signed member token. With presence enabled, `murmur.connected` advertises the `presence` capability. Unnumbered `murmur.presence.members` frames contain `topic`, `members`, `position`, and a zero-based `part`. An intermediate frame contains `more: true`. The final frame omits `more`. Chunks have the same position and are capped at the smaller of 65,536 bytes and one eighth of the connection buffer. A new `part: 0` discards any incomplete series for that topic.
+Presence topics require a signed member token and are denied when the server does not advertise `presence` in `murmur.connected`. A member is `{"id":"<string>","info":<optional JSON value>}`.
 
-Clients retain the last 1,024 numbered `murmur.presence.joined` and `murmur.presence.left` events per topic. On a final chunk, replace the member list and reapply retained events with IDs greater than `position` in order. Ignore older events thereafter. The server allows at most 512 transitions between issuing the snapshot request and writing the final chunk, leaving half the client tail as margin. It abandons and retries an older snapshot with backoff when that limit is exceeded.
+- `murmur.presence.joined` and `murmur.presence.left` are numbered events. Their frame data is `{"topic":"<topic>","data":{"id":"<string>","info":<optional JSON value>}}`. A left event carries only `id` inside `data`. Joined adds or replaces a member by ID and left removes by ID. A subscriber receives its own joined event under the same rules as other joined events.
+- `murmur.presence.members` is unnumbered. Its frame data has top-level `topic`, `members`, `position`, and zero-based `part` fields, plus `more: true` on every intermediate part. The final part omits `more`. All parts carry the same position. Each frame is capped at the smaller of 65,536 bytes and one eighth of the connection buffer. A new `part: 0` discards any incomplete series for the topic.
+- A snapshot takes effect on its final part. The client replaces the member list, then reapplies retained transitions with IDs greater than `position`. A null position means the log was empty, so the client reapplies every retained event. Compare IDs numerically as `<ms>-<seq>`, first by milliseconds and then by sequence. Retain the last 1,024 transitions per topic, deduplicated by ID, across reconnects of the same client. Once a snapshot takes effect, ignore subsequent transitions at or below its position.
+- The server writes at most 512 transitions for that topic between issuing a join and writing the snapshot’s final part. This leaves half the client tail as margin. If the bound would be exceeded, the server abandons the incomplete series and retries with backoff, restarting at `part: 0`. A series that never finishes never replaces the current list.
+- Snapshots can arrive unsolicited after a live log gap or node recovery. A live change can emit a snapshot before its HTTP response. A replay gap on a new stream needs no client action for presence. Initial joins run after replay and receive a fresh snapshot once the join succeeds.
+- `murmur.presence.failed` is unnumbered and contains top-level `topic` and `reason`. The client keeps its current list. The server suppresses repeat frames for a reason until the state changes. `full` waits for a refresh or new stream. `unavailable` retries automatically and sends a snapshot on success.
+- A renewal with a different member ID removes the topic and reports it in `denied`. The old membership leaves after the usual grace period. A later change can subscribe as the new member.
 
-An unnumbered `murmur.presence.failed` frame contains `topic` and `reason` (`full` or `unavailable`). The event subscription stays open. The server retries an unavailable store while the subscription remains active.
-
-Laravel uses the channel callback registered for the unprefixed name. Array results provide member info. Other truthy results provide the member identity alone. All Redis workers must share the presence limits.
+Laravel uses the channel callback registered for the unprefixed name. Array results provide member info. Other truthy results provide the member identity alone. All Redis workers must share the presence limits. The payload limit must fit a maximal joined event, and a queue that makes no snapshot progress for 60 seconds closes as `slow_consumer`.
 
 ## Changelog
 
