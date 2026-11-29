@@ -759,3 +759,15 @@ it('always prefixes Echo whisper names and stops every callback for the name', a
   expect(first).toHaveBeenCalledExactlyOnceWith(12)
   expect(second).toHaveBeenCalledExactlyOnceWith(12)
 })
+
+it('removes only the selected Echo whisper callback for a prefixed name', async () => {
+  const channel = echo().private('orders')
+  const removed = vi.fn()
+  const remaining = vi.fn()
+  channel.listenForWhisper('client-x', removed).listenForWhisper('client-x', remaining)
+  channel.stopListeningForWhisper('client-x', removed)
+  const source = await connection()
+  source.emit('client-client-x', { topic: 'private-orders', data: 'typing', whisper: true }, '')
+  expect(removed).not.toHaveBeenCalled()
+  expect(remaining).toHaveBeenCalledExactlyOnceWith('typing')
+})
