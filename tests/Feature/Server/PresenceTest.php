@@ -406,9 +406,19 @@ it('delivers ordinary presence topic events without a presence store', function 
     $reader->start(onConnected: function (array $frame): void {
         expect(json_decode($frame['data'], true)['capabilities'])->not->toContain('presence');
     });
+    $cursor = $log->append(new Event('presence-room', 'before-reconnect'))->id;
+    expect($reader->next()['event'])->toBe('before-reconnect');
     $log->append(new Event('presence-room', 'murmur.presence.joined', ['id' => 'remote']));
     $log->append(new Event('presence-room', 'updated'));
     expect($reader->next()['event'])->toBe('updated');
+
+    $headers = ['Last-Event-ID' => (string) $cursor];
+    $reconnected = $post
+        ? $h->postStream(json_encode(['topics' => ['presence-room'], 'tokens' => [$token]], JSON_THROW_ON_ERROR), $headers)
+        : SseReader::open($h->url('/sse?topics=presence-room&token='.$token), $headers);
+    $reconnected->start(replaying: true);
+    expect($reconnected->next()['event'])->toBe('updated');
+    $reconnected->attached();
 })->with([[false, true], [true, true], [false, false], [true, false]]);
 
 it('strips a member returned by a custom authorizer for a null token', function () {
