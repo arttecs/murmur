@@ -685,6 +685,7 @@ it('joins and leaves a presence channel with Echo member payloads', async () => 
   source.emit('updated', { topic, data: 42 }, '3-0')
   expect(here).toHaveBeenCalledExactlyOnceWith([{ name: 'Alice' }])
   expect(joining).toHaveBeenCalledExactlyOnceWith({ id: 'b' })
+  expect(joining.mock.calls[0]?.[0]).toStrictEqual({ id: 'b' })
   expect(leaving).toHaveBeenCalledExactlyOnceWith({ name: 'Alice' })
   expect(error).toHaveBeenCalledExactlyOnceWith({ reason: 'full' })
   expect(ordinary).toHaveBeenCalledExactlyOnceWith(42)
