@@ -16,8 +16,9 @@ use Arttecs\Murmur\Server\Log\RedisEventLog;
 use Arttecs\Murmur\Server\Log\ReplicaEventLog;
 use Arttecs\Murmur\Server\Presence\MemoryPresenceStore;
 use Arttecs\Murmur\Server\Presence\PresenceTracker;
+use Arttecs\Murmur\Server\Relay\ChannelSubscriptionRelay;
 use Arttecs\Murmur\Server\Relay\RedisSubscriptionRelay;
-use Arttecs\Murmur\Server\Relay\RedisWhisperFanout;
+use Arttecs\Murmur\Server\Relay\WhisperFanout;
 use Arttecs\Murmur\Server\Sse\Frame;
 use Closure;
 use LogicException;
@@ -168,8 +169,6 @@ class Server
 
     protected string $node;
 
-    protected ?RedisWhisperFanout $whisperFanout = null;
-
     /**
      * Create a server with an event log and optional server integrations.
      *
@@ -187,12 +186,10 @@ class Server
         protected ?SubscriptionRelay $relay = null,
         ?Closure $makePresenceStore = null,
         protected ?Closure $forwardPublish = null,
+        protected ?WhisperFanout $whisperFanout = null,
+        protected ?ChannelSubscriptionRelay $workerRelay = null,
     ) {
-        if ($config->clientEvents && $log instanceof ReplicaEventLog) {
-            throw new \InvalidArgumentException('MURMUR_CLIENT_EVENTS requires Redis fan-out when several Murmur workers run.');
-        }
-
-        if ($config->clientEvents && $relay !== null && ! $log instanceof RedisEventLog) {
+        if ($config->clientEvents && $relay !== null && ! $log instanceof RedisEventLog && ! ($log instanceof ReplicaEventLog && $whisperFanout !== null)) {
             throw new \InvalidArgumentException('MURMUR_CLIENT_EVENTS requires Redis fan-out when a subscription relay is configured.');
         }
 
@@ -277,7 +274,7 @@ class Server
                 $this->whisperFanout = $this->log->whisperFanout($this->config->relayPrefix);
             }
             $whisper = new WhisperHandler(
-                $this->config, $registry, $this->hub, $accepting, $this->metrics, $this->loop, $this->relay, $this->whisperFanout,
+                $this->config, $registry, $this->hub, $accepting, $this->metrics, $this->loop, $this->workerRelay ?? $this->relay, $this->whisperFanout,
             );
         }
         $change = $registry === null
@@ -383,7 +380,10 @@ class Server
 
         if ($change !== null && $this->relay !== null) {
             try {
-                $this->relay->listen($registry->node, $change->receive(...));
+                $this->relay->listen($registry->node, $this->relay === $this->workerRelay ? $change->receiveChannel(...) : $change->receive(...));
+                if ($this->workerRelay !== null && $this->workerRelay !== $this->relay) {
+                    $this->workerRelay->listen($registry->node, $change->receiveChannel(...));
+                }
                 if ($this->relay instanceof RedisSubscriptionRelay) {
                     $this->relay->listenForWhispers($registry->node, $this->config->whisperSendsPerMinute,
                         fn () => $this->metrics->increment('murmur_whispers_dropped_total', labels: ['reason' => 'budget']));
@@ -726,6 +726,7 @@ class Server
 
         try {
             $relay?->close();
+            $this->workerRelay?->close();
         } catch (Throwable $error) {
             ErrorReporter::report($error);
         }

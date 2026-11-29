@@ -29,7 +29,7 @@ class ChannelSubscriptionRelay implements SubscriptionRelay
     /** The currently registered node. */
     protected ?string $node = null;
 
-    /** The synchronous listener for the current node. */
+    /** The listener for the current node. */
     protected ?Closure $handler = null;
 
     /** Whether the relay has closed. */
@@ -104,6 +104,17 @@ class ChannelSubscriptionRelay implements SubscriptionRelay
             return;
         }
 
+        if ($reply instanceof PromiseInterface) {
+            $reply->then(fn (array $body) => $this->reply($response, $body))->catch(static fn () => null);
+
+            return;
+        }
+
+        $this->reply($response, $reply);
+    }
+
+    protected function reply(array $response, mixed $reply): void
+    {
         try {
             if (! is_array($reply) || $this->channel->send($response + ['body' => $reply])) {
                 return;

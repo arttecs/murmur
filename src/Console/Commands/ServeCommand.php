@@ -23,6 +23,7 @@ use Arttecs\Murmur\Server\Process\Supervisor;
 use Arttecs\Murmur\Server\Process\WorkerBus;
 use Arttecs\Murmur\Server\Process\WorkerProtocol;
 use Arttecs\Murmur\Server\Relay\ChannelSubscriptionRelay;
+use Arttecs\Murmur\Server\Relay\ChannelWhisperFanout;
 use Arttecs\Murmur\Server\Server;
 use Arttecs\Murmur\Server\ServerConfig;
 use Arttecs\Murmur\Worker\LifecycleConfig;
@@ -164,6 +165,7 @@ class ServeCommand extends Command
                 $worker?->launch();
                 $capacity = $index === null ? null : $this->option('internal-memory');
                 $bus = null;
+                $channelRelay = null;
                 if ($capacity === null) {
                     $control = $index === null ? null : Channel::inherited($loop);
                     $log = $this->makeLog();
@@ -174,7 +176,7 @@ class ServeCommand extends Command
                         throw new InvalidArgumentException('Invalid Murmur worker log capacity.');
                     }
                     $log = new ReplicaEventLog($size);
-                    $channelRelay = $config->liveSubscriptions && $relay === null ? new ChannelSubscriptionRelay($control, $loop) : null;
+                    $channelRelay = $config->liveSubscriptions && ($relay === null || $config->clientEvents) ? new ChannelSubscriptionRelay($control, $loop) : null;
                     $relay ??= $channelRelay;
                     $bus = new WorkerBus($control, $loop, $log, $channelRelay);
                 }
@@ -188,6 +190,8 @@ class ServeCommand extends Command
                     $relay,
                     makePresenceStore: $bus === null ? null : fn () => new WorkerPresenceStore($bus, $log, $config->presenceMaxMemberBytes, $config->presenceMaxMembers),
                     forwardPublish: $bus === null ? null : $bus->publish(...),
+                    whisperFanout: $bus !== null && $config->clientEvents ? new ChannelWhisperFanout($bus) : null,
+                    workerRelay: $channelRelay,
                 );
             } catch (InvalidArgumentException|RuntimeException $exception) {
                 $this->error($exception->getMessage());
@@ -336,12 +340,9 @@ class ServeCommand extends Command
         $sequencer = null;
         try {
             if ($log instanceof MemoryEventLog) {
-                if ($config->clientEvents) {
-                    throw new InvalidArgumentException('MURMUR_CLIENT_EVENTS requires Redis fan-out when several Murmur workers run.');
-                }
-
                 $sequencer = new Sequencer(new BatchLog($log->capacity()), $config->maxTopicsPerPublish, WorkerProtocol::frameLimit($config->maxPayloadBytes, $config->maxTopicsPerPublish, $config->maxTopicsPerConnection, $config->presenceMaxMemberBytes, $config->presenceMaxMembers, $config->maxWhisperBytes),
-                    maxMembers: $config->presence ? $config->presenceMaxMembers : 0, memberBytes: $config->presenceMaxMemberBytes);
+                    maxMembers: $config->presence ? $config->presenceMaxMembers : 0, memberBytes: $config->presenceMaxMemberBytes,
+                    whisperBytes: $config->clientEvents ? WorkerProtocol::whisperLimit($config->maxWhisperBytes, $config->presenceMaxMemberBytes) : 0);
             } else {
                 if ($config->liveSubscriptions && ! $hasRelay) {
                     throw new InvalidArgumentException('Several Murmur workers require a subscription relay when live subscriptions are enabled.');

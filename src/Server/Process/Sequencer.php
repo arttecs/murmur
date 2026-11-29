@@ -49,6 +49,7 @@ class Sequencer
         protected float $stallSeconds = self::STALL_SECONDS,
         int $maxMembers = 0,
         protected int $memberBytes = Member::DEFAULT_MAX_BYTES,
+        protected int $whisperBytes = 0,
     ) {
         $this->lastCheck = hrtime(true);
         $this->presence = $maxMembers > 0 ? new SequencedPresence($log, $maxMembers, $memberBytes) : null;
@@ -127,6 +128,8 @@ class Sequencer
             $output->ready();
         } elseif (! WorkerProtocol::token($request)) {
             return;
+        } elseif ($type === 'whisper_send') {
+            $this->receiveWhisper($worker, $request, $output, $message);
         } elseif ($type === 'presence_join' || $type === 'presence_leave') {
             $this->receivePresence($worker, $request, $output, $message);
         } elseif ($type === 'publish') {
@@ -161,6 +164,33 @@ class Sequencer
             if ($route !== null && $route[0] === $worker) {
                 $this->result($origin, $request, $route[1], is_array($message['body'] ?? null) ? $message['body'] : null, busy: ! is_array($message['body'] ?? null));
             }
+        }
+    }
+
+    /** Admit a whisper only if all other workers can accept it. */
+    protected function receiveWhisper(string $worker, string $request, WorkerOutput $output, array $message): void
+    {
+        $data = $message['data'] ?? null;
+        $deadline = $message['deadline'] ?? null;
+        if ($this->whisperBytes === 0 || ! is_string($data) || strlen($data) > $this->whisperBytes || ! is_int($deadline)
+            || ! WorkerProtocol::validWhisper($data)) {
+            ErrorReporter::report(new InvalidArgumentException('Invalid Murmur worker whisper request.'));
+
+            return;
+        }
+
+        $frame = Channel::encode(['type' => 'whisper', 'data' => $data]);
+        $accepted = $deadline > hrtime(true);
+        $destinations = $this->outputs;
+        unset($destinations[$worker]);
+        foreach ($destinations as $destination) {
+            $accepted = $accepted && $destination->canWhisper($frame);
+        }
+        if ($output->whisperResult($request, $accepted) && $accepted) {
+            foreach ($destinations as $destination) {
+                $destination->queueWhisper($frame);
+            }
+            $this->pump();
         }
     }
 

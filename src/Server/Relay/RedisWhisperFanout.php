@@ -10,7 +10,7 @@ use React\Promise\PromiseInterface;
  *
  * @internal
  */
-class RedisWhisperFanout extends RedisSubscriptionRelay
+class RedisWhisperFanout extends RedisSubscriptionRelay implements WhisperFanout
 {
     private Closure $deliver;
 
@@ -31,6 +31,11 @@ class RedisWhisperFanout extends RedisSubscriptionRelay
     public function broadcast(string $message, float $timeout): PromiseInterface
     {
         return $this->publishRaw($this->channel(''), $message, $timeout);
+    }
+
+    public function awaitsAdmission(): bool
+    {
+        return false;
     }
 
     /** Route every node to the shared fan-out channel. */
