@@ -99,11 +99,13 @@ export class SubscriptionSync {
   }
 
   /** Sends one ephemeral client event using the current stream credential. */
-  public async whisper(topic: string, event: string, data: unknown): Promise<boolean> {
-    if (!this.control) return false
+  public async whisper(topic: string, event: string, data: unknown, signal?: AbortSignal): Promise<boolean> {
+    if (!this.control || signal?.aborted) return false
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), Math.min(this.options.timeoutMs, 2 ** 31 - 1))
     const generation = this.generation
+    const abort = () => controller.abort()
+    signal?.addEventListener('abort', abort, { once: true })
     try {
       const url = this.controlUrl('whisper')
       const cancelled = new Promise<boolean>(resolve => {
@@ -125,6 +127,7 @@ export class SubscriptionSync {
       return false
     } finally {
       clearTimeout(timer)
+      signal?.removeEventListener('abort', abort)
     }
   }
 

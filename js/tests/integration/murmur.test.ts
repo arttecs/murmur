@@ -5,6 +5,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest
 import { MurmurConnector } from '../../src/echo'
 import { Murmur, type MurmurOptions } from '../../src/index'
 import { close, listen, publish, startMurmur, tokenFor } from './server'
+import { FakeLocks } from '../fake-locks'
 
 /** An observed stream request and response. */
 type Attempt = {
@@ -872,4 +873,54 @@ it.each([
     { active: true }, kind === 'presence' ? { member: 'alice' } : {},
   ), waitOptions)
   expect(self).not.toHaveBeenCalled()
+})
+
+it('shares one real stream, relays presence and whispers, and replays after takeover', async () => {
+  vi.stubGlobal('document', new EventTarget())
+  vi.stubGlobal('navigator', { locks: new FakeLocks() })
+  const topic = 'shared-news'
+  const sharedOptions = {
+    shareAcrossTabs: { key: 'integration' },
+    lifecycle: false as const,
+    authorizer: async (topics: string[]) => tokenFor(topics, 60, { id: 'shared-user' }),
+  }
+  const leader = client('fetch', sharedOptions)
+  const follower = client('fetch', sharedOptions)
+  const first = vi.fn()
+  const second = vi.fn()
+  const firstAttached = vi.fn()
+  const secondAttached = vi.fn()
+  leader.channel(topic).listen('.update', first).onAttached(firstAttached)
+  follower.channel(topic).listen('.update', second).onAttached(secondAttached)
+  await vi.waitFor(() => {
+    expect(firstAttached).toHaveBeenCalledOnce()
+    expect(secondAttached).toHaveBeenCalledOnce()
+    expect(leader.stats().sharing).toBe('leader')
+    expect(follower.stats().sharing).toBe('follower')
+  }, waitOptions)
+  const health = await fetch(murmur.address + '/health')
+  expect(await health.json()).toEqual({ status: 'ok', connections: 1 })
+  await publish(murmur.address, topic, 'update', 'both')
+  await publish(murmur.address, topic, 'update', 'follower', leader.socketId())
+  await vi.waitFor(() => expect(second.mock.calls).toEqual([['both'], ['follower']]), waitOptions)
+  expect(first.mock.calls).toEqual([['both']])
+
+  const here = vi.fn()
+  const from = follower.presence('shared-room').here(here)
+  await vi.waitFor(() => expect(here).toHaveBeenCalledExactlyOnceWith([{ id: 'shared-user' }]), waitOptions)
+  const other = client('fetch', { authorizer: async topics => tokenFor(topics, 60, { id: 'other' }) })
+  const whisper = vi.fn()
+  const ready = vi.fn()
+  other.presence('shared-room').listenForWhisper('typing', whisper).onAttached(ready)
+  await vi.waitFor(() => expect(ready).toHaveBeenCalledOnce(), waitOptions)
+  expect(await from.whisper('typing', { active: true })).toBe(true)
+  await vi.waitFor(() => expect(whisper).toHaveBeenCalledExactlyOnceWith({ active: true }, { member: 'shared-user' }), waitOptions)
+
+  leader.close()
+  const replayed = await publish(murmur.address, topic, 'update', 'during takeover')
+  await vi.waitFor(() => {
+    expect(follower.stats()).toMatchObject({ sharing: 'leader', lastEventId: replayed })
+    expect(second.mock.calls).toEqual([['both'], ['follower'], ['during takeover']])
+  }, waitOptions)
+  expect(here).toHaveBeenCalledOnce()
 })

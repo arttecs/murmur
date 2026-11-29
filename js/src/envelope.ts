@@ -4,6 +4,7 @@ export interface Envelope {
   topic: string
   /** The event payload. */
   data: unknown
+  exceptTab?: string
   whisper?: true
   member?: string
 }
@@ -24,6 +25,9 @@ export function parseEnvelope(raw: string): Envelope | undefined {
     return undefined
   }
   const event: Envelope = { topic: envelope.topic, data: envelope.data }
+  if ('except_tab' in envelope && typeof envelope.except_tab === 'string' && /^[a-f0-9]{16}$/.test(envelope.except_tab)) {
+    event.exceptTab = envelope.except_tab
+  }
   if ('whisper' in envelope && envelope.whisper === true) {
     event.whisper = true
     if ('member' in envelope && typeof envelope.member === 'string') event.member = envelope.member
