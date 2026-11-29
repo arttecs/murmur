@@ -14,7 +14,7 @@ use SplQueue;
 class WorkerOutput
 {
     /** Maximum queued relay messages, including reserved space for results. */
-    protected const RELAY_LIMIT = 128;
+    protected const RELAY_LIMIT = 4096;
 
     /** Maximum queued relay bytes, with room for one larger legal frame. */
     protected const RELAY_BYTES = 2_097_152;
@@ -25,8 +25,11 @@ class WorkerOutput
     /** Maximum queued publish acknowledgements per worker. */
     protected const MARKER_LIMIT = 1024;
 
-    /** Relay messages served before the event log. */
+    /** Relay calls and results awaiting a write. */
     protected SplQueue $relays;
+
+    /** Whether a relay frame was last selected. */
+    protected bool $servedRelay = false;
 
     /** The newest barrier, which supersedes any older expired barrier. */
     protected ?array $barrier = null;
@@ -52,6 +55,9 @@ class WorkerOutput
     /** Time at which the writer last crossed its high-water mark. */
     protected ?int $blockedAt = null;
 
+    /** First time the current stall was observed after readiness. */
+    protected ?int $stallStartedAt = null;
+
     /** Start streaming and continue whenever the pipe drains. */
     public function __construct(
         protected Channel $channel,
@@ -62,7 +68,7 @@ class WorkerOutput
         $this->publishes = new SplQueue;
         $this->rejections = new SplQueue;
         $channel->onDrain(function (): void {
-            $this->blockedAt = null;
+            $this->blockedAt = $this->stallStartedAt = null;
             $this->pump();
         });
         $this->pump();
@@ -119,6 +125,7 @@ class WorkerOutput
     public function ready(): void
     {
         $this->ready = true;
+        $this->stallStartedAt = null;
         $this->rearmProgress(hrtime(true));
     }
 
@@ -126,6 +133,7 @@ class WorkerOutput
     public function rearmProgress(int $now): void
     {
         if ($this->blockedAt !== null) {
+            $this->stallStartedAt ??= $now;
             $this->blockedAt = $now;
         }
     }
@@ -133,7 +141,8 @@ class WorkerOutput
     /** Replace a worker whose writer has stopped draining. */
     public function checkProgress(int $now, float $timeout): void
     {
-        if ($this->ready && $this->blockedAt !== null && $now - $this->blockedAt >= $timeout * 1e9) {
+        if ($this->ready && $this->blockedAt !== null && ($now - $this->blockedAt >= $timeout * 1e9
+            || $now - $this->stallStartedAt >= $timeout * 2e9)) {
             ($this->kill)('worker channel stopped making progress');
             $this->channel->close();
         }
@@ -144,7 +153,7 @@ class WorkerOutput
     {
         while ($this->blockedAt === null && $this->channel->writable() && ($frame = $this->nextFrame()) !== null) {
             if (! $this->channel->write($frame)) {
-                $this->blockedAt = hrtime(true);
+                $this->blockedAt = $this->stallStartedAt = hrtime(true);
             }
         }
     }
@@ -152,13 +161,28 @@ class WorkerOutput
     /** Pick the next control message, reset, or batch for this worker. */
     protected function nextFrame(): ?string
     {
+        if ($this->servedRelay && ($frame = $this->nextLogFrame()) !== null) {
+            $this->servedRelay = false;
+
+            return $frame;
+        }
+
         if (! $this->relays->isEmpty()) {
+            $this->servedRelay = true;
             $frame = $this->relays->dequeue();
             $this->relayBytes -= strlen($frame);
 
             return $frame;
         }
 
+        $this->servedRelay = false;
+
+        return $this->nextLogFrame();
+    }
+
+    /** Pick a publish response, synchronization marker, or event batch. */
+    protected function nextLogFrame(): ?string
+    {
         if (! $this->rejections->isEmpty()) {
             return $this->rejections->dequeue();
         }

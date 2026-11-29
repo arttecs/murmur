@@ -612,7 +612,7 @@ it('replays retained and recovery publishes on a backpressured replacement witho
     $indexFile = $this->directory.'/index-2';
     $oldPid = (int) file_get_contents($indexFile);
     $stopFile = $this->directory.'/stop-before-bootstrap';
-    touch($stopFile);
+    file_put_contents($stopFile, '');
     posix_kill($oldPid, SIGKILL);
     waitForServeWorkers(fn () => (int) file_get_contents($indexFile) !== $oldPid && ! file_exists($stopFile), $this->supervisor);
     $newPid = (int) file_get_contents($indexFile);
@@ -642,7 +642,7 @@ it('replays retained and recovery publishes on a backpressured replacement witho
 it('delivers a maximum-size UTF-8 publish to every worker and shares large batch data during replay', function () {
     fclose($this->listener);
     [$this->supervisor, $second] = startMemoryServeWorkers($this->directory, $this->port, [
-        'MURMUR_TEST_WORKER_MEMORY' => '128M',
+        'MURMUR_TEST_SAMPLE_MEMORY' => '1',
         'MURMUR_HEARTBEAT' => '60',
     ]);
     waitForServeWorkers(fn () => str_contains($this->supervisor->getOutput(), '(2 workers)'), $this->supervisor);
@@ -666,6 +666,10 @@ it('delivers a maximum-size UTF-8 publish to every worker and shares large batch
 
     $indexFile = $this->directory.'/index-2';
     $oldPid = (int) file_get_contents($indexFile);
+    $memoryFile = $this->directory.'/memory-'.$oldPid;
+    file_put_contents($memoryFile.'-before', '');
+    waitForServeWorkers(fn () => is_file($memoryFile.'-before-result'), $this->supervisor);
+    $before = (int) file_get_contents($memoryFile.'-before-result');
     $replay = [];
     foreach (range(1, 4) as $index) {
         $response = await(publishToServeWorker($this->port, [
@@ -675,6 +679,12 @@ it('delivers a maximum-size UTF-8 publish to every worker and shares large batch
         $replay[] = json_decode((string) $response->getBody(), true)['ids'][0];
     }
 
+    file_put_contents($memoryFile.'-after', '');
+    waitForServeWorkers(fn () => is_file($memoryFile.'-after-result'), $this->supervisor);
+    $after = (int) file_get_contents($memoryFile.'-after-result');
+    expect($before)->toBeGreaterThan(0)
+        ->and($after)->toBeGreaterThan(0)
+        ->and($after - $before)->toBeLessThan(24 * 1024 * 1024);
     expect((int) file_get_contents($indexFile))->toBe($oldPid)
         ->and($this->supervisor->getOutput())->not->toContain('Restarting');
     posix_kill($oldPid, SIGKILL);
@@ -769,17 +779,17 @@ it('fails oversized and interrupted relay calls and serves workers during superv
     ], shortDeadlines: true);
     waitForServeWorkers(fn () => str_contains($this->supervisor->getOutput(), 'Both workers ready'), $this->supervisor);
 
-    touch($this->directory.'/oversize');
+    file_put_contents($this->directory.'/oversize', '');
     waitForServeWorkers(fn () => is_file($this->directory.'/oversize-result'), $this->supervisor);
     expect(file_get_contents($this->directory.'/oversize-result'))->toBe('null');
     $origin = (int) file_get_contents($this->directory.'/index-1');
     expect(serveWorkerAlive($origin))->toBeTrue();
 
-    touch($this->directory.'/oversize-reply');
+    file_put_contents($this->directory.'/oversize-reply', '');
     waitForServeWorkers(fn () => is_file($this->directory.'/oversize-reply-result'), $this->supervisor);
     expect(file_get_contents($this->directory.'/oversize-reply-result'))->toBe('null');
 
-    touch($this->directory.'/hold');
+    file_put_contents($this->directory.'/hold', '');
     waitForServeWorkers(fn () => is_file($this->directory.'/call-arrived'), $this->supervisor);
     $indexFile = $this->directory.'/index-2';
     $target = (int) file_get_contents($indexFile);
@@ -849,7 +859,7 @@ it('relays a burst beyond the old admission limit and still reaches the live nod
     fclose($this->listener);
     [$this->supervisor, $second] = startMemoryServeWorkers($this->directory, $this->port);
     $controls = [];
-    for ($index = 0; $index < 60; $index++) {
+    for ($index = 0; $index < 400; $index++) {
         streamFromServeWorker($this->port)->start(onConnected: function (array $frame) use (&$controls): void {
             $controls[] = json_decode($frame['data'], true)['control'];
         });
@@ -861,7 +871,7 @@ it('relays a burst beyond the old admission limit and still reaches the live nod
     ], json_encode(['rev' => $rev, 'topics' => ['updates']], JSON_THROW_ON_ERROR));
 
     $responses = await(all(array_map(fn (string $control) => $change($control, 1), $controls)));
-    expect(array_map(fn ($response) => $response->getStatusCode(), $responses))->toBe(array_fill(0, 60, 200))
+    expect(array_map(fn ($response) => $response->getStatusCode(), $responses))->toBe(array_fill(0, 400, 200))
         ->and(await($change($controls[0], 2))->getStatusCode())->toBe(200);
 })->skip(! extension_loaded('pcntl') || ! extension_loaded('posix'));
 
