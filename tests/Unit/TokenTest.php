@@ -127,3 +127,13 @@ it('rejects excessive nesting in presence member information', function () {
     expect(fn () => $issue->issue(['presence-room'], 60, ['id' => 'member', 'info' => $info]))
         ->toThrow(InvalidArgumentException::class);
 });
+
+it('rejects an externally signed presence claim over the depth limit', function () {
+    $secret = str_repeat('k', 64);
+    $info = json_decode(str_repeat('[', 40).'"leaf"'.str_repeat(']', 40), flags: JSON_THROW_ON_ERROR);
+    $token = JWT::encode([
+        'topics' => ['presence-room'], 'exp' => time() + 60,
+        'member' => ['id' => 'member', 'info' => $info],
+    ], $secret, 'HS256');
+    expect(fn () => (new TokenVerifier($secret))->verify($token))->toThrow(InvalidToken::class);
+});
