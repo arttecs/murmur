@@ -167,11 +167,11 @@ class WhisperHandler
 
         return timeout(resolve(null)->then(fn () => $this->relay->send($node, $request, $deadline)), $deadline + 0.01, $this->loop)
             ->then(function (?array $reply) use ($request, &$late): ChangeResult {
-                if ($reply === null && $late) {
+                $channelUnavailable = $this->relay instanceof ChannelSubscriptionRelay && $reply === ChannelSubscriptionRelay::WHISPER_UNAVAILABLE;
+                if (($reply === null || $channelUnavailable) && $late) {
                     $this->metrics->increment('murmur_relay_timeouts_total');
                 }
-                if (($this->relay instanceof RedisSubscriptionRelay && $reply === RedisSubscriptionRelay::WHISPER_UNAVAILABLE)
-                    || ($this->relay instanceof ChannelSubscriptionRelay && $reply === ChannelSubscriptionRelay::WHISPER_UNAVAILABLE)) {
+                if ($channelUnavailable || ($this->relay instanceof RedisSubscriptionRelay && $reply === RedisSubscriptionRelay::WHISPER_UNAVAILABLE)) {
                     return new ChangeResult(503);
                 }
                 $verified = $reply === null ? null : $this->envelope->verifyReply($request, $reply);
