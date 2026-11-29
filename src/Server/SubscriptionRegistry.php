@@ -141,9 +141,11 @@ class SubscriptionRegistry
         $mismatched = [];
         $coverage = static::mergeCoverage($stream['coverage'], $grants, $now, $this->config->presenceMaxMemberBytes, $stream['topics'], $mismatched);
         $requested = array_values(array_unique($topics));
+        $mismatched = array_intersect($requested, $mismatched);
+        $coverage = array_diff_key($coverage, array_fill_keys($mismatched, true));
         [$topics, $denied, $expiresAt] = static::partition($requested, $coverage, $this->hub->supportsPresence());
 
-        if ($topics === []) {
+        if ($topics === [] && $mismatched === []) {
             return new ChangeResult(422, ['error' => 'invalid_token']);
         }
 
@@ -151,7 +153,6 @@ class SubscriptionRegistry
         $expiresAt = SubscriptionExpiry::deadline($expiresAt, $now);
         $expiry = $stream['expiry'];
         $this->streams[$handle] = compact('connection', 'topics', 'coverage', 'rev', 'expiry');
-        $this->hub->attach($connection, $topics, array_column($coverage, 'member', 'topic'));
         $expiry->schedule($expiresAt);
 
         $position = $this->hub->position();
@@ -162,10 +163,15 @@ class SubscriptionRegistry
             }
         }
 
+        $this->hub->attach($connection, $topics, array_column($coverage, 'member', 'topic'));
+        if ($connection->isClosed()) {
+            return new ChangeResult(404, ['error' => 'connection_not_found']);
+        }
+
         return new ChangeResult(200, [
             'rev' => $rev,
             'topics' => $topics,
-            'denied' => array_values(array_intersect($requested, array_unique([...$denied, ...$mismatched]))),
+            'denied' => $denied,
             'expires_at' => $expiresAt,
             'position' => $position === null ? null : (string) $position,
         ]);

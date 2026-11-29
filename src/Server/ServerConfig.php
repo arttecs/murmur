@@ -130,7 +130,13 @@ readonly class ServerConfig
         }
 
         if ($presence && $presenceMaxMemberBytes > PresenceFrames::chunkBytes($maxBufferBytes) - PresenceFrames::OVERHEAD) {
-            throw new InvalidArgumentException('MURMUR_MAX_BUFFER_BYTES must fit one MURMUR_PRESENCE_MAX_MEMBER_BYTES (presenceMaxMemberBytes) member plus framing in a presence chunk. Set MURMUR_PRESENCE=false to disable presence.');
+            $minimum = ($presenceMaxMemberBytes + PresenceFrames::OVERHEAD) * 8;
+            throw new InvalidArgumentException("MURMUR_MAX_BUFFER_BYTES must be at least {$minimum} for MURMUR_PRESENCE_MAX_MEMBER_BYTES (presenceMaxMemberBytes) plus framing, and one member plus framing must fit the 65536-byte chunk cap. Set MURMUR_PRESENCE=false to disable presence.");
+        }
+
+        if ($presence && $maxPayloadBytes < PresenceFrames::joinedPayloadBytes($presenceMaxMemberBytes)) {
+            $minimum = PresenceFrames::joinedPayloadBytes($presenceMaxMemberBytes);
+            throw new InvalidArgumentException("MURMUR_MAX_PAYLOAD_BYTES must be at least {$minimum} to fit MURMUR_PRESENCE_MAX_MEMBER_BYTES and the presence event envelope.");
         }
 
         if (! is_finite($presenceLeaveGraceSeconds) || $presenceLeaveGraceSeconds < 0 || $presenceLeaveGraceSeconds > 3600) {

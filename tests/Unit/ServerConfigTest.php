@@ -1,7 +1,10 @@
 <?php
 
+use Arttecs\Murmur\Server\Auth\Member;
+use Arttecs\Murmur\Server\Event;
 use Arttecs\Murmur\Server\Http\Origin;
 use Arttecs\Murmur\Server\ServerConfig;
+use Arttecs\Murmur\Server\Sse\Frame;
 
 it('rejects an invalid server setting and names it in the error', function (string $setting, int|float $value) {
     expect(fn () => new ServerConfig('test-secret-with-at-least-32-bytes', ...[$setting => $value]))
@@ -103,4 +106,21 @@ it('rejects invalid live subscription limits', function (array $settings) {
 it('starts with default presence limits and a 64 KiB buffer', function () {
     expect(new ServerConfig(str_repeat('k', 32), maxBufferBytes: 65536))->presence->toBeTrue();
     expect(new ServerConfig(str_repeat('k', 32), maxBufferBytes: 65536, presenceMaxMembers: 1000))->presenceMaxMembers->toBe(1000);
+});
+
+it('requires the full maximal presence event to fit the payload limit', function () {
+    $topic = 'presence-'.str_repeat('"', 191);
+    $member = new Member('member', str_repeat('x', 100));
+    $claim = $member->claim();
+    $frame = Frame::event(new Event($topic, 'murmur.presence.joined', $claim));
+    $limit = strlen(trim(explode('data: ', $frame, 2)[1]));
+    $memberBytes = strlen(json_encode($claim, JSON_THROW_ON_ERROR));
+    expect(fn () => new ServerConfig(str_repeat('k', 32), maxPayloadBytes: $limit - 1, presenceMaxMemberBytes: $memberBytes))
+        ->toThrow(InvalidArgumentException::class, 'MURMUR_MAX_PAYLOAD_BYTES');
+    expect(new ServerConfig(str_repeat('k', 32), maxPayloadBytes: $limit, presenceMaxMemberBytes: $memberBytes)->maxPayloadBytes)->toBe($limit);
+});
+
+it('reports the minimum buffer required by configured presence chunks', function () {
+    expect(fn () => new ServerConfig(str_repeat('k', 32), maxBufferBytes: 1024))
+        ->toThrow(InvalidArgumentException::class, '22528');
 });

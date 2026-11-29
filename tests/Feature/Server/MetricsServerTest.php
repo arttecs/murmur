@@ -201,7 +201,7 @@ it('counts slow consumers only when their output or pending replay queue exceeds
 })->with(['live backpressure' => [false], 'held queue' => [true]]);
 
 it('counts publish responses by status and only accepted publishes reach the hub', function () {
-    $h = ServerHarness::start(['maxPayloadBytes' => 64]);
+    $h = ServerHarness::start(['maxPayloadBytes' => 64, 'presence' => false]);
     expect($h->publish('news', 'accepted')->getStatusCode())->toBe(202);
     expect($h->rawPublish('{"topics":["news","updates"],"event":"accepted"}')->getStatusCode())->toBe(202);
     expect($h->rawPublish('{}', signature: 'bad')->getStatusCode())->toBe(401);

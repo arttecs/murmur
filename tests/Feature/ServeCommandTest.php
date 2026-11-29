@@ -517,3 +517,10 @@ it('rejects an invalid MURMUR_PRESENCE environment value before serving', functi
     expect($process->getExitCode())->toBe(1);
     expect($process->getOutput().$process->getErrorOutput())->toContain('MURMUR_PRESENCE');
 });
+
+it('refuses an undersized presence event payload limit on either driver', function (string $driver) {
+    config(['murmur.driver' => $driver, 'murmur.server.max_payload_bytes' => 1024]);
+    $this->artisan('murmur:serve')
+        ->expectsOutputToContain('MURMUR_MAX_PAYLOAD_BYTES must be at least 2459 to fit MURMUR_PRESENCE_MAX_MEMBER_BYTES')
+        ->assertExitCode(1);
+})->with(['http', 'redis']);
