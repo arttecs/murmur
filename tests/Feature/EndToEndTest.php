@@ -18,7 +18,7 @@ it('delivers a signed publish to a subscriber of a Laravel-issued stream URL', f
 });
 
 it('reports an oversized publish as a publish failure', function () {
-    $h = ServerHarness::start(['maxPayloadBytes' => 64]);
+    $h = ServerHarness::start(['maxPayloadBytes' => 64, 'presence' => false]);
     $process = runPublishProcess([
         __DIR__.'/../Support/publish-oversized.php',
         $h->url(''),
