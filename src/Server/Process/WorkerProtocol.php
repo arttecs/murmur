@@ -56,7 +56,7 @@ class WorkerProtocol
 
         if (! is_array($topics) || ! array_is_list($topics) || $topics === [] || count($topics) > $maxTopics
             || ! is_string($name) || ! Event::isPublishableName($name) || ! is_string($message['data'] ?? null)
-            || ($except !== null && (! is_string($except) || ! ConnectionId::isValid($except)))) {
+            || ($except !== null && (! is_string($except) || ConnectionId::parseSocketId($except) === null))) {
             return false;
         }
 

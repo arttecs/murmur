@@ -1034,3 +1034,42 @@ it('delivers whispers across Redis workers sharing a listening port', function (
         }
     }
 })->skip(PHP_OS_FAMILY !== 'Linux' || ! extension_loaded('pcntl') || ! extension_loaded('posix'));
+
+it('delivers a tab-excluded publish live and on replay across HTTP workers', function () {
+    fclose($this->listener);
+    [$this->supervisor, $second] = startMemoryServeWorkers($this->directory, $this->port);
+    $base = str_repeat('a', 32);
+    $tab = '0123456789abcdef';
+    $matching = "http://127.0.0.1:{$second}/sse?topics=news&connection={$base}";
+    $other = "http://127.0.0.1:{$this->port}/sse?topics=news";
+    $readers = [SseReader::open($matching), SseReader::open($other)];
+    foreach ($readers as $reader) {
+        $reader->start(onConnected: function (array $frame): void {
+            expect(json_decode($frame['data'], true)['capabilities'])->toContain('tab-exclusion');
+        });
+    }
+    $anchor = await(publishToServeWorker($this->port, ['topic' => 'news', 'event' => 'anchor']));
+    expect($anchor->getStatusCode())->toBe(202);
+    $after = json_decode((string) $anchor->getBody(), true)['id'];
+    $response = await(publishToServeWorker($this->port, [
+        'topics' => ['news'], 'event' => 'updated', 'data' => 42, 'except' => $base.'.'.$tab,
+    ]));
+    expect($response->getStatusCode())->toBe(202);
+    $id = json_decode((string) $response->getBody(), true)['ids'][0];
+    foreach ($readers as $index => $reader) {
+        expect($reader->next()['id'])->toBe($after);
+        $frame = $reader->next();
+        expect($frame['id'])->toBe($id)
+            ->and(json_decode($frame['data'], true))->toBe(['topic' => 'news', 'data' => 42] + ($index === 0 ? ['except_tab' => $tab] : []));
+        $reader->close();
+    }
+    foreach ([$matching, $other] as $index => $url) {
+        $reader = SseReader::open($url, ['Last-Event-ID' => $after]);
+        $reader->start(replaying: true);
+        $frame = $reader->next();
+        expect($frame['id'])->toBe($id)
+            ->and(json_decode($frame['data'], true))->toBe(['topic' => 'news', 'data' => 42] + ($index === 0 ? ['except_tab' => $tab] : []));
+        $reader->attached();
+        $reader->close();
+    }
+});
