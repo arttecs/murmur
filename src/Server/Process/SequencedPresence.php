@@ -14,7 +14,11 @@ class SequencedPresence
     /** Distinct member data and reference counts grouped by topic. */
     protected array $members = [];
 
-    /** Departed workers whose entries still count until released. */
+    /**
+     * Entry keys of departed workers, which still count until released.
+     *
+     * @var array<string, list<string>>
+     */
     protected array $departed = [];
 
     /** Configure the per-topic membership limit. */
@@ -60,7 +64,7 @@ class SequencedPresence
     public function clear(string $worker): void
     {
         if (isset($this->entries[$worker])) {
-            $this->departed[$worker] = true;
+            $this->departed[$worker] = array_reverse(array_keys($this->entries[$worker]));
         }
     }
 
@@ -68,8 +72,8 @@ class SequencedPresence
     public function release(int $budget): void
     {
         while ($budget-- > 0 && ($worker = array_key_first($this->departed)) !== null) {
-            $this->remove($worker, array_key_first($this->entries[$worker]));
-            if (! isset($this->entries[$worker])) {
+            $this->remove($worker, (string) array_pop($this->departed[$worker]));
+            if ($this->departed[$worker] === []) {
                 unset($this->departed[$worker]);
             }
         }
