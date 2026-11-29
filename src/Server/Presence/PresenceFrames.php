@@ -2,7 +2,6 @@
 
 namespace Arttecs\Murmur\Server\Presence;
 
-use Generator;
 use RuntimeException;
 
 /** @internal */
@@ -23,14 +22,21 @@ class PresenceFrames
         return min(65536, intdiv($buffer, 8));
     }
 
-    /** Yield complete frames and indicate whether each ends the snapshot. */
-    public static function snapshot(string $topic, PresenceSnapshot $snapshot, int $limit): Generator
+    /** Bound the joined event JSON using the 200-byte presence topic with maximal escaping. */
+    public static function joinedPayloadBytes(int $memberBytes): int
+    {
+        return $memberBytes + strlen('{"topic":"","data":}') + strlen('presence-') + 2 * (200 - strlen('presence-'));
+    }
+
+    /** Encode complete frames once for connections sharing the snapshot. */
+    public static function snapshot(string $topic, PresenceSnapshot $snapshot, int $limit): PresenceChunks
     {
         $prefix = 'event: murmur.presence.members'."\ndata: ".json_encode([
             'topic' => $topic,
             'position' => $snapshot->position === null ? null : (string) $snapshot->position,
         ], JSON_THROW_ON_ERROR);
         $prefix = substr($prefix, 0, -1).',"members":[';
+        $frames = [];
         $part = 0;
         $members = '';
 
@@ -40,13 +46,15 @@ class PresenceFrames
                 throw new RuntimeException('A stored presence member exceeds the snapshot chunk limit.');
             }
             if ($members !== '' && strlen($prefix) + strlen($members) + strlen($encoded) + 51 > $limit) {
-                yield [$prefix.$members.'],"part":'.$part.',"more":true}'."\n\n", false];
+                $frames[] = $prefix.$members.'],"part":'.$part.',"more":true}'."\n\n";
                 $part++;
                 $members = '';
             }
             $members .= ($members === '' ? '' : ',').$encoded;
         }
 
-        yield [$prefix.$members.'],"part":'.$part.'}'."\n\n", true];
+        $frames[] = $prefix.$members.'],"part":'.$part.'}'."\n\n";
+
+        return new PresenceChunks($frames);
     }
 }

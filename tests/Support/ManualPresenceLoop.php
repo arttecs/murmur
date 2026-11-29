@@ -47,9 +47,13 @@ class ManualPresenceLoop extends EarlyTimerLoop
         return ($this->pending[array_key_first($this->pending)] ?? null)?->getInterval();
     }
 
-    public function fire(): void
+    public function fire(?float $delay = null): void
     {
-        $key = array_key_first($this->pending);
+        $pending = $delay === null ? $this->pending : array_filter(
+            $this->pending,
+            fn (TimerInterface $timer): bool => $timer->getInterval() === $delay,
+        );
+        $key = array_key_first($pending);
         $timer = $this->pending[$key];
         unset($this->pending[$key]);
         ($timer->getCallback())($timer);

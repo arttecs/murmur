@@ -10,6 +10,7 @@ use React\EventLoop\LoopInterface;
 use React\EventLoop\TimerInterface;
 use React\Promise\PromiseInterface;
 use Throwable;
+use WeakReference;
 
 use function React\Promise\resolve;
 
@@ -20,7 +21,14 @@ use function React\Promise\resolve;
  */
 class PresenceTracker
 {
+    private const STALE_RETRIES = 3;
+
+    private const ENCODED_CACHE_SIZE = 256;
+
     private array $entries = [];
+
+    /** @var array<string, WeakReference<PresenceChunks>> */
+    private array $encoded = [];
 
     private ?TimerInterface $heartbeat = null;
 
@@ -69,9 +77,9 @@ class PresenceTracker
                 if (! $state->wanted && $state->replacement === null) {
                     if ($state->member->id !== $members[$topic]->id) {
                         $state->replacement = $members[$topic];
-                        $state->due = true;
-                        $this->cancel($state);
-                        $this->run($state);
+                        if ($state->due && $state->timer === null) {
+                            $this->run($state);
+                        }
 
                         continue;
                     }
@@ -186,7 +194,7 @@ class PresenceTracker
             foreach ($topics as $state) {
                 if ($state->wanted) {
                     $state->refresh = true;
-                    $state->series++;
+                    $state->connection->discardPresence($state->topic);
                     $this->run($state);
                 }
             }
@@ -197,7 +205,7 @@ class PresenceTracker
     {
         $state = new PresenceEntry($connection, $topic, $this->node.'.'.$connection->handle, $member);
         $this->entries[spl_object_id($connection)][$topic] = $state;
-        $this->run($state);
+        $connection->whenAttached(fn () => $this->run($state));
     }
 
     private function drop(PresenceEntry $state): void
@@ -208,7 +216,6 @@ class PresenceTracker
 
         $state->wanted = false;
         $state->failure = null;
-        $state->series++;
         $state->connection->discardPresence($state->topic);
         $state->refresh = false;
         $this->cancel($state);
@@ -259,18 +266,19 @@ class PresenceTracker
             return;
         }
 
-        if (! $state->refresh || $state->timer !== null) {
+        if (! $state->refresh || $state->timer !== null || ! $state->connection->isAttached()) {
             return;
         }
 
         $state->refresh = false;
-        $state->series++;
         $state->busy = true;
-        $join = function () use ($state): PromiseInterface {
+        $start = null;
+        $join = function () use ($state, &$start): PromiseInterface {
             if ($this->closed || $state->forgotten || ! $state->wanted) {
                 return resolve(PresenceFailure::Full);
             }
 
+            $start = $state->connection->deliveryPosition();
             $state->connection->samplePresence($state->topic);
 
             return $this->store->join($state->topic, $state->entry, $state->member);
@@ -279,13 +287,25 @@ class PresenceTracker
             ? $this->check()->then($join)
             : $join();
 
-        $operation->then(function (PresenceSnapshot|PresenceFailure $result) use ($state): void {
+        $operation->then(function (PresenceSnapshot|PresenceFailure $result) use ($state, &$start): void {
             if ($result instanceof PresenceSnapshot) {
                 if (! $state->joined && ! $state->forgotten) {
                     $this->metrics->increment('murmur_presence_joins_total');
                 }
                 $state->joined = true;
                 if ($state->wanted && ! $state->forgotten && ! $state->refresh) {
+                    if ($start !== null && ($result->position === null || $result->position->compare($start) < 0)) {
+                        if (++$state->staleSnapshots <= self::STALE_RETRIES) {
+                            $state->refresh = true;
+                        } else {
+                            $state->staleSnapshots = 0;
+                            $this->retry($state);
+                        }
+
+                        return;
+                    }
+
+                    $state->staleSnapshots = 0;
                     $this->snapshot($state, $result);
                 }
             } elseif ($state->wanted && ! $state->forgotten && ! $state->refresh) {
@@ -307,13 +327,18 @@ class PresenceTracker
     private function snapshot(PresenceEntry $state, PresenceSnapshot $result): void
     {
         $connection = $state->connection;
-        $frames = PresenceFrames::snapshot($state->topic, $result, $connection->presenceChunkBytes());
-        $series = ++$state->series;
-        $connection->queuePresence($state->topic, function () use ($state, $connection, $frames, $series): bool {
-            if (! $state->wanted || $state->forgotten || $state->series !== $series) {
-                return true;
-            }
+        try {
+            $chunks = $this->encode($state->topic, $result, $connection->presenceChunkBytes());
+        } catch (Throwable $error) {
+            ErrorReporter::report($error);
+            $this->failed($state, 'unavailable');
+            $this->retry($state);
 
+            return;
+        }
+
+        $index = 0;
+        $connection->queuePresence($state->topic, function () use ($state, $connection, $chunks, &$index): bool {
             if ($connection->presenceCount($state->topic) > PresenceFrames::SNAPSHOT_TAIL) {
                 $this->metrics->increment('murmur_presence_failures_total', labels: ['reason' => 'churn']);
                 $connection->forgetPresence($state->topic);
@@ -322,20 +347,11 @@ class PresenceTracker
                 return true;
             }
 
-            try {
-                [$frame, $last] = $frames->current();
-                $connection->sendImmediately($frame);
-                if (! $last) {
-                    $frames->next();
-
-                    return false;
-                }
-            } catch (Throwable $error) {
-                ErrorReporter::report($error);
-                $this->failed($state, 'unavailable');
-                $this->retry($state);
-
+            if (! $connection->writePresenceChunk($state->topic, $chunks->frames[$index++])) {
                 return true;
+            }
+            if ($index < count($chunks->frames)) {
+                return false;
             }
 
             $state->failure = null;
@@ -343,7 +359,25 @@ class PresenceTracker
             $connection->forgetPresence($state->topic);
 
             return true;
-        });
+        }, $chunks->bytes);
+    }
+
+    private function encode(string $topic, PresenceSnapshot $result, int $limit): PresenceChunks
+    {
+        $position = $result->position === null ? hash('sha256', serialize($result->members)) : (string) $result->position;
+        $key = $limit.':'.$position.':'.$topic;
+        $cached = ($this->encoded[$key] ?? null)?->get();
+        if ($cached !== null) {
+            return $cached;
+        }
+
+        $chunks = PresenceFrames::snapshot($topic, $result, $limit);
+        if (count($this->encoded) >= self::ENCODED_CACHE_SIZE) {
+            array_shift($this->encoded);
+        }
+        $this->encoded[$key] = WeakReference::create($chunks);
+
+        return $chunks;
     }
 
     private function failed(PresenceEntry $state, string $reason): void
@@ -353,19 +387,14 @@ class PresenceTracker
             return;
         }
 
-        $state->failure = $reason;
-        $this->frame($state, 'failed', ['reason' => $reason]);
-    }
-
-    private function frame(PresenceEntry $state, string $type, array $data): void
-    {
-        $state->connection->queuePresence($state->topic, function () use ($state, $type, $data): bool {
-            if ($state->wanted && ! $state->forgotten) {
-                $state->connection->sendImmediately('event: murmur.presence.'.$type."\ndata: ".json_encode(['topic' => $state->topic] + $data, JSON_THROW_ON_ERROR)."\n\n");
+        $frame = "event: murmur.presence.failed\ndata: ".json_encode(['topic' => $state->topic, 'reason' => $reason], JSON_THROW_ON_ERROR)."\n\n";
+        $state->connection->queuePresence($state->topic, function () use ($state, $frame, $reason): bool {
+            if ($state->connection->writePresenceChunk($state->topic, $frame)) {
+                $state->failure = $reason;
             }
 
             return true;
-        });
+        }, strlen($frame));
     }
 
     private function retry(PresenceEntry $state): void

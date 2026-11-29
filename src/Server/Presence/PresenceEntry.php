@@ -15,7 +15,7 @@ class PresenceEntry
 
     public ?string $failure = null;
 
-    public int $series = 0;
+    public int $staleSnapshots = 0;
 
     public bool $busy = false;
 

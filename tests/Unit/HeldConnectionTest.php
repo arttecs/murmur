@@ -10,6 +10,7 @@ use Arttecs\Murmur\Server\Presence\MemoryPresenceStore;
 use Arttecs\Murmur\Server\Presence\PresenceTracker;
 use Arttecs\Murmur\Server\Replay;
 use Arttecs\Murmur\Server\Sse\Frame;
+use Arttecs\Murmur\Tests\Support\ManualPresenceLoop;
 use React\EventLoop\Loop;
 use React\Stream\ThroughStream;
 
@@ -298,3 +299,48 @@ it('writes a gap queued during replay before its replacement snapshot', function
     $connection->release();
     expect($this->frames)->toBe([Frame::attached(null), Frame::gap(), "event: murmur.presence.members\ndata: {}\n\n"]);
 });
+
+it('closes a snapshot queue that stops making progress and renews the deadline on chunk writes', function (bool $progress) {
+    $loop = new ManualPresenceLoop(Loop::get());
+    $connection = new class($this->stream, 65536, loop: $loop) extends HeldConnection
+    {
+        public function sendImmediately(string $frame): void
+        {
+            parent::sendImmediately($frame);
+            if (str_starts_with($frame, 'chunk')) {
+                $this->bufferedBytes = 32768;
+            }
+        }
+    };
+    $connection->release();
+    $chunks = ['chunk1', 'chunk2', 'chunk3'];
+    $remaining = $chunks;
+    $connection->queuePresence('presence-room', function () use ($connection, &$remaining): bool {
+        $connection->writePresenceChunk('presence-room', array_shift($remaining));
+
+        return $remaining === [];
+    }, 18);
+    expect($connection->queuedPresenceBytes())->toBe(12);
+    expect($loop->nextDelay())->toBe(60.0);
+    if ($progress) {
+        $timer = new ReflectionProperty(HeldConnection::class, 'presenceDeadline');
+        $originalDeadline = $timer->getValue($connection);
+        $this->stream->emit('drain');
+        expect($connection->queuedPresenceBytes())->toBe(6);
+        expect($timer->getValue($connection))->not->toBe($originalDeadline);
+        expect($loop->pendingTimers())->toBe(1);
+        expect($loop->nextDelay())->toBe(60.0);
+        $this->stream->emit('drain');
+        expect($connection->queuedPresenceBytes())->toBe(0);
+        expect($loop->pendingTimers())->toBe(0);
+        expect($connection->isClosed())->toBeFalse();
+    } else {
+        $reason = null;
+        $connection->onClose(function (string $closed) use (&$reason): void {
+            $reason = $closed;
+        });
+        $loop->fire();
+        expect($reason)->toBe('slow_consumer');
+        expect($connection->queuedPresenceBytes())->toBe(0);
+    }
+})->with([false, true]);

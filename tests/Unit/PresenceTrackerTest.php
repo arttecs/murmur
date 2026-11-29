@@ -1,6 +1,7 @@
 <?php
 
 use Arttecs\Murmur\Server\Auth\Member;
+use Arttecs\Murmur\Server\Event;
 use Arttecs\Murmur\Server\EventId;
 use Arttecs\Murmur\Server\Http\HeldConnection;
 use Arttecs\Murmur\Server\Log\MemoryEventLog;
@@ -9,6 +10,7 @@ use Arttecs\Murmur\Server\Presence\MemoryPresenceStore;
 use Arttecs\Murmur\Server\Presence\PresenceSnapshot;
 use Arttecs\Murmur\Server\Presence\PresenceStore;
 use Arttecs\Murmur\Server\Presence\PresenceTracker;
+use Arttecs\Murmur\Server\Sse\Frame;
 use Arttecs\Murmur\Tests\Support\ManualPresenceLoop;
 use React\EventLoop\Loop;
 use React\EventLoop\Timer\Timer;
@@ -228,4 +230,117 @@ it('awaits the initial lease before joining and keeps heartbeats independent of 
     } finally {
         $tracker->close();
     }
+});
+
+it('discards stale and null snapshots below a live delivery start and rejoins immediately', function () {
+    $start = new EventId(10, 2);
+    $this->connection->sendHeartbeat($start, Frame::heartbeat($start), '');
+    $this->store->joinResponses = [
+        resolve(new PresenceSnapshot([$this->member], new EventId(10, 1))),
+        resolve(new PresenceSnapshot([$this->member], null)),
+        resolve(new PresenceSnapshot([$this->member], $start)),
+    ];
+    $this->tracker->update($this->connection, ['presence-room'], ['presence-room' => $this->member]);
+    $snapshots = trackerFrames($this->frames, 'members');
+    expect($snapshots)->toHaveCount(1);
+    expect($snapshots[0])->toContain('"position":"10-2"');
+    expect($this->loop->pendingTimers())->toBe(0);
+});
+
+it('shares encoded queued snapshots and discards the old chunks on refresh or drop', function (string $action) {
+    $streams = [new ThroughStream, new ThroughStream];
+    $connections = [];
+    $writes = [[], []];
+    $members = [];
+    for ($i = 0; $i < 8; $i++) {
+        $members[] = new Member((string) $i, str_repeat('x', 1600));
+    }
+    $position = new EventId(20, 0);
+    foreach ($streams as $i => $stream) {
+        $stream->on('data', function (string $frame) use (&$writes, $i): void {
+            $writes[$i][] = $frame;
+        });
+        $connection = new class($stream, 65536, loop: $this->loop) extends HeldConnection
+        {
+            public function sendImmediately(string $frame): void
+            {
+                parent::sendImmediately($frame);
+                if (str_contains($frame, '"more":true')) {
+                    $this->bufferedBytes = 32768;
+                }
+            }
+        };
+        $connection->release();
+        $this->store->joinResponses = [resolve(new PresenceSnapshot($members, $position))];
+        $this->tracker->update($connection, ['presence-room'], ['presence-room' => $this->member]);
+        $connections[] = $connection;
+    }
+    [$first, $second] = $connections;
+    $queue = new ReflectionProperty(HeldConnection::class, 'presenceQueue');
+    $queuedChunks = fn (HeldConnection $connection) => (new ReflectionFunction($queue->getValue($connection)['presence-room'][0]))->getStaticVariables()['chunks'];
+    expect($queuedChunks($first))->toBe($queuedChunks($second));
+    expect($first->queuedPresenceBytes())->toBeGreaterThan(0);
+
+    $pending = new Deferred;
+    if ($action === 'refresh') {
+        $this->store->joinResponses = [$pending->promise(), resolve(new PresenceSnapshot($members, new EventId(20, 1)))];
+        $this->tracker->refresh();
+    } else {
+        $this->tracker->update($first, [], []);
+    }
+    expect($first->queuedPresenceBytes())->toBe(0);
+    $streams[0]->emit('drain');
+    expect(trackerFrames($writes[0], 'members'))->toHaveCount(1);
+    if ($action === 'refresh') {
+        $pending->resolve(new PresenceSnapshot($members, new EventId(20, 1)));
+        expect(trackerFrames($writes[0], 'members')[1])->toContain('"part":0', '"position":"20-1"');
+    }
+    foreach ($connections as $connection) {
+        $connection->close();
+    }
+})->with(['refresh', 'drop']);
+
+it('records presence failures only after writing them', function () {
+    $stream = new ThroughStream;
+    $connection = new class($stream, 65536, loop: $this->loop) extends HeldConnection
+    {
+        public function block(): void
+        {
+            $this->bufferedBytes = 32768;
+        }
+    };
+    $connection->release();
+    $connection->block();
+    $this->store->joinResponses = [
+        reject(new RuntimeException('unavailable')),
+        resolve(new PresenceSnapshot([$this->member], null)),
+        reject(new RuntimeException('unavailable')),
+    ];
+    $frames = [];
+    $stream->on('data', function (string $frame) use (&$frames): void {
+        $frames[] = $frame;
+    });
+    $this->tracker->update($connection, ['presence-room'], ['presence-room' => $this->member]);
+    $this->loop->fire(0.25);
+    for ($i = 1; $i <= 513; $i++) {
+        $connection->sendEvent(new Event('presence-room', 'murmur.presence.joined', id: new EventId(1, $i)));
+    }
+    $stream->emit('drain');
+    expect(trackerFrames($frames, 'members'))->toBe([]);
+    expect(trackerFrames($frames, 'failed'))->toBe([]);
+    $this->loop->fire();
+    expect(trackerFrames($frames, 'failed'))->toHaveCount(1);
+    $connection->close();
+});
+
+it('backs off after repeated snapshots below the delivery start', function () {
+    $start = new EventId(10, 2);
+    $this->connection->sendHeartbeat($start, Frame::heartbeat($start), '');
+    $this->store->joinResponses = array_fill(0, 4, resolve(new PresenceSnapshot([$this->member], new EventId(10, 1))));
+    $this->store->joinResponses[] = resolve(new PresenceSnapshot([$this->member], $start));
+    $this->tracker->update($this->connection, ['presence-room'], ['presence-room' => $this->member]);
+    expect(trackerFrames($this->frames, 'members'))->toBe([]);
+    expect($this->loop->nextDelay())->toBe(0.25);
+    $this->loop->fire(0.25);
+    expect(trackerFrames($this->frames, 'members')[0])->toContain('"position":"10-2"');
 });
