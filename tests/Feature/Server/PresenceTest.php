@@ -45,12 +45,12 @@ it('sends a private snapshot after announcing a presence connection', function (
     expect($snapshot['position'])->toBe((string) $h->log->position());
 });
 
-it('denies presence without a signed member or when disabled', function (bool $enabled, bool $member, ?int $expected) {
+it('requires a signed member with presence enabled or disabled', function (bool $enabled, bool $member, ?int $expected) {
     $h = ServerHarness::start(['presence' => $enabled]);
     $issuer = new TokenIssuer('test-secret-with-at-least-32-bytes');
     $token = $expected === null ? '' : '&token='.$issuer->issue(['presence-room'], 60, $member ? ['id' => '42'] : null);
     expect(SseReader::open($h->url('/sse?topics=presence-room'.$token))->status())->toBe($expected ?? 401);
-})->with([[true, false, null], [true, false, 403], [false, true, 403]]);
+})->with([[true, false, null], [true, false, 403], [false, false, 403], [false, true, 200]]);
 
 function presenceFrame(SseReader $reader, string $name): array
 {
@@ -395,15 +395,20 @@ it('refreshes the member snapshot after a live log gap', function () {
     expect($refresh['position'])->not->toBe($first['position']);
 });
 
-it('denies signed presence on a custom log without a presence store', function () {
-    $h = ServerHarness::start(log: new SlowReplayLog(0));
+it('delivers ordinary presence topic events without a presence store', function (bool $post, bool $customLog) {
+    $log = $customLog ? new SlowReplayLog(0) : new MemoryEventLog;
+    $h = ServerHarness::start(['presence' => $customLog], log: $log);
     $token = (new TokenIssuer('test-secret-with-at-least-32-bytes'))->issue(['presence-room'], 60, ['id' => 'member']);
-    expect(SseReader::open($h->url('/sse?topics=presence-room&token='.$token))->status())->toBe(403);
-
-    SseReader::open($h->url('/sse?topics=news'))->start(onConnected: function (array $frame): void {
+    $reader = $post
+        ? $h->postStream(json_encode(['topics' => ['presence-room'], 'tokens' => [$token]], JSON_THROW_ON_ERROR))
+        : SseReader::open($h->url('/sse?topics=presence-room&token='.$token));
+    expect($reader->status())->toBe(200);
+    $reader->start(onConnected: function (array $frame): void {
         expect(json_decode($frame['data'], true)['capabilities'])->not->toContain('presence');
     });
-});
+    $log->append(new Event('presence-room', 'updated'));
+    expect($reader->next()['event'])->toBe('updated');
+})->with([[false, true], [true, true], [false, false], [true, false]]);
 
 it('strips a member returned by a custom authorizer for a null token', function () {
     $h = ServerHarness::start(authorizer: new CallbackSubscriptionAuthorizer(
