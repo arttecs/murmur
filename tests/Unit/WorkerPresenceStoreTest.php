@@ -3,6 +3,7 @@
 use Arttecs\Murmur\Server\Auth\Member;
 use Arttecs\Murmur\Server\Event;
 use Arttecs\Murmur\Server\Log\ReplicaEventLog;
+use Arttecs\Murmur\Server\Presence\PresenceFailure;
 use Arttecs\Murmur\Server\Presence\WorkerPresenceStore;
 use Arttecs\Murmur\Server\Process\Channel;
 use Arttecs\Murmur\Server\Process\WorkerBus;
@@ -158,7 +159,11 @@ it('keeps ownership when a presence refresh is refused or must retry', function 
     if ($refresh) {
         await($store->join('presence-room', 'entry', new Member('ada')));
     }
-    expect(fn () => await($store->join('presence-room', 'entry', new Member('ada'))))->toThrow(RuntimeException::class);
+    if ($status === 'retry') {
+        expect(await($store->join('presence-room', 'entry', new Member('ada'))))->toBe(PresenceFailure::Retry);
+    } else {
+        expect(fn () => await($store->join('presence-room', 'entry', new Member('ada'))))->toThrow(RuntimeException::class);
+    }
     await($store->leave('presence-room', 'entry'));
     expect($sent)->toBe($refresh ? ['presence_join', 'presence_join', 'presence_leave'] : ['presence_join', 'presence_leave']);
 })->with([['unavailable', true], ['retry', true], ['retry', false]]);

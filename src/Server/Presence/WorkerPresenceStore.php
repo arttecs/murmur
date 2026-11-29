@@ -30,6 +30,7 @@ class WorkerPresenceStore implements PresenceStore
      * Request a snapshot and verify that its event position has been applied.
      *
      * A retry reply, like a timeout, keeps ownership because the join may have committed.
+     * It reports a snapshot that a replica reset overtook, which the tracker requests again.
      */
     public function join(string $topic, string $entry, Member $member): PromiseInterface
     {
@@ -49,6 +50,9 @@ class WorkerPresenceStore implements PresenceStore
                     unset($this->owned[$key]);
 
                     return PresenceFailure::Full;
+                }
+                if ($status === 'retry') {
+                    return PresenceFailure::Retry;
                 }
 
                 $position = WorkerProtocol::id($reply['position'] ?? null);

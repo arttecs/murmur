@@ -6,4 +6,5 @@ namespace Arttecs\Murmur\Server\Presence;
 enum PresenceFailure: string
 {
     case Full = 'full';
+    case Retry = 'retry';
 }
