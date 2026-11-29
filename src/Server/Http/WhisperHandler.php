@@ -11,6 +11,7 @@ use Arttecs\Murmur\Server\Event;
 use Arttecs\Murmur\Server\Hub;
 use Arttecs\Murmur\Server\Metrics;
 use Arttecs\Murmur\Server\RateLimiter;
+use Arttecs\Murmur\Server\Relay\ChannelSubscriptionRelay;
 use Arttecs\Murmur\Server\Relay\RedisSubscriptionRelay;
 use Arttecs\Murmur\Server\Relay\RelayEnvelope;
 use Arttecs\Murmur\Server\Relay\WhisperFanout;
@@ -135,16 +136,19 @@ class WhisperHandler
                 return new ChangeResult(503);
             }
         } elseif ($this->relay === null || ! $this->relay->healthy()) {
-            return $this->notFound();
+            return $this->relay instanceof ChannelSubscriptionRelay ? new ChangeResult(503) : $this->notFound();
         }
         if ($this->pending >= 1000) {
             $this->drop('budget');
 
             return new ChangeResult(429, retryAfter: 1);
         }
-        $request = $this->envelope->request($this->registry->node, $node, [
-            'type' => 'whisper', 'handle' => $handle, 'body' => strtr(base64_encode($body), '+/', '-_'),
-        ]);
+        $deadline = $this->config->relayTimeoutSeconds;
+        $payload = ['type' => 'whisper', 'handle' => $handle, 'body' => strtr(base64_encode($body), '+/', '-_')];
+        if ($this->relay instanceof ChannelSubscriptionRelay) {
+            $payload['admission_deadline'] = hrtime(true) + (int) ($deadline * self::FORWARDED_ADMISSION_FRACTION * 1e9);
+        }
+        $request = $this->envelope->request($this->registry->node, $node, $payload);
         if ($this->relay instanceof RedisSubscriptionRelay && ! $this->relay->fitsWhisperRequest($request, strlen($body))) {
             return new ChangeResult(413);
         }
@@ -154,7 +158,6 @@ class WhisperHandler
 
             return new ChangeResult(429, retryAfter: $retry);
         }
-        $deadline = $this->config->relayTimeoutSeconds;
         $this->pending++;
         $late = false;
         $mark = $this->loop->addTimer($deadline * 0.9, function () use (&$late): void {
@@ -166,7 +169,8 @@ class WhisperHandler
                 if ($reply === null && $late) {
                     $this->metrics->increment('murmur_relay_timeouts_total');
                 }
-                if ($this->relay instanceof RedisSubscriptionRelay && $reply === RedisSubscriptionRelay::WHISPER_UNAVAILABLE) {
+                if (($this->relay instanceof RedisSubscriptionRelay && $reply === RedisSubscriptionRelay::WHISPER_UNAVAILABLE)
+                    || ($this->relay instanceof ChannelSubscriptionRelay && $reply === ChannelSubscriptionRelay::WHISPER_UNAVAILABLE)) {
                     return new ChangeResult(503);
                 }
                 $verified = $reply === null ? null : $this->envelope->verifyReply($request, $reply);
@@ -209,12 +213,14 @@ class WhisperHandler
             return new ChangeResult(400);
         }
 
+        $deadline = $payload['admission_deadline'] ?? null;
+
         return strlen($body) > $this->config->maxWhisperBytes
-            ? new ChangeResult(413) : $this->accept($handle, $body, forwarded: true);
+            ? new ChangeResult(413) : $this->accept($handle, $body, is_int($deadline) ? $deadline : null);
     }
 
     /** Apply the current stream's authorization, rate, and fan-out limits. */
-    protected function accept(string $handle, string $body, bool $forwarded = false): ChangeResult|PromiseInterface
+    protected function accept(string $handle, string $body, ?int $admissionDeadline = null): ChangeResult|PromiseInterface
     {
         if (! ($this->accepting)()) {
             return new ChangeResult(503);
@@ -257,8 +263,12 @@ class WhisperHandler
             $message = json_encode([$input->topic, (int) floor(microtime(true) * 1000), $handle, $input->event, $data], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR);
             try {
                 $timeout = $this->config->relayTimeoutSeconds;
-                if ($forwarded && $this->fanout->awaitsAdmission()) {
-                    $timeout *= self::FORWARDED_ADMISSION_FRACTION;
+                if ($admissionDeadline !== null && $this->fanout->awaitsAdmission()) {
+                    $now = hrtime(true);
+                    if ($admissionDeadline <= $now) {
+                        return new ChangeResult(503);
+                    }
+                    $timeout = min($timeout, ($admissionDeadline - $now) / 1e9);
                 }
                 $published = $this->fanout->broadcast($input->topic."\n".hash_hmac('sha256', $message, $this->key).'.'.$message, $timeout);
                 if ($this->fanout->awaitsAdmission()) {

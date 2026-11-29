@@ -55,24 +55,24 @@ class PendingRequests
     }
 
     /**
-     * Resolve null if the request cannot be sent, or the supplied fallback if
+     * Resolve the unsent fallback if admission fails, or the supplied lost fallback if
      * a sent request loses its channel or expires without a validated reply.
      */
-    public function send(array $message, float $timeout, callable $accept, mixed $lost = null, ?int $maxPending = null, bool $waitForDrain = false): PromiseInterface
+    public function send(array $message, float $timeout, callable $accept, mixed $lost = null, ?int $maxPending = null, bool $waitForDrain = false, mixed $unsent = null): PromiseInterface
     {
         if (! $this->channel->writable() || ! is_finite($timeout) || $timeout <= 0) {
-            return resolve(null);
+            return resolve($unsent);
         }
 
         $atCapacity = $maxPending !== null && count($this->pending) - count($this->held) >= $maxPending;
         if ($atCapacity && ! $waitForDrain) {
-            return resolve(null);
+            return resolve($unsent);
         }
 
         try {
             $request = bin2hex(random_bytes(16));
         } catch (Throwable) {
-            return resolve(null);
+            return resolve($unsent);
         }
 
         $deferred = new Deferred(fn () => $this->settle($request, $this->pending[$request][3] ?? null));
@@ -95,11 +95,11 @@ class PendingRequests
                     $this->queuedBytes += strlen($frame);
                 }
             } elseif ($deadline <= hrtime(true) || ! $this->channel->sendFrame($frame)) {
-                $this->settle($request, null);
+                $this->settle($request, $unsent);
             }
         } catch (Throwable) {
             if (! $waitForDrain) {
-                $this->settle($request, null);
+                $this->settle($request, $unsent);
             }
         }
 

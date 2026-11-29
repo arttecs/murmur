@@ -26,6 +26,7 @@ class BatchLog
     /** ID immediately preceding the first retained batch. */
     protected string $floor;
 
+    /** Latest event position, including events trimmed from retention. */
     protected string $position;
 
     /** Create the log and reserve its initial floor ID. */
