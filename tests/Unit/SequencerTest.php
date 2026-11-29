@@ -570,3 +570,24 @@ it('starts a fresh stall window when a reliable batch queues behind a whisper', 
     $output->checkProgress($now + 1_000_000_000, 1);
     expect($killed)->toBeTrue();
 });
+
+it('reports a busy whisper relay promptly when its local pipe or supervisor is saturated', function () {
+    $pipe = new SequencerTestPipe;
+    $channel = new Channel(new ThroughStream, $pipe);
+    $channel->limitBacklog(8192);
+    $relay = new ChannelSubscriptionRelay($channel, new StreamSelectLoop);
+    $node = str_repeat('b', 16);
+    $request = ['type' => 'whisper'];
+    $pending = $relay->send($node, $request, 2);
+    $relay->receive(['type' => 'relay_result', 'request' => $pipe->frames[0]['request'], 'node' => $node,
+        'body' => null, 'busy' => true]);
+    $channel->limitBacklog(1);
+    $replies = [];
+    foreach ([$pending, $relay->send($node, $request, 2)] as $reply) {
+        $reply->then(function ($result) use (&$replies): void {
+            $replies[] = $result;
+        });
+    }
+
+    expect($replies)->toBe(array_fill(0, 2, ChannelSubscriptionRelay::WHISPER_UNAVAILABLE));
+});

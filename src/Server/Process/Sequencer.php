@@ -39,6 +39,7 @@ class Sequencer
     /** Last assigned incarnation number. */
     protected int $incarnation = 0;
 
+    /** Central membership store when presence is enabled. */
     protected ?SequencedPresence $presence;
 
     /** Configure the batch log and worker channel. */

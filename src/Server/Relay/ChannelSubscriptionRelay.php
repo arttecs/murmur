@@ -20,6 +20,9 @@ use function React\Promise\resolve;
  */
 class ChannelSubscriptionRelay implements SubscriptionRelay
 {
+    /** A forwarded whisper could not enter the worker relay path. */
+    public const WHISPER_UNAVAILABLE = ['whisper_unavailable' => true];
+
     /** Maximum outstanding relay requests per incarnation. */
     protected const MAX_PENDING = 1000;
 
@@ -59,17 +62,20 @@ class ChannelSubscriptionRelay implements SubscriptionRelay
     /** Deliver a change to the specified node by the given deadline. */
     public function send(string $node, array $request, float $timeoutSeconds): PromiseInterface
     {
+        $whisper = ($request['type'] ?? null) === 'whisper';
+        $unsent = $whisper ? self::WHISPER_UNAVAILABLE : null;
         if ($this->closed || ! WorkerProtocol::node($node) || ! is_finite($timeoutSeconds) || $timeoutSeconds <= 0) {
-            return resolve(null);
+            return resolve($unsent);
         }
 
         return $this->requests->send(
             ['type' => 'relay_send', 'node' => $node, 'body' => $request,
                 'deadline' => hrtime(true) + (int) min(PHP_INT_MAX / 2, $timeoutSeconds * 1e9)],
             $timeoutSeconds,
-            static fn (array $message): bool => ($message['node'] ?? null) === $node && ($message['busy'] ?? false) !== true,
+            static fn (array $message): bool => ($message['node'] ?? null) === $node && ($whisper || ($message['busy'] ?? false) !== true),
             maxPending: self::MAX_PENDING,
-            waitForDrain: true,
+            waitForDrain: ! $whisper,
+            unsent: $unsent,
         );
     }
 
@@ -82,7 +88,7 @@ class ChannelSubscriptionRelay implements SubscriptionRelay
         }
 
         if ($type === 'relay_result' && ($message['body'] === null || is_array($message['body']))) {
-            $this->requests->receive($message, $message['body']);
+            $this->requests->receive($message, ($message['busy'] ?? false) === true ? self::WHISPER_UNAVAILABLE : $message['body']);
 
             return;
         }

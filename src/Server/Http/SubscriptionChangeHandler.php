@@ -325,6 +325,7 @@ class SubscriptionChangeHandler
         return $this->receiveRequest($request, true);
     }
 
+    /** Authenticate and dispatch on the relay that delivered the request. */
     protected function receiveRequest(array $request, bool $channel): array|PromiseInterface
     {
         try {

@@ -2,7 +2,9 @@
 
 use Arttecs\Murmur\Server\Auth\ControlCredential;
 use Arttecs\Murmur\Server\Auth\Grant;
+use Arttecs\Murmur\Server\ChangeResult;
 use Arttecs\Murmur\Server\Http\SubscriptionChangeHandler;
+use Arttecs\Murmur\Server\Http\WhisperHandler;
 use Arttecs\Murmur\Server\Hub;
 use Arttecs\Murmur\Server\Metrics;
 use Arttecs\Murmur\Server\Relay\RelayEnvelope;
@@ -148,4 +150,19 @@ it('answers not found without blaming the owner while its own relay is unhealthy
 
     expect($submit(2)->getStatusCode())->toBe(404)
         ->and($relay->sent)->toHaveCount(1);
+});
+
+it('rejects supervised whispers received through an application relay', function () {
+    $config = new ServerConfig('test-secret-with-at-least-32-bytes', clientEvents: true);
+    $registry = new SubscriptionRegistry($config, new Hub, Loop::get());
+    $whisper = Mockery::mock(WhisperHandler::class);
+    $whisper->shouldReceive('awaitsAdmission')->andReturn(true);
+    $whisper->shouldReceive('receive')->once()->andReturn(resolve(new ChangeResult(202)));
+    $handler = new SubscriptionChangeHandler($config, $registry, new CallbackSubscriptionAuthorizer(fn () => []),
+        fn () => true, whisper: $whisper);
+    $envelope = new RelayEnvelope($config->secret);
+    $request = $envelope->request(str_repeat('a', 16), $registry->node, ['type' => 'whisper']);
+
+    expect($envelope->verifyReply($request, $handler->receive($request))['invalid_request'])->toBeTrue()
+        ->and($envelope->verifyReply($request, await($handler->receiveChannel($request))))->toBe((new ChangeResult(202))->toArray());
 });
