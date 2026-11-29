@@ -20,7 +20,7 @@ it('returns the assigned event ID as compact JSON', function () {
 });
 
 it('rejects bad publishes', function () {
-    $h = ServerHarness::start(['maxPayloadBytes' => 64]);
+    $h = ServerHarness::start(['maxPayloadBytes' => 64, 'presence' => false]);
     expect($h->rawPublish('{"topic":"news","event":"x"}', signature: 'bad')->getStatusCode())->toBe(401);
     expect($h->rawPublish('{"topic":"a b","event":"x"}')->getStatusCode())->toBe(422);
     expect($h->rawPublish('{"topic":"news","event":"x\ny"}')->getStatusCode())->toBe(422);
@@ -30,7 +30,7 @@ it('rejects bad publishes', function () {
 
 it('rejects an oversized chunked publish before the body ends', function () {
     $secret = 'test-secret-with-at-least-32-bytes';
-    $h = ServerHarness::start(['secret' => $secret, 'maxPayloadBytes' => 64]);
+    $h = ServerHarness::start(['secret' => $secret, 'maxPayloadBytes' => 64, 'presence' => false]);
     $timestamp = time();
     $first = '{"topic":"news","event":"x","data":"';
     $second = str_repeat('x', 40).'"}';
