@@ -98,6 +98,7 @@ export class Channel {
 
   /** Registers a callback for authenticated whisper frames. */
   public listenForWhisper(event: string, callback: WhisperListener): this {
+    if (!this.sendWhisper) throw new TypeError('Whispers require a private or presence channel.')
     if (this.detached) return this
     const name = this.whisperName(event)
     const callbacks = this.whisperListeners.get(name)

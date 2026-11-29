@@ -106,3 +106,27 @@ it('classifies an interrupted reply body as a transport failure', async () => {
   sync.reset('key')
   expect(await sync.send(['news'], [], new AbortController().signal)).toEqual({ kind: 'reconnect', transportFailed: true })
 })
+
+it('discards old-generation whisper results and clears whisper deadlines', async () => {
+  vi.useFakeTimers()
+  try {
+    let finish!: (response: Response) => void
+    const fetch = vi.fn<typeof globalThis.fetch>()
+      .mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+      .mockResolvedValue(new Response(null, { status: 204 }))
+    const sync = new SubscriptionSync({
+      fetch, url: 'https://example.test/sse', timeoutMs: 100, credentials: 'same-origin',
+    })
+    sync.reset('key')
+    const sending = sync.whisper('private-room', 'client-typing', {})
+    expect(vi.getTimerCount()).toBe(1)
+    sync.reset('key')
+    finish(new Response(null, { status: 202 }))
+    expect(await sending).toBe(false)
+    expect(vi.getTimerCount()).toBe(0)
+    expect(await sync.whisper('private-room', 'client-typing', {})).toBe(false)
+    expect(vi.getTimerCount()).toBe(0)
+  } finally {
+    vi.useRealTimers()
+  }
+})

@@ -235,14 +235,14 @@ class MurmurEchoPrivateChannel extends MurmurEchoChannel {
 
   /** Sends a client event while preserving Echo's chaining API. */
   public whisper(event: string, data: Record<string, unknown>): this {
-    void this.channel.whisper(event, data)
+    void this.channel.whisper('client-' + event, data)
     return this
   }
 
   /** Registers a client-event listener. */
   public override listenForWhisper(event: string, callback: CallableFunction): this {
     if (!this.active) return this
-    const name = event.startsWith('client-') ? event : 'client-' + event
+    const name = 'client-' + event
     const callbacks = this.whisperCallbacks.get(name) ?? new Map()
     this.whisperCallbacks.set(name, callbacks)
     if (!callbacks.has(callback)) {
@@ -255,7 +255,7 @@ class MurmurEchoPrivateChannel extends MurmurEchoChannel {
 
   /** Removes one or all client-event listeners for the name. */
   public override stopListeningForWhisper(event: string, callback?: CallableFunction): this {
-    const name = event.startsWith('client-') ? event : 'client-' + event
+    const name = 'client-' + event
     const callbacks = this.whisperCallbacks.get(name)
     if (callback) {
       const listener = callbacks?.get(callback)

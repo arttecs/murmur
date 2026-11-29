@@ -1375,7 +1375,6 @@ export class Murmur {
       return
     }
 
-    this.counts.events++
     this.lastEventAt = Date.now()
     const { topic, data: payload } = envelope
     const subscriptions = [this.channels.get('public:' + topic)]
@@ -1394,6 +1393,7 @@ export class Murmur {
       }
       return
     }
+    this.counts.events++
     for (const subscription of subscriptions) {
       for (const callback of subscription?.listeners.get(event) ?? []) {
         invokeListener(callback, payload)
