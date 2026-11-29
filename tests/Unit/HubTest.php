@@ -310,7 +310,7 @@ it('keeps every connection in its heartbeat slice when another one detaches', fu
          */
         public function sliceOf(Connection $connection): int
         {
-            return $this->connections[$connection]['slice'];
+            return $this->connections[$connection]->slice;
         }
     };
     $connections = [];
@@ -400,7 +400,7 @@ it('never schedules the first heartbeat earlier than half a rotation for any sli
         {
             $count = count($this->heartbeatBuckets);
 
-            return (($this->connections[$connection]['slice'] - $this->nextHeartbeatSlice) % $count + $count) % $count + 1;
+            return (($this->connections[$connection]->slice - $this->nextHeartbeatSlice) % $count + $count) % $count + 1;
         }
     };
 
