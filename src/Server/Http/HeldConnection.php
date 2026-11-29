@@ -9,6 +9,9 @@ use Arttecs\Murmur\Server\Metrics;
 use Arttecs\Murmur\Server\Presence\PresenceFrames;
 use Arttecs\Murmur\Server\Replay;
 use Arttecs\Murmur\Server\Sse\Frame;
+use React\EventLoop\Loop;
+use React\EventLoop\LoopInterface;
+use React\EventLoop\TimerInterface;
 use React\Stream\WritableStreamInterface;
 
 /**
@@ -18,10 +21,19 @@ use React\Stream\WritableStreamInterface;
  */
 class HeldConnection extends Connection
 {
+    /** Seconds a queued snapshot can wait without writing a chunk. */
+    private const PRESENCE_STALL_SECONDS = 60;
+
     public readonly string $handle;
 
-    /** @var array<string, callable(): bool> */
+    /** @var array<string, array{callable(): bool, int}> */
     private array $presenceQueue = [];
+
+    private int $presenceBytes = 0;
+
+    private ?TimerInterface $presenceDeadline = null;
+
+    private LoopInterface $loop;
 
     /** @var array<string, int> */
     private array $presenceCounts = [];
@@ -29,6 +41,9 @@ class HeldConnection extends Connection
     private bool $announcedAttachment = false;
 
     private bool $flushingPresence = false;
+
+    /** @var list<callable(): void> */
+    private array $attachListeners = [];
 
     /** Start counting presence transitions actually written for this topic. */
     public function samplePresence(string $topic): void
@@ -51,7 +66,8 @@ class HeldConnection extends Connection
     /** Remove a queued snapshot or failure for a dropped topic. */
     public function discardPresence(string $topic): void
     {
-        unset($this->presenceQueue[$topic], $this->presenceCounts[$topic]);
+        $this->removePresence($topic);
+        unset($this->presenceCounts[$topic]);
     }
 
     /** Get the largest presence frame this connection can send. */
@@ -61,10 +77,12 @@ class HeldConnection extends Connection
     }
 
     /** Queue a frame producer to resume after attachment and writable drain. */
-    public function queuePresence(string $topic, callable $produce): void
+    public function queuePresence(string $topic, callable $produce, int $bytes = 0): void
     {
         if (! $this->isClosed()) {
-            $this->presenceQueue[$topic] = $produce;
+            $this->presenceBytes += $bytes - ($this->presenceQueue[$topic][1] ?? 0);
+            $this->presenceQueue[$topic] = [$produce, $bytes];
+            $this->updatePresenceDeadline();
             $this->flushPresence();
         }
     }
@@ -79,13 +97,64 @@ class HeldConnection extends Connection
         $this->flushingPresence = true;
         try {
             while ($this->announcedAttachment && ! $this->isClosed() && $this->bufferedBytes < $this->maxBufferBytes / 2 && ($topic = array_key_first($this->presenceQueue)) !== null) {
-                $produce = $this->presenceQueue[$topic];
-                if ($produce() && ($this->presenceQueue[$topic] ?? null) === $produce) {
-                    unset($this->presenceQueue[$topic]);
+                [$produce] = $this->presenceQueue[$topic];
+                if ($produce() && ($this->presenceQueue[$topic][0] ?? null) === $produce) {
+                    $this->removePresence($topic);
                 }
             }
         } finally {
             $this->flushingPresence = false;
+        }
+    }
+
+    /** Count the snapshot bytes still waiting to be written. */
+    public function queuedPresenceBytes(): int
+    {
+        return $this->presenceBytes;
+    }
+
+    /** Write one chunk and renew the deadline for the remaining queue. */
+    public function writePresenceChunk(string $topic, string $frame): bool
+    {
+        if (! $this->stream->isWritable()) {
+            return false;
+        }
+
+        $bytes = strlen($frame);
+        $this->presenceQueue[$topic][1] -= $bytes;
+        $this->presenceBytes -= $bytes;
+        $this->cancelPresenceDeadline();
+        $this->updatePresenceDeadline();
+        $this->sendImmediately($frame);
+
+        return true;
+    }
+
+    private function removePresence(string $topic): void
+    {
+        $this->presenceBytes -= $this->presenceQueue[$topic][1] ?? 0;
+        unset($this->presenceQueue[$topic]);
+        $this->updatePresenceDeadline();
+    }
+
+    private function updatePresenceDeadline(): void
+    {
+        if ($this->presenceBytes === 0) {
+            $this->cancelPresenceDeadline();
+        } elseif ($this->presenceDeadline === null) {
+            $this->presenceDeadline = $this->loop->addTimer(self::PRESENCE_STALL_SECONDS, function (): void {
+                $this->presenceDeadline = null;
+                $this->metrics?->increment('murmur_slow_consumers_total');
+                $this->close('slow_consumer');
+            });
+        }
+    }
+
+    private function cancelPresenceDeadline(): void
+    {
+        if ($this->presenceDeadline !== null) {
+            $this->loop->cancelTimer($this->presenceDeadline);
+            $this->presenceDeadline = null;
         }
     }
 
@@ -115,7 +184,9 @@ class HeldConnection extends Connection
         protected ?EventId $cursor = null,
         ?Metrics $metrics = null,
         ?string $id = null,
+        ?LoopInterface $loop = null,
     ) {
+        $this->loop = $loop ?? Loop::get();
         $this->handle = bin2hex(random_bytes(16));
         parent::__construct($stream, $maxBufferBytes, $metrics, $id);
         $stream->on('drain', $this->flushPresence(...));
@@ -177,6 +248,22 @@ class HeldConnection extends Connection
     public function sendImmediately(string $frame): void
     {
         parent::send($frame);
+    }
+
+    /** Invoke a listener once replay and held frames have been released. */
+    public function whenAttached(callable $listener): void
+    {
+        if ($this->isAttached()) {
+            $listener();
+        } elseif (! $this->isClosed()) {
+            $this->attachListeners[] = $listener;
+        }
+    }
+
+    /** Get the write cursor that bounds subsequent numbered delivery. */
+    public function deliveryPosition(): ?EventId
+    {
+        return $this->lastWrittenId;
     }
 
     /**
@@ -275,6 +362,15 @@ class HeldConnection extends Connection
         $this->heldBytes = 0;
         $this->announcedAttachment = true;
         $this->flushPresence();
+
+        $listeners = $this->attachListeners;
+        $this->attachListeners = [];
+        foreach ($listeners as $listener) {
+            if ($this->isClosed()) {
+                break;
+            }
+            $listener();
+        }
     }
 
     /**
@@ -331,7 +427,10 @@ class HeldConnection extends Connection
         $this->held = null;
         $this->heldBytes = 0;
         $this->presenceQueue = [];
+        $this->presenceBytes = 0;
+        $this->cancelPresenceDeadline();
         $this->presenceCounts = [];
+        $this->attachListeners = [];
 
         parent::close($reason);
     }
