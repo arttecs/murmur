@@ -21,7 +21,7 @@ function atomicTestWrite(string $path, string $contents): void
 $index = (int) (new ArgvInput)->getParameterOption('--internal-worker');
 $directory = getenv('MURMUR_TEST_WORKERS');
 $loop = Loop::get();
-$channel = Channel::inherited($loop, WorkerProtocol::frameLimit(65536, 100, 50));
+$channel = Channel::inherited($loop, WorkerProtocol::frameLimit(65536, 100, 50, 2048));
 $relay = new ChannelSubscriptionRelay($channel, $loop);
 $log = new ReplicaEventLog(100);
 $bus = new WorkerBus($channel, $loop, $log, $relay);
@@ -35,7 +35,7 @@ $relay->listen($node, static function (array $body) use ($directory): ?array {
         return null;
     }
 
-    return isset($body['large_reply']) ? ['data' => str_repeat('x', 700_000)] : $body;
+    return isset($body['large_reply']) ? ['data' => str_repeat('x', 1_000_000)] : $body;
 });
 $log->ready()->then(static function () use ($channel, $index, $directory): void {
     atomicTestWrite($directory.'/index-'.$index, (string) getmypid());
@@ -52,7 +52,7 @@ $loop->addPeriodicTimer(0.01, static function () use ($index, $directory, $relay
         return;
     }
     $requests = [
-        'oversize' => fn () => ['data' => str_repeat('x', 700_000)],
+        'oversize' => fn () => ['data' => str_repeat('x', 1_000_000)],
         'oversize-reply' => fn () => ['large_reply' => true],
         'hold' => fn () => ['hold' => true],
     ];

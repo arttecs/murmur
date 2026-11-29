@@ -16,7 +16,7 @@ $report = static fn (string $message) => fwrite(STDOUT, $message.PHP_EOL);
 
 $stall = getenv('MURMUR_TEST_STALL_SECONDS');
 $sequencer = $stall
-    ? new Sequencer(new BatchLog(100), 100, WorkerProtocol::frameLimit(65536, 100, 50), (float) $stall)
+    ? new Sequencer(new BatchLog(100), 100, WorkerProtocol::frameLimit(65536, 100, 50, 2048), (float) $stall)
     : null;
 if ($sequencer !== null) {
     $command .= ' --internal-memory=100';

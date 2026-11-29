@@ -90,7 +90,7 @@ class PendingRequests
             if ($waitForDrain) {
                 if ($deadline > hrtime(true) && $this->channel->fits($frame)
                     && ($this->queued !== [] || ! $this->channel->sendFrame($frame))
-                    && $this->queuedBytes + strlen($frame) <= self::QUEUED_BYTES) {
+                    && ($this->queued === [] || $this->queuedBytes + strlen($frame) <= self::QUEUED_BYTES)) {
                     $this->queued[$request] = [$frame, $deadline];
                     $this->queuedBytes += strlen($frame);
                 }
