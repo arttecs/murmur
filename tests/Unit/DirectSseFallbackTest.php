@@ -8,6 +8,7 @@ use Arttecs\Murmur\Server\ServerConfig;
 use React\EventLoop\StreamSelectLoop;
 use React\Http\Message\ServerRequest;
 use React\Socket\Connection as TcpConnection;
+use React\Stream\ReadableStreamInterface;
 
 use function React\Async\await;
 
@@ -33,7 +34,7 @@ it('keeps excluded connections on the React HTTP response path', function (strin
         $loop,
         new JwtSubscriptionAuthorizer($secret),
         static fn () => true,
-        finishDirect: static function ($response) use (&$attempted) {
+        finishResponse: static function ($response) use (&$attempted) {
             $attempted = true;
 
             return $response;
@@ -44,7 +45,8 @@ it('keeps excluded connections on the React HTTP response path', function (strin
 
     try {
         $response = await($handler($request, $socket));
-        expect($response->getStatusCode())->toBe(200)->and($attempted)->toBeFalse();
+        expect($response->getStatusCode())->toBe(200)->and($attempted)->toBeTrue()
+            ->and($response->getBody())->toBeInstanceOf(ReadableStreamInterface::class);
         $response->getBody()->close();
     } finally {
         $socket->close();
