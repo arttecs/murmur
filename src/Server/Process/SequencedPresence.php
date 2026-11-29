@@ -14,8 +14,11 @@ class SequencedPresence
     /** Distinct member data and reference counts grouped by topic. */
     protected array $members = [];
 
-    /** Configure per-topic and per-worker membership limits. */
-    public function __construct(protected BatchLog $log, protected int $maxMembers, protected int $memberBytes, protected int $maxEntries) {}
+    /** Departed workers whose entries still count until released. */
+    protected array $departed = [];
+
+    /** Configure the per-topic membership limit. */
+    public function __construct(protected BatchLog $log, protected int $maxMembers, protected int $memberBytes) {}
 
     /** Return a snapshot at the current sequenced position. */
     public function join(string $worker, string $topic, string $entry, Member $member): array
@@ -30,9 +33,6 @@ class SequencedPresence
         if ($existing === null) {
             if (! isset($this->members[$topic][$id]) && count($this->members[$topic] ?? []) >= $this->maxMembers) {
                 return ['status' => 'full'];
-            }
-            if (count($this->entries[$worker] ?? []) >= $this->maxEntries) {
-                return ['status' => 'unavailable'];
             }
             if (! isset($this->members[$topic][$id])) {
                 $json = json_encode($member->claim($this->memberBytes), JSON_THROW_ON_ERROR);
@@ -56,11 +56,22 @@ class SequencedPresence
         $this->remove($worker, $topic."\0".$entry);
     }
 
-    /** Remove all entries held by a departed worker. */
+    /** Schedule releases without removing live references to the same members. */
     public function clear(string $worker): void
     {
-        foreach (array_keys($this->entries[$worker] ?? []) as $key) {
-            $this->remove($worker, $key);
+        if (isset($this->entries[$worker])) {
+            $this->departed[$worker] = true;
+        }
+    }
+
+    /** Bound the work and number of membership events per monitor tick. */
+    public function release(int $budget): void
+    {
+        while ($budget-- > 0 && ($worker = array_key_first($this->departed)) !== null) {
+            $this->remove($worker, array_key_first($this->entries[$worker]));
+            if (! isset($this->entries[$worker])) {
+                unset($this->departed[$worker]);
+            }
         }
     }
 

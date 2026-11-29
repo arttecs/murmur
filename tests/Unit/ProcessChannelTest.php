@@ -181,3 +181,8 @@ it('accepts a snapshot only in the supervisor-to-worker direction', function () 
     $supervisorInput->write(Channel::encode($snapshot));
     expect($supervisor->writable())->toBeFalse();
 });
+
+it('budgets the payload expansion and fixed overhead for a signed whisper', function () {
+    expect(WorkerProtocol::whisperLimit(100_000, 512))->toBe(802_048)
+        ->and(WorkerProtocol::frameLimit(64, 1, 1, 512, 0, 100_000))->toBe(806_144);
+});

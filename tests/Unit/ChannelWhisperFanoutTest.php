@@ -49,3 +49,18 @@ it('enforces pending whisper count and byte budgets independently', function (in
     expect($frames)->toBe($expected);
     $input->close();
 })->with([[10, 32], [150_000, 1]]);
+
+it('keeps a reserve for reliable traffic on the worker pipe', function () {
+    $input = new ThroughStream;
+    $output = new ThroughStream;
+    $channel = new Channel($input, $output);
+    $bus = new WorkerBus($channel, new StreamSelectLoop, new ReplicaEventLog(10), outboundBytes: 270_000);
+    $output->pause();
+    $channel->send(['type' => 'filler', 'data' => str_repeat('x', 7800)]);
+
+    expect($channel->canSend(512))->toBeTrue()
+        ->and($channel->canSendWithReserve(512, 262_144))->toBeFalse()
+        ->and(await($bus->whisper(str_repeat('x', 512), 2)))->toBe(0)
+        ->and($channel->send(['type' => 'barrier']))->toBeTrue();
+    $input->close();
+});

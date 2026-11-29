@@ -26,7 +26,11 @@ class WorkerPresenceStore implements PresenceStore
         protected int $maxMembers,
     ) {}
 
-    /** Request a snapshot and verify that its event position has been applied. */
+    /**
+     * Request a snapshot and verify that its event position has been applied.
+     *
+     * A retry reply, like a timeout, keeps ownership because the join may have committed.
+     */
     public function join(string $topic, string $entry, Member $member): PromiseInterface
     {
         $key = $topic."\0".$entry;

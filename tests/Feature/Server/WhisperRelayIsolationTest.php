@@ -1,16 +1,27 @@
 <?php
 
 use Arttecs\Murmur\Contracts\SubscriptionRelay;
+use Arttecs\Murmur\Server\Auth\ControlCredential;
+use Arttecs\Murmur\Server\Http\WhisperHandler;
+use Arttecs\Murmur\Server\Hub;
 use Arttecs\Murmur\Server\Log\RedisEventLog;
 use Arttecs\Murmur\Server\Log\ReplicaEventLog;
+use Arttecs\Murmur\Server\Metrics;
+use Arttecs\Murmur\Server\Process\Channel;
+use Arttecs\Murmur\Server\Relay\ChannelSubscriptionRelay;
 use Arttecs\Murmur\Server\Relay\RedisSubscriptionRelay;
 use Arttecs\Murmur\Server\Relay\RelayEnvelope;
+use Arttecs\Murmur\Server\ServerConfig;
+use Arttecs\Murmur\Server\SubscriptionRegistry;
 use Arttecs\Murmur\Tests\Support\InMemorySubscriptionRelay;
 use Arttecs\Murmur\Tests\Support\ServerHarness;
 use Arttecs\Murmur\Tests\Support\SseReader;
+use React\EventLoop\StreamSelectLoop;
 use React\Http\Browser;
+use React\Http\Message\ServerRequest;
 use React\Promise\Deferred;
 use React\Promise\PromiseInterface;
+use React\Stream\ThroughStream;
 
 use function React\Async\await;
 use function React\Async\delay;
@@ -298,3 +309,30 @@ it('requires supervisor fan-out for replica client events with or without an app
     expect(fn () => ServerHarness::start(['clientEvents' => true], new ReplicaEventLog(10), relay: $relay))
         ->toThrow(InvalidArgumentException::class, 'replica client events require worker whisper fan-out');
 })->with([false, true]);
+
+it('returns 503 for channel relay failures and 404 for a missing worker', function (string $mode, int $status) {
+    $secret = 'test-secret-with-at-least-32-bytes';
+    $loop = new StreamSelectLoop;
+    $input = new ThroughStream;
+    $output = new ThroughStream;
+    $relay = new ChannelSubscriptionRelay(new Channel($input, $output), $loop);
+    $config = new ServerConfig($secret, clientEvents: true);
+    $hub = new Hub;
+    $registry = new SubscriptionRegistry($config, $hub, $loop);
+    $handler = new WhisperHandler($config, $registry, $hub, fn () => true,
+        new Metrics, $loop, $relay, null);
+    $node = str_repeat('a', 16);
+    $credential = ControlCredential::issue($secret, $node, str_repeat('b', 32));
+    if ($mode !== 'unhealthy') {
+        $relay->listen($registry->node, fn () => []);
+        $output->on('data', function (string $frame) use ($relay, $mode): void {
+            $sent = json_decode($frame, true, flags: JSON_THROW_ON_ERROR);
+            $relay->receive(['type' => 'relay_result', 'request' => $sent['request'], 'node' => $sent['node'],
+                'body' => null, 'busy' => $mode === 'busy']);
+        });
+    }
+
+    $response = $handler(new ServerRequest('POST', 'http://localhost/sse/whisper',
+        ['Authorization' => 'Bearer '.$credential], '{"topic":"private-room","event":"client-typing","data":true}'));
+    expect(($response instanceof PromiseInterface ? await($response) : $response)->getStatusCode())->toBe($status);
+})->with([['unhealthy', 503], ['busy', 503], ['missing', 404]]);

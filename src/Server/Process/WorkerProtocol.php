@@ -18,16 +18,20 @@ use stdClass;
  */
 class WorkerProtocol
 {
-    /** Allow for active membership and entries held during leave grace. */
-    protected const PRESENCE_ENTRY_GENERATIONS = 2;
+    /** Expansion of whisper payload bytes through nested JSON envelopes. */
+    protected const WHISPER_PAYLOAD_FACTOR = 8;
 
-    /** Derive the per-worker membership bound without integer overflow. */
-    public static function presenceEntries(int $connections, int $topics): int
-    {
-        $cap = intdiv(PHP_INT_MAX, self::PRESENCE_ENTRY_GENERATIONS);
+    /** Expansion of member bytes through JSON escaping. */
+    protected const WHISPER_MEMBER_FACTOR = 2;
 
-        return $connections > intdiv($cap, $topics) ? PHP_INT_MAX : self::PRESENCE_ENTRY_GENERATIONS * ($connections * $topics);
-    }
+    /** Space for fixed fields in the signed whisper envelope. */
+    protected const WHISPER_OVERHEAD = 1024;
+
+    /** Length of the hexadecimal signature and its delimiter. */
+    protected const WHISPER_SIGNATURE_PREFIX = 65;
+
+    /** JSON decoding depth for the signed envelope. */
+    protected const WHISPER_JSON_DEPTH = 512;
 
     /**
      * Bound batches, relay envelopes, presence joins and whispers in both directions.
@@ -63,7 +67,8 @@ class WorkerProtocol
     {
         $cap = intdiv(PHP_INT_MAX, 64);
 
-        return 8 * min($payloadBytes, $cap) + 2 * min($memberBytes, $cap) + 1024;
+        return self::WHISPER_PAYLOAD_FACTOR * min($payloadBytes, $cap)
+            + self::WHISPER_MEMBER_FACTOR * min($memberBytes, $cap) + self::WHISPER_OVERHEAD;
     }
 
     /** Decode an assigned ID from an untrusted frame. */
@@ -137,7 +142,7 @@ class WorkerProtocol
             || preg_match('/\A[0-9a-f]{64}\./', $signed) !== 1) {
             return false;
         }
-        $body = json_decode(substr($signed, 65), true, 512);
+        $body = json_decode(substr($signed, self::WHISPER_SIGNATURE_PREFIX), true, self::WHISPER_JSON_DEPTH);
         if (! is_array($body) || ! array_is_list($body) || count($body) !== 5) {
             return false;
         }

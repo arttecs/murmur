@@ -9,6 +9,8 @@ use React\ChildProcess\Process;
 use React\EventLoop\LoopInterface;
 use React\EventLoop\TimerInterface;
 use React\Socket\SocketServer;
+use React\Stream\ReadableStreamInterface;
+use React\Stream\WritableStreamInterface;
 use RuntimeException;
 use Throwable;
 
@@ -233,6 +235,14 @@ class Supervisor
         return $this->failed ? 1 : 0;
     }
 
+    /** Size the worker pipes independently because only outbound frames carry snapshots. */
+    protected function workerChannel(ReadableStreamInterface $input, WritableStreamInterface $output): Channel
+    {
+        return $this->sequencer === null
+            ? new Channel($input, $output)
+            : new Channel($input, $output, $this->sequencer->inboundFrameLimit(), $this->sequencer->frameLimit());
+    }
+
     /** Launch a worker and monitor its readiness and exit. */
     protected function launch(int $index): bool
     {
@@ -266,9 +276,7 @@ class Supervisor
                 $kill('readiness deadline expired');
             }
         });
-        $channel = $this->sequencer === null
-            ? new Channel($process->pipes[Channel::OUTPUT], $process->pipes[Channel::INPUT])
-            : new Channel($process->pipes[Channel::OUTPUT], $process->pipes[Channel::INPUT], $this->sequencer->inboundFrameLimit(), $this->sequencer->frameLimit());
+        $channel = $this->workerChannel($process->pipes[Channel::OUTPUT], $process->pipes[Channel::INPUT]);
         try {
             $worker = $this->sequencer?->attach($channel, $kill);
         } catch (Throwable $error) {

@@ -39,6 +39,12 @@ class Sequencer
     /** Last assigned incarnation number. */
     protected int $incarnation = 0;
 
+    /** Divide retained history between releases and concurrent worker traffic. */
+    protected const RELEASE_HEADROOM = 2;
+
+    /** Maximum entries released per monitor tick. */
+    protected int $releaseBudget;
+
     /** Central membership store when presence is enabled. */
     protected ?SequencedPresence $presence;
 
@@ -51,11 +57,12 @@ class Sequencer
         int $maxMembers = 0,
         protected int $memberBytes = Member::DEFAULT_MAX_BYTES,
         protected int $whisperBytes = 0,
-        int $presenceEntries = PHP_INT_MAX,
         protected ?int $inboundFrameLimit = null,
+        int $workers = 1,
     ) {
         $this->lastCheck = hrtime(true);
-        $this->presence = $maxMembers > 0 ? new SequencedPresence($log, $maxMembers, $memberBytes, $presenceEntries) : null;
+        $this->presence = $maxMembers > 0 ? new SequencedPresence($log, $maxMembers, $memberBytes) : null;
+        $this->releaseBudget = max(1, intdiv($log->capacity(), self::RELEASE_HEADROOM * $workers));
     }
 
     /** Get the maximum frame sent to a worker. */
@@ -85,11 +92,10 @@ class Sequencer
     {
         unset($this->outputs[$worker], $this->nodes[$worker], $this->routes[$worker]);
         $this->presence?->clear($worker);
-        $this->pump();
         foreach ($this->routes as $origin => $requests) {
-            foreach ($requests as $request => [$target, $node]) {
+            foreach ($requests as $request => [$target, $node, $deadline, $whisper]) {
                 if ($target === $worker) {
-                    $this->result($origin, $request, $node, null);
+                    $this->result($origin, $request, $node, null, busy: $whisper && $deadline <= hrtime(true));
                 }
             }
         }
@@ -108,11 +114,16 @@ class Sequencer
             }
             $output->checkProgress($now, $this->stallSeconds);
         }
+        $this->presence?->release($this->releaseBudget);
         $this->pump();
         foreach ($this->routes as $origin => $requests) {
-            foreach ($requests as $request => [, , $deadline]) {
+            foreach ($requests as $request => [, $node, $deadline, $whisper]) {
                 if ($deadline <= $now) {
-                    unset($this->routes[$origin][$request]);
+                    if ($whisper) {
+                        $this->result($origin, $request, $node, null, busy: true);
+                    } else {
+                        unset($this->routes[$origin][$request]);
+                    }
                 }
             }
         }
@@ -164,7 +175,7 @@ class Sequencer
             && is_int($message['deadline'] ?? null) && $message['deadline'] > hrtime(true)) {
             $target = array_search($node, $this->nodes, true);
             if ($target !== false) {
-                $this->routes[$worker][$request] = [$target, $node, $message['deadline']];
+                $this->routes[$worker][$request] = [$target, $node, $message['deadline'], ($message['body']['type'] ?? null) === 'whisper'];
             }
             if ($target === false || ! ($this->outputs[$target] ?? null)?->relay([
                 'type' => 'relay_call', 'request' => $request, 'origin' => $worker, 'node' => $node, 'body' => $message['body'],
@@ -175,6 +186,11 @@ class Sequencer
             $origin = $message['origin'];
             $route = $this->routes[$origin][$request] ?? null;
             if ($route !== null && $route[0] === $worker) {
+                if ($route[3] && $route[2] <= hrtime(true)) {
+                    $this->result($origin, $request, $route[1], null, busy: true);
+
+                    return;
+                }
                 $this->result($origin, $request, $route[1], is_array($message['body'] ?? null) ? $message['body'] : null, busy: ! is_array($message['body'] ?? null));
             }
         }

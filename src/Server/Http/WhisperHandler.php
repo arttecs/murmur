@@ -10,6 +10,7 @@ use Arttecs\Murmur\Server\ErrorReporter;
 use Arttecs\Murmur\Server\Event;
 use Arttecs\Murmur\Server\Hub;
 use Arttecs\Murmur\Server\Metrics;
+use Arttecs\Murmur\Server\Process\WorkerProtocol;
 use Arttecs\Murmur\Server\RateLimiter;
 use Arttecs\Murmur\Server\Relay\ChannelSubscriptionRelay;
 use Arttecs\Murmur\Server\Relay\RedisSubscriptionRelay;
@@ -182,7 +183,7 @@ class WhisperHandler
                     $this->metrics->increment('murmur_relay_timeouts_total');
                 }
 
-                return $this->notFound();
+                return $this->relay instanceof ChannelSubscriptionRelay ? new ChangeResult(503) : $this->notFound();
             })
             ->finally(function () use ($mark): void {
                 $this->loop->cancelTimer($mark);
@@ -299,7 +300,7 @@ class WhisperHandler
     /** Skip unrelated topics before authenticating the fan-out message. */
     public function receiveFanout(string $wire): void
     {
-        if (strlen($wire) > 8 * $this->config->maxWhisperBytes + 2 * $this->config->presenceMaxMemberBytes + 1024) {
+        if (strlen($wire) > WorkerProtocol::whisperLimit($this->config->maxWhisperBytes, $this->config->presenceMaxMemberBytes)) {
             $this->drop('unauthenticated');
 
             return;
