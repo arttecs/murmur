@@ -129,11 +129,15 @@ class WorkerOutput
         $this->rearmProgress(hrtime(true));
     }
 
-    /** Allow a blocked pipe time to drain after monitoring was interrupted. */
-    public function rearmProgress(int $now): void
+    /**
+     * Allow a blocked pipe time to drain after monitoring was interrupted.
+     *
+     * The unmonitored nanoseconds do not count toward the total stall bound.
+     */
+    public function rearmProgress(int $now, int $unmonitored = 0): void
     {
         if ($this->blockedAt !== null) {
-            $this->stallStartedAt ??= $now;
+            $this->stallStartedAt = min($now, ($this->stallStartedAt ?? $now) + max(0, $unmonitored));
             $this->blockedAt = $now;
         }
     }
