@@ -316,16 +316,20 @@ it('returns 503 for channel relay failures and 404 for a missing worker', functi
     $input = new ThroughStream;
     $output = new ThroughStream;
     $relay = new ChannelSubscriptionRelay(new Channel($input, $output), $loop);
-    $config = new ServerConfig($secret, clientEvents: true);
+    $config = new ServerConfig($secret, relayTimeoutSeconds: 0.25, clientEvents: true);
     $hub = new Hub;
     $registry = new SubscriptionRegistry($config, $hub, $loop);
-    $handler = new WhisperHandler($config, $registry, $hub, fn () => true,
-        new Metrics, $loop, $relay, null);
+    $metrics = new Metrics;
+    $handler = new WhisperHandler($config, $registry, $hub, fn () => true, $metrics, $loop, $relay, null);
     $node = str_repeat('a', 16);
     $credential = ControlCredential::issue($secret, $node, str_repeat('b', 32));
     if ($mode !== 'unhealthy') {
         $relay->listen($registry->node, fn () => []);
         $output->on('data', function (string $frame) use ($relay, $mode): void {
+            if ($mode === 'timeout') {
+                return;
+            }
+
             $sent = json_decode($frame, true, flags: JSON_THROW_ON_ERROR);
             $relay->receive(['type' => 'relay_result', 'request' => $sent['request'], 'node' => $sent['node'],
                 'body' => null, 'busy' => $mode === 'busy']);
@@ -334,5 +338,7 @@ it('returns 503 for channel relay failures and 404 for a missing worker', functi
 
     $response = $handler(new ServerRequest('POST', 'http://localhost/sse/whisper',
         ['Authorization' => 'Bearer '.$credential], '{"topic":"private-room","event":"client-typing","data":true}'));
-    expect(($response instanceof PromiseInterface ? await($response) : $response)->getStatusCode())->toBe($status);
-})->with([['unhealthy', 503], ['busy', 503], ['missing', 404]]);
+    $loop->run();
+    expect(($response instanceof PromiseInterface ? await($response) : $response)->getStatusCode())->toBe($status)
+        ->and($metrics->value('murmur_relay_timeouts_total'))->toBe($mode === 'timeout' ? 1 : 0);
+})->with([['unhealthy', 503], ['busy', 503], ['missing', 404], ['timeout', 503]]);
