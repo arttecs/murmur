@@ -232,8 +232,10 @@ class MurmurEchoPrivateChannel extends MurmurEchoChannel {
   }
 }
 
+/** Maps plain member info to an Echo payload and preserves other values under info. */
 function echoMember({ id, info }: PresenceMember): object {
-  return info !== null && typeof info === 'object' ? info : { id }
+  if (info !== null && typeof info === 'object' && Object.getPrototypeOf(info) === Object.prototype) return info
+  return info === undefined ? { id } : { id, info }
 }
 
 /** Adapts membership events to Echo's user info payloads. */
@@ -248,21 +250,25 @@ export class MurmurEchoPresenceChannel extends MurmurEchoPrivateChannel {
     channel.presenceError(error => this.unauthorized(error))
   }
 
+  /** Registers the Echo roster callback. */
   public here(callback: CallableFunction): this {
     if (this.active) this.channel.here(members => callback(members.map(echoMember)))
     return this
   }
 
+  /** Registers an Echo member-added callback. */
   public joining(callback: CallableFunction): this {
     if (this.active) this.channel.joining(member => callback(echoMember(member)))
     return this
   }
 
+  /** Registers an Echo member-removed callback. */
   public leaving(callback: CallableFunction): this {
     if (this.active) this.channel.leaving(member => callback(echoMember(member)))
     return this
   }
 
+  /** Removes this channel from the connector. */
   public leave(): void {
     if (this.active) this.onLeave()
   }
@@ -338,6 +344,8 @@ export class MurmurConnector {
     if (name.startsWith(privatePrefix)) {
       return this.privateChannel(name.slice(privatePrefix.length))
     }
+
+    if (name.startsWith(presencePrefix)) return this.presenceChannel(name.slice(presencePrefix.length))
 
     const existing = this.channels[name]
     if (existing) {
