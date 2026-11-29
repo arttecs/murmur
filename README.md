@@ -82,6 +82,14 @@ Read the [Murmur documentation](https://murmur.arttecs.com/docs/).
 - [Migrating from Laravel Reverb](https://murmur.arttecs.com/docs/migrate-from-reverb/)
 - [Compatibility and public API](https://murmur.arttecs.com/docs/compatibility/)
 
+## Tab exclusion wire protocol
+
+Protocol 1 servers advertise `tab-exclusion` in `murmur.connected`. A client can then send `<connection id>.<tab>` as its Laravel `X-Socket-ID`, where `<tab>` is 16 lowercase hexadecimal characters. Publish APIs accept the same value in `except`, including single and multi-topic HTTP requests. A plain connection ID excludes every stream with that ID.
+
+A suffixed socket ID delivers the event to every subscribed stream. Streams with the matching connection ID receive a server-set `except_tab` alongside `topic` and `data`. A shared-stream client uses that marker to skip delivery to the named tab. Other streams receive the usual envelope. Replay follows the same rule and preserves the event ID. Fields provided by publishers stay inside `data`.
+
+During a Redis rolling upgrade, upgrade every reader of the shared stream before enabling clients to send suffixed socket IDs. Previous-release readers drop entries with a suffixed `except` during live delivery and replay.
+
 ## Whisper wire protocol
 
 Set `MURMUR_CLIENT_EVENTS=true` alongside live subscriptions to enable client events with the HTTP or Redis driver. A server configured with a subscription relay requires Redis fan-out and refuses to start with client events enabled if its event log cannot provide it. Redis nodes need synchronized clocks within one minute of each other. Receivers discard messages dated more than 60 seconds in the past or future and log the observed skew at most once per minute. Enabled streams advertise `whisper` in the `murmur.connected` capabilities. Send `POST /sse/whisper` with the stream's control credential as `Authorization: Bearer <control>` and a JSON body such as `{"topic":"private-room","event":"client-typing","data":{"active":true}}`. Browser preflights use the same CORS policy as subscriptions. Whispers require an attached stream with current token coverage for the requested private or presence topic.
