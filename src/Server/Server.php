@@ -206,8 +206,8 @@ class Server
         $this->node = bin2hex(random_bytes(8));
         if ($config->presence) {
             $store = match (true) {
-                $log instanceof ReplicaEventLog => null,
                 $makePresenceStore !== null => $makePresenceStore($this->node),
+                $log instanceof ReplicaEventLog => null,
                 $log instanceof MemoryEventLog => new MemoryPresenceStore($log, $config->presenceMaxMembers, $config->presenceMaxMemberBytes),
                 $log instanceof RedisEventLog => $log->presenceStore($this->node, $config->presenceMaxMembers, $config->presenceMaxMemberBytes),
                 default => null,

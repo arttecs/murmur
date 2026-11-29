@@ -29,7 +29,7 @@ class WorkerProtocol
      * presence member at two bytes per input byte with its field name. Replies
      * have at most two topic lists.
      */
-    public static function frameLimit(int $payloadBytes, int $publishTopics, int $connectionTopics, int $memberBytes): int
+    public static function frameLimit(int $payloadBytes, int $publishTopics, int $connectionTopics, int $memberBytes, int $maxMembers, int $whisperBytes): int
     {
         $cap = intdiv(PHP_INT_MAX, 4);
         $batchTopic = 2 * Topic::MAX_BYTES + 48;
@@ -38,7 +38,10 @@ class WorkerProtocol
         $batch = 5 * min($payloadBytes, intdiv($cap, 5)) + $batchTopic * min($publishTopics, intdiv($cap, $batchTopic));
         $relay = $relayTopic * min($connectionTopics, intdiv($cap, $relayTopic));
 
-        return 4096 + max($batch, $relay);
+        $snapshot = $member * min($maxMembers, intdiv($cap, $member));
+        $whisper = 8 * min($whisperBytes, intdiv($cap, 16)) + $member + 1024;
+
+        return 4096 + max($batch, $relay, $snapshot, $whisper, $member);
     }
 
     /** Decode an assigned ID from an untrusted frame. */
@@ -48,14 +51,14 @@ class WorkerProtocol
     }
 
     /** Validate shared metadata without inspecting the opaque event payload. */
-    public static function validBatch(array $message, int $maxTopics): bool
+    public static function validBatch(array $message, int $maxTopics, bool $assigned = false): bool
     {
         $topics = $message['topics'] ?? null;
         $name = $message['name'] ?? null;
         $except = $message['except'] ?? null;
 
         if (! is_array($topics) || ! array_is_list($topics) || $topics === [] || count($topics) > $maxTopics
-            || ! is_string($name) || ! Event::isPublishableName($name) || ! is_string($message['data'] ?? null)
+            || ! is_string($name) || (! Event::isPublishableName($name) && ! ($assigned && in_array($name, ['murmur.presence.joined', 'murmur.presence.left'], true))) || ! is_string($message['data'] ?? null)
             || ($except !== null && (! is_string($except) || ConnectionId::parseSocketId($except) === null))) {
             return false;
         }
@@ -77,7 +80,7 @@ class WorkerProtocol
         $topics = $message['topics'] ?? null;
         $ids = $message['ids'] ?? null;
         if (! is_array($topics) || ! is_array($ids) || ! array_is_list($ids) || count($ids) !== count($topics)
-            || ! self::validBatch($message, count($topics))) {
+            || ! self::validBatch($message, count($topics), assigned: true)) {
             return null;
         }
 

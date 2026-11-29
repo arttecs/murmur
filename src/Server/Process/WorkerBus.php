@@ -106,6 +106,19 @@ class WorkerBus
         }, lost: 504, maxPending: 2048);
     }
 
+    /** Send a bounded presence operation. The tracker retries a failed leave. */
+    public function presence(array $operation): PromiseInterface
+    {
+        return $this->requests->send($operation + ['deadline' => hrtime(true) + self::PUBLISH_DEADLINE_NS],
+            self::PUBLISH_TIMEOUT, static fn (array $message): bool => ($message['type'] ?? null) === 'presence_result',
+            maxPending: 2048);
+    }
+
+    public function connected(): bool
+    {
+        return $this->channel->writable();
+    }
+
     /** Wait for all batches committed before the supervisor receives the barrier. */
     protected function barrier(): PromiseInterface
     {
@@ -152,6 +165,8 @@ class WorkerBus
             $this->log->finishBootstrap();
         } elseif ($type === 'published') {
             $this->requests->receive($message, $message['ids'] ?? null);
+        } elseif ($type === 'presence_result') {
+            $this->requests->receive($message, $message);
         } elseif ($type === 'rejected') {
             $this->requests->receive($message, 503);
         } elseif ($type === 'barrier_done') {

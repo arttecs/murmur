@@ -21,7 +21,7 @@ function atomicTestWrite(string $path, string $contents): void
 $index = (int) (new ArgvInput)->getParameterOption('--internal-worker');
 $directory = getenv('MURMUR_TEST_WORKERS');
 $loop = Loop::get();
-$channel = Channel::inherited($loop, WorkerProtocol::frameLimit(65536, 100, 50, 2048));
+$channel = Channel::inherited($loop, WorkerProtocol::frameLimit(65536, 100, 50, 2048, 100, 4096));
 $relay = new ChannelSubscriptionRelay($channel, $loop);
 $log = new ReplicaEventLog(100);
 $bus = new WorkerBus($channel, $loop, $log, $relay);

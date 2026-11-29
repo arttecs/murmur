@@ -26,10 +26,12 @@ class BatchLog
     /** ID immediately preceding the first retained batch. */
     protected string $floor;
 
+    protected string $position;
+
     /** Create the log and reserve its initial floor ID. */
     public function __construct(protected int $capacity, protected EventIdGenerator $ids = new EventIdGenerator)
     {
-        $this->floor = (string) $ids->next();
+        $this->position = $this->floor = (string) $ids->next();
     }
 
     /** Assign IDs and retain one frame containing the original payload bytes. */
@@ -54,6 +56,7 @@ class BatchLog
             return null;
         }
 
+        $this->position = $tail;
         $this->frames[$this->head++] = [$frame, $count, $tail];
         $this->count += $count;
 
@@ -70,6 +73,12 @@ class BatchLog
     public function start(): array
     {
         return [$this->oldest, $this->floor];
+    }
+
+    /** Get the last assigned event ID, or the initial floor. */
+    public function position(): string
+    {
+        return $this->position;
     }
 
     /** Read the next append position. */

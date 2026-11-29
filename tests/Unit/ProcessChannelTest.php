@@ -128,5 +128,5 @@ it('fits a relay envelope with maximum escaped topic names, spare grants and pre
         'body' => ['topics' => array_slice($topics, 0, $limit), 'grants' => $grants],
     ]);
 
-    expect(strlen($frame))->toBeLessThanOrEqual(WorkerProtocol::frameLimit(64, 1, $limit, $memberBytes));
+    expect(strlen($frame))->toBeLessThanOrEqual(WorkerProtocol::frameLimit(64, 1, $limit, $memberBytes, 100, 4096));
 })->with([0, 2048, 65536]);

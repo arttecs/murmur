@@ -2,7 +2,11 @@
 
 namespace Arttecs\Murmur\Server\Process;
 
+use Arttecs\Murmur\Server\Auth\Member;
+use Arttecs\Murmur\Server\ErrorReporter;
+use Arttecs\Murmur\Server\Topic;
 use Closure;
+use InvalidArgumentException;
 
 /**
  * Sequence event batches and route controls among worker incarnations.
@@ -35,14 +39,19 @@ class Sequencer
     /** Last assigned incarnation number. */
     protected int $incarnation = 0;
 
+    protected ?SequencedPresence $presence;
+
     /** Configure the batch log and worker channel. */
     public function __construct(
         protected BatchLog $log,
         protected int $maxTopics,
         protected int $frameLimit,
         protected float $stallSeconds = self::STALL_SECONDS,
+        int $maxMembers = 0,
+        protected int $memberBytes = Member::DEFAULT_MAX_BYTES,
     ) {
         $this->lastCheck = hrtime(true);
+        $this->presence = $maxMembers > 0 ? new SequencedPresence($log, $maxMembers, $memberBytes) : null;
     }
 
     /** Get the maximum accepted frame length. */
@@ -55,7 +64,7 @@ class Sequencer
     public function attach(Channel $channel, Closure $kill): string
     {
         $worker = sprintf('%032x', ++$this->incarnation);
-        $this->outputs[$worker] = new WorkerOutput($channel, $this->log, $kill);
+        $this->outputs[$worker] = new WorkerOutput($channel, $this->log, $kill, fn () => $this->presence?->clear($worker));
         $channel->onClose(fn () => $this->detach($worker));
 
         return $worker;
@@ -65,6 +74,8 @@ class Sequencer
     public function detach(string $worker): void
     {
         unset($this->outputs[$worker], $this->nodes[$worker], $this->routes[$worker]);
+        $this->presence?->clear($worker);
+        $this->pump();
         foreach ($this->routes as $origin => $requests) {
             foreach ($requests as $request => [$target, $node]) {
                 if ($target === $worker) {
@@ -87,6 +98,7 @@ class Sequencer
             }
             $output->checkProgress($now, $this->stallSeconds);
         }
+        $this->pump();
         foreach ($this->routes as $origin => $requests) {
             foreach ($requests as $request => [, , $deadline]) {
                 if ($deadline <= $now) {
@@ -115,6 +127,8 @@ class Sequencer
             $output->ready();
         } elseif (! WorkerProtocol::token($request)) {
             return;
+        } elseif ($type === 'presence_join' || $type === 'presence_leave') {
+            $this->receivePresence($worker, $request, $output, $message);
         } elseif ($type === 'publish') {
             $ids = $output->canPublish() && is_int($message['deadline'] ?? null)
                 && WorkerProtocol::validBatch($message, $this->maxTopics) && hrtime(true) < $message['deadline']
@@ -127,9 +141,7 @@ class Sequencer
             }
 
             $output->mark($this->log->head(), ['type' => 'published', 'request' => $request, 'ids' => $ids], true);
-            foreach ($this->outputs as $destination) {
-                $destination->pump();
-            }
+            $this->pump();
         } elseif ($type === 'barrier') {
             $output->mark($this->log->head(), ['type' => 'barrier_done', 'request' => $request]);
         } elseif ($type === 'relay_send' && WorkerProtocol::node($node) && is_array($message['body'] ?? null)
@@ -149,6 +161,44 @@ class Sequencer
             if ($route !== null && $route[0] === $worker) {
                 $this->result($origin, $request, $route[1], is_array($message['body'] ?? null) ? $message['body'] : null, busy: ! is_array($message['body'] ?? null));
             }
+        }
+    }
+
+    /** Validate and serialize a presence operation with publishes. */
+    protected function receivePresence(string $worker, string $request, WorkerOutput $output, array $message): void
+    {
+        $topic = $message['topic'] ?? null;
+        $entry = $message['entry'] ?? null;
+        $deadline = $message['deadline'] ?? null;
+        try {
+            if ($this->presence === null || ! is_string($topic) || ! Topic::isPresence($topic)
+                || ! Topic::isValid($topic) || ! is_string($entry) || preg_match('/\A[0-9a-f]{16}\.[0-9a-f]{32}\z/', $entry) !== 1
+                || ! is_int($deadline)) {
+                throw new InvalidArgumentException('Invalid Murmur worker presence request.');
+            }
+            if ($deadline <= hrtime(true) || ! $output->canReplyPresence()) {
+                return;
+            }
+
+            if ($message['type'] === 'presence_join') {
+                $member = Member::fromJson($message['data'] ?? null, $this->memberBytes);
+                $reply = $this->presence->join($worker, $topic, $entry, $member);
+            } else {
+                $this->presence->leave($worker, $topic, $entry);
+                $reply = ['status' => 'left'];
+            }
+            $output->markPresence($this->log->head(), ['type' => 'presence_result', 'request' => $request] + $reply);
+            $this->pump();
+        } catch (InvalidArgumentException $exception) {
+            ErrorReporter::report($exception);
+        }
+    }
+
+    /** Send pending batches to every worker. */
+    protected function pump(): void
+    {
+        foreach ($this->outputs as $output) {
+            $output->pump();
         }
     }
 
