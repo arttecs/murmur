@@ -4,6 +4,7 @@ use Arttecs\Murmur\Server\Process\BatchLog;
 use Arttecs\Murmur\Server\Process\Channel;
 use Arttecs\Murmur\Server\Process\PendingRequests;
 use Arttecs\Murmur\Server\Process\Sequencer;
+use Arttecs\Murmur\Server\Process\WorkerProtocol;
 use Arttecs\Murmur\Server\Relay\ChannelSubscriptionRelay;
 use Evenement\EventEmitter;
 use React\EventLoop\StreamSelectLoop;
@@ -329,4 +330,18 @@ it('bounds relay frames waiting for outbound pipe space and expires overflow at 
     $loop->run();
     expect($expired)->toBeTrue();
     $relay->close();
+});
+
+it('validates and preserves tab exclusions in replicated batches', function () {
+    $base = str_repeat('a', 32);
+    $tab = '0123456789abcdef';
+    $batch = ['topics' => ['news'], 'ids' => ['1-0'], 'name' => 'updated', 'data' => 'null'];
+    foreach ([$base, $base.'.'.$tab] as $except) {
+        $message = $batch + ['except' => $except];
+        expect(WorkerProtocol::validBatch($message, 1))->toBeTrue();
+        $events = WorkerProtocol::events($message);
+        expect($events[0]->except)->toBe($except)
+            ->and($events[0]->excludes($base))->toBe($except === $base);
+    }
+    expect(WorkerProtocol::validBatch($batch + ['except' => $base.'.BAD'], 1))->toBeFalse();
 });
