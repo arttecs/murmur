@@ -66,10 +66,62 @@ it('elects one leader, filters frames per tab and takes over after close', async
   expect(one).toHaveBeenCalledExactlyOnceWith(2)
   expect(two).toHaveBeenCalledExactlyOnceWith(1)
   first.close()
+  expect(first.socketId()).toBeUndefined()
   await vi.waitFor(() => expect(FakeEventSource.instances).toHaveLength(2))
   expect(source.closed).toBe(true)
   expect(second.stats().sharing).toBe('leader')
+  expect(second.socketId()).toBeUndefined()
+  const replacement = FakeEventSource.instances[1]!
+  const nextId = 'b'.repeat(32)
+  replacement.dispatchEvent(new Event('open'))
+  expect(second.socketId()).toBeUndefined()
+  replacement.emit('murmur.connected', { connection_id: nextId, protocol: 1 }, '')
+  expect(second.socketId()).toBe(nextId)
   expect(new URL(FakeEventSource.instances[1]!.url).searchParams.get('lastEventId')).toBe('6-0')
+})
+
+it('keeps both tab socket IDs during reconnect and drops their suffixes on downgrade', async () => {
+  vi.stubGlobal('document', new EventTarget())
+  vi.stubGlobal('navigator', { locks: new FakeLocks() })
+  const options = { shareAcrossTabs: true, lifecycle: false as const, retryMs: 10, retryJitter: 0 }
+  const leader = client(options)
+  const follower = client(options)
+  leader.channel('news')
+  follower.channel('news')
+  await vi.waitFor(() => expect(FakeEventSource.instances).toHaveLength(1))
+  const source = FakeEventSource.instances[0]!
+  const id = 'a'.repeat(32)
+  source.dispatchEvent(new Event('open'))
+  source.emit('murmur.connected', { connection_id: id, capabilities: ['tab-exclusion'], protocol: 1 }, '')
+  await vi.waitFor(() => expect(follower.socketId()).toMatch(/^[a-f0-9]{32}\.[a-f0-9]{16}$/))
+  const ids = [leader.socketId(), follower.socketId()]
+  source.fail()
+  await vi.waitFor(() => {
+    expect(leader.stats().connected).toBe(false)
+    expect(follower.stats().connected).toBe(false)
+  })
+  expect([leader.socketId(), follower.socketId()]).toEqual(ids)
+
+  await vi.waitFor(() => expect(FakeEventSource.instances).toHaveLength(2))
+  const replacement = FakeEventSource.instances[1]!
+  expect(new URL(replacement.url).searchParams.get('connection')).toBe(id)
+  replacement.dispatchEvent(new Event('open'))
+  expect([leader.socketId(), follower.socketId()]).toEqual(ids)
+  replacement.emit('murmur.connected', { connection_id: id, protocol: 1 }, '')
+  await vi.waitFor(() => expect([leader.socketId(), follower.socketId()]).toEqual([id, id]))
+})
+
+it('returns a bare socket ID for a standalone client and clears it on close', async () => {
+  const instance = client()
+  instance.channel('news')
+  await vi.waitFor(() => expect(FakeEventSource.instances).toHaveLength(1))
+  const source = FakeEventSource.instances[0]!
+  const id = 'a'.repeat(32)
+  source.dispatchEvent(new Event('open'))
+  source.emit('murmur.connected', { connection_id: id, protocol: 1, capabilities: ['tab-exclusion'] }, '')
+  expect(instance.socketId()).toBe(id)
+  instance.close()
+  expect(instance.socketId()).toBeUndefined()
 })
 
 it('closes the old source before opening a replacement after a false-positive steal', async () => {
@@ -286,6 +338,9 @@ it('passes sharing through Echo and uses its socket ID for the axios interceptor
     source.dispatchEvent(new Event('open'))
     source.emit('murmur.connected', { connection_id: connectionId, protocol: 1, capabilities: ['tab-exclusion'] }, '')
     expect(echo.socketId()).toMatch(new RegExp('^' + connectionId + '\\.[a-f0-9]{16}$'))
+    const socketId = echo.socketId()
+    source.fail()
+    expect(echo.socketId()).toBe(socketId)
     const request = { headers: {} }
     use.mock.calls[0]![0](request)
     expect(request.headers).toEqual({ 'X-Socket-Id': echo.socketId() })
