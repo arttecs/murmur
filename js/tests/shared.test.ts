@@ -535,3 +535,23 @@ it('gives a late follower a replay baseline before it receives its first live ev
   await vi.waitFor(() => expect(FakeEventSource.instances).toHaveLength(2))
   expect(new URL(FakeEventSource.instances[1]!.url).searchParams.get('lastEventId')).toBe('9-0')
 })
+
+it('suffixes a tab that joins while the leader reconnects', async () => {
+  vi.stubGlobal('document', new EventTarget())
+  vi.stubGlobal('navigator', { locks: new FakeLocks() })
+  const options = { shareAcrossTabs: true, lifecycle: false as const, retryMs: 5000, retryJitter: 0 }
+  const leader = client(options)
+  leader.channel('news')
+  await vi.waitFor(() => expect(FakeEventSource.instances).toHaveLength(1))
+  const source = FakeEventSource.instances[0]!
+  const id = 'a'.repeat(32)
+  source.dispatchEvent(new Event('open'))
+  source.emit('murmur.connected', { connection_id: id, capabilities: ['tab-exclusion'], protocol: 1 }, '')
+  expect(leader.socketId()).toMatch(/\./)
+  source.fail()
+  await vi.waitFor(() => expect(leader.stats().connected).toBe(false))
+  const late = client(options)
+  late.channel('news')
+  await vi.waitFor(() => expect(late.stats().connectionId).toBe(id))
+  expect(late.socketId()).toMatch(new RegExp('^' + id + '\\.[a-f0-9]{16}$'))
+})
