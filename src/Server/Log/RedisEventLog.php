@@ -6,6 +6,7 @@ use Arttecs\Murmur\Contracts\EventLog;
 use Arttecs\Murmur\Server\ErrorReporter;
 use Arttecs\Murmur\Server\Event;
 use Arttecs\Murmur\Server\EventId;
+use Arttecs\Murmur\Server\Presence\PresenceFrames;
 use Arttecs\Murmur\Server\Presence\RedisPresenceStore;
 use Arttecs\Murmur\Server\Replay;
 use Arttecs\Murmur\Server\Topic;
@@ -142,6 +143,8 @@ class RedisEventLog implements EventLog
      */
     public function presenceStore(string $node, int $maxMembers, int $maxMemberBytes): RedisPresenceStore
     {
+        PresenceFrames::validateRedisPayload($this->maxPayloadBytes, $maxMemberBytes);
+
         return new RedisPresenceStore($this->redisUrl, $this->streamKey, $node, $this->maxLength, $maxMembers, $maxMemberBytes, $this->loop, $this->queryTimeoutSeconds);
     }
 

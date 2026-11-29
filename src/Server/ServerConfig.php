@@ -134,11 +134,6 @@ readonly class ServerConfig
             throw new InvalidArgumentException("MURMUR_MAX_BUFFER_BYTES must be at least {$minimum} for MURMUR_PRESENCE_MAX_MEMBER_BYTES (presenceMaxMemberBytes) plus framing, and one member plus framing must fit the 65536-byte chunk cap. Set MURMUR_PRESENCE=false to disable presence.");
         }
 
-        if ($presence && $maxPayloadBytes < PresenceFrames::joinedPayloadBytes($presenceMaxMemberBytes)) {
-            $minimum = PresenceFrames::joinedPayloadBytes($presenceMaxMemberBytes);
-            throw new InvalidArgumentException("MURMUR_MAX_PAYLOAD_BYTES must be at least {$minimum} to fit MURMUR_PRESENCE_MAX_MEMBER_BYTES and the presence event envelope.");
-        }
-
         if (! is_finite($presenceLeaveGraceSeconds) || $presenceLeaveGraceSeconds < 0 || $presenceLeaveGraceSeconds > 3600) {
             throw new InvalidArgumentException('The presenceLeaveGraceSeconds setting must be between 0 and 3600 seconds.');
         }

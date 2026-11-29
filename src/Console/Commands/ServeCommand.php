@@ -11,6 +11,7 @@ use Arttecs\Murmur\Server\LifecycleRecorder;
 use Arttecs\Murmur\Server\Log\MemoryEventLog;
 use Arttecs\Murmur\Server\LoopBackend;
 use Arttecs\Murmur\Server\PeriodicTimer;
+use Arttecs\Murmur\Server\Presence\PresenceFrames;
 use Arttecs\Murmur\Server\Presence\RedisPresenceKeys;
 use Arttecs\Murmur\Server\Process\Channel;
 use Arttecs\Murmur\Server\Process\Supervisor;
@@ -481,7 +482,7 @@ class ServeCommand extends Command
             throw new InvalidArgumentException('The murmur.server presence_max_members and presence_max_member_bytes settings must be integers, and presence_leave_grace must be numeric.');
         }
 
-        return new ServerConfig(
+        $config = new ServerConfig(
             secret: (string) config('murmur.secret'),
             host: (string) ($this->option('host') ?? config('murmur.server.host')),
             port: $this->listenPort(),
@@ -514,6 +515,12 @@ class ServeCommand extends Command
             presenceMaxMemberBytes: $presenceMaxMemberBytes,
             presenceLeaveGraceSeconds: (float) $presenceLeaveGrace,
         );
+
+        if ($presence && config('murmur.driver') === 'redis') {
+            PresenceFrames::validateRedisPayload($config->maxPayloadBytes, $config->presenceMaxMemberBytes);
+        }
+
+        return $config;
     }
 
     /**
