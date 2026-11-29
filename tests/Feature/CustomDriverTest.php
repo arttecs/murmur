@@ -3,6 +3,7 @@
 use Arttecs\Murmur\Console\Commands\ServeCommand;
 use Arttecs\Murmur\Contracts\EventLog;
 use Arttecs\Murmur\Contracts\Publisher;
+use Arttecs\Murmur\Exceptions\PublishFailed;
 use Arttecs\Murmur\Facades\Murmur;
 use Arttecs\Murmur\MurmurManager;
 use Arttecs\Murmur\Server\Event;
@@ -127,3 +128,57 @@ it('rejects an invalid Redis relay prefix', function (string $prefix) {
     expect(fn () => new RedisSubscriptionRelay('redis://127.0.0.1:6379', $prefix))
         ->toThrow(InvalidArgumentException::class, 'relay prefix');
 })->with(['', 'invalid prefix', "invalid\x7f"]);
+
+it('reports the topics already published when a single-topic publisher fails part way', function () {
+    config(['murmur.driver' => 'partial']);
+    $publisher = new class implements Publisher
+    {
+        public array $topics = [];
+
+        public function publish(Event $event): void
+        {
+            if ($event->topic === 'c') {
+                throw new PublishFailed('The publish failed.', 503);
+            }
+
+            $this->topics[] = $event->topic;
+        }
+    };
+    Murmur::extend('partial', fn (Application $app): Publisher => $publisher, fn (Application $app): EventLog => new MemoryEventLog);
+
+    try {
+        Murmur::publishToTopics(['a', 'b', 'c', 'd'], 'updated');
+    } catch (PublishFailed $exception) {
+        expect($exception->acceptedTopics())->toBe(['a', 'b']);
+        expect($exception->isSafeToRetry())->toBeFalse();
+        expect($exception->getCode())->toBe(503);
+        expect($publisher->topics)->toBe(['a', 'b']);
+
+        return;
+    }
+
+    $this->fail('The publish did not fail.');
+});
+
+it('keeps a first-topic failure of a single-topic publisher safe to retry', function () {
+    config(['murmur.driver' => 'refusing']);
+    $publisher = new class implements Publisher
+    {
+        public function publish(Event $event): void
+        {
+            throw new PublishFailed('The publish failed.', 503);
+        }
+    };
+    Murmur::extend('refusing', fn (Application $app): Publisher => $publisher, fn (Application $app): EventLog => new MemoryEventLog);
+
+    try {
+        Murmur::publishToTopics(['a', 'b'], 'updated');
+    } catch (PublishFailed $exception) {
+        expect($exception->acceptedTopics())->toBe([]);
+        expect($exception->isSafeToRetry())->toBeTrue();
+
+        return;
+    }
+
+    $this->fail('The publish did not fail.');
+});
