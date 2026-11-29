@@ -145,6 +145,9 @@ export class TabSharing {
   private requestId = 0
   private leader?: Leader
   private leaderId?: string
+  private leaderReady = false
+  private readonly authorization = new Map<string | undefined, number | undefined>()
+  private readonly collectingPeers = new Set<string>()
   private release?: () => void
   private wait?: AbortController
   private collect?: ReturnType<typeof setTimeout>
@@ -226,7 +229,17 @@ export class TabSharing {
 
   public reauthorize(name?: string): void {
     if (this.leader && this.ownsLeadership()) this.leader.reauthorize(name)
-    else this.request('reauthorize', { name })
+    else {
+      this.authorization.set(name, undefined)
+      this.flushAuthorization()
+    }
+  }
+
+  private flushAuthorization(): void {
+    if (!this.leaderReady) return
+    for (const [name, sent] of this.authorization) {
+      if (sent !== this.epoch && this.request('reauthorize', { name })) this.authorization.set(name, this.epoch)
+    }
   }
 
   public whisper(key: string, event: string, data: unknown): Promise<boolean> {
@@ -335,15 +348,17 @@ export class TabSharing {
     }
     for (const [id, peer] of peers) {
       if (this.peers.get(id) !== peer) continue
-      if (live ? !live.has(this.name + ':tab:' + id) : Date.now() - peer.seen > 8000) this.removePeer(id)
+      if (live ? !live.has(this.name + ':tab:' + id) : Date.now() - peer.seen > (peer.hidden ? 90_000 : 8000)) this.removePeer(id)
     }
   }
 
   private removePeer(id: string): void {
     this.peers.delete(id)
+    this.collectingPeers.delete(id)
     this.updateLeader()
     if (this.leaderId === id) {
       this.leaderId = undefined
+      this.leaderReady = false
       this.recoveryRequested = false
       this.host.demote()
       for (const resolve of this.pending.values()) resolve(false)
@@ -398,6 +413,8 @@ export class TabSharing {
       this.restoring = false
       this.recoveryRequested = false
       this.leaderId = this.id
+      this.leaderReady = false
+      this.collectingPeers.clear()
       this.epoch = this.term = Math.max(this.epoch + 1, Date.now())
       this.epochOwner = this.id
       this.lastState = undefined
@@ -427,10 +444,20 @@ export class TabSharing {
             if (position !== undefined && (oldest === undefined || isLaterEventId(oldest, position))) oldest = position
           }
           const wanted = new Set([this.topics, ...[...this.peers.values()].map(peer => peer.topics)].flat().map(topic => topic.key))
-          const denials = [...this.denials.values()].filter(outcome => wanted.has(outcome.key))
+          const denials = [...this.denials.values()].filter(outcome => {
+            const name = outcome.key.startsWith('public:')
+              ? outcome.key.slice('public:'.length).replace(/^(private-|presence-)/, '')
+              : outcome.key.slice(outcome.key.indexOf(':') + 1)
+            return wanted.has(outcome.key) && !this.authorization.has(undefined) && !this.authorization.has(name)
+          })
+          this.authorization.clear()
           this.historyFloor = oldest
           this.leader = this.host.lead(oldest, denials, this.term)
           this.updateLeader(true)
+          this.leaderReady = true
+          this.send('leader', { ready: true })
+          for (const id of this.collectingPeers) this.publishState(id)
+          this.collectingPeers.clear()
           this.publishState()
         }, recovering ? 150 : 0)
       })
@@ -440,7 +467,10 @@ export class TabSharing {
     }).catch(error => {
       if (granted) {
         this.stopLeader()
-        if (this.leaderId === this.id) this.leaderId = undefined
+        if (this.leaderId === this.id) {
+          this.leaderId = undefined
+          this.leaderReady = false
+        }
         this.restoring = this.replay !== undefined
         this.recoveryRequested = false
       }
@@ -598,13 +628,13 @@ export class TabSharing {
     }
   }
 
-  private recover(to: string, position: string): void {
+  private recover(to: string, position: string, interrupted = false): void {
     const behind = this.replay !== undefined && isLaterEventId(this.replay, position)
     const uncovered = this.peers.get(to)?.topics.some(({ key }) => {
       const start = this.topicCoverage.get(key)
       return start !== undefined && !isLaterEventId(position, start)
     })
-    const gap = uncovered === true || (behind && (this.historyFloor === undefined || isLaterEventId(this.historyFloor, position)))
+    const gap = interrupted || uncovered === true || (behind && (this.historyFloor === undefined || isLaterEventId(this.historyFloor, position)))
     const frames = gap ? [] : this.history.map(({ frame }) => frame).filter(frame => frame.id && isLaterEventId(frame.id, position))
     this.send('recovered', { to, frames, gap, cursor: this.replay })
     this.publishState(to, true)
@@ -631,6 +661,9 @@ export class TabSharing {
     const { from, type, value } = message
     if (type === 'peer' && peer(value) && (message.discover === undefined || typeof message.discover === 'boolean')) {
       const previous = this.peers.get(from)
+      const returning = this.leader && this.ownsLeadership() && !previous && message.discover !== true && value.cursor !== undefined
+      const interrupted = returning && value.topics.some(({ key }) => !this.topicCoverage.has(key))
+      if (this.release && !this.leader && this.ownsLeadership()) this.collectingPeers.add(from)
       this.peers.set(from, { ...value, seen: Date.now() })
       if (!previous || previous.hidden !== value.hidden || JSON.stringify(previous.topics) !== JSON.stringify(value.topics)) {
         this.updateLeader()
@@ -639,6 +672,7 @@ export class TabSharing {
         JSON.stringify(previous.topics.map(topic => topic.key)) !== JSON.stringify(value.topics.map(topic => topic.key))) {
         this.publishState(from)
       }
+      if (returning && value.cursor !== undefined) this.recover(from, value.cursor, interrupted)
       return
     }
     if (type === 'goodbye') {
@@ -647,8 +681,9 @@ export class TabSharing {
     }
     const epoch = message.epoch
     if (typeof epoch !== 'number' || !Number.isSafeInteger(epoch) || epoch < 1) return
-    const directedState = type === 'state' && message.to === this.id && state(value)
-    if ((type === 'leader' || directedState) &&
+    const validState = type === 'state' && (message.to === undefined || message.to === this.id) && state(value)
+    const discovery = !this.leaderId && (validState || (type === 'frame' && message.to === undefined && frame(value)))
+    if ((type === 'leader' || discovery || (validState && message.to === this.id)) &&
       (epoch > this.epoch || (epoch === this.epoch && from >= this.epochOwner))) {
       const changed = this.leaderId !== from || this.epoch !== epoch
       this.epoch = epoch
@@ -657,19 +692,30 @@ export class TabSharing {
       this.seenLeader = true
       if (changed) {
         this.host.demote()
+        this.leaderReady = false
         this.recoveryRequested = false
         for (const resolve of this.pending.values()) resolve(false)
         this.announce()
       }
       this.arm()
-      if (type === 'leader') return
+      if (type === 'leader') {
+        if (message.ready === true) {
+          this.leaderReady = true
+          this.flushAuthorization()
+        }
+        return
+      }
     }
     if (this.release) {
       if (message.to !== this.id || epoch !== this.term || this.term !== this.epoch ||
         this.leaderId !== this.id || !this.peers.has(from)) return
       if (type === 'probe') this.send('pulse', { to: from })
       if (type === 'recover' && this.leader && cursor(message.cursor)) this.recover(from, message.cursor)
-      if (type === 'reauthorize' && (message.name === undefined || typeof message.name === 'string')) this.leader?.reauthorize(message.name)
+      if (type === 'reauthorize' && this.leader && (message.name === undefined || typeof message.name === 'string')) {
+        this.leader.reauthorize(message.name)
+        this.publishState()
+        this.send('reauthorized', { to: from, name: message.name })
+      }
       if (type === 'whisper' && key(message.key) && !message.key.startsWith('public:') &&
         this.peers.get(from)?.topics.some(topic => topic.key === message.key) &&
         typeof message.event === 'string' && message.event.startsWith('client-') &&
@@ -680,13 +726,17 @@ export class TabSharing {
     }
     if (from !== this.leaderId || epoch !== this.epoch || (message.to !== undefined && message.to !== this.id)) return
     this.arm()
+    if (type === 'reauthorized' && message.to === this.id && (message.name === undefined || typeof message.name === 'string') &&
+      this.authorization.get(message.name) === epoch) this.authorization.delete(message.name)
     if (type === 'state' && state(value) && (message.to === this.id || message.to === undefined)) {
+      this.leaderReady = true
+      this.flushAuthorization()
       if (this.restoring && !this.recoveryRequested && this.replay !== undefined) {
         this.recoveryRequested = this.request('recover', { cursor: this.replay })
       }
       this.applyState(value)
     }
-    if (type === 'recovered' && message.to === this.id && this.recoveryRequested &&
+    if (type === 'recovered' && message.to === this.id &&
       typeof message.gap === 'boolean' && Array.isArray(message.frames) && message.frames.length <= 256 &&
       message.frames.every(frame) && (message.cursor === undefined || cursor(message.cursor))) {
       this.restoring = false
