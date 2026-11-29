@@ -400,7 +400,7 @@ it('reports an oversized private subscription and waits for the channel set to c
   await wait(100)
 
   expect(error).toHaveBeenCalledExactlyOnceWith(expect.any(Error))
-  expect(error.mock.calls[0]?.[0]?.message).toMatch(/2 private channels.*multi-topic token/i)
+  expect(error.mock.calls[0]?.[0]?.message).toMatch(/2 token-protected channels.*multi-topic token/i)
   expect(FakeEventSource.instances).toHaveLength(0)
   expect(vi.getTimerCount()).toBe(0)
 

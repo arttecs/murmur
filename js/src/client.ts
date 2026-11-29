@@ -27,7 +27,7 @@ export interface AuthorizationToken {
   channels?: string[]
 }
 
-/** Issues tokens for all or a subset of the requested private topics. */
+/** Issues tokens for all or a subset of the requested token-protected topics. */
 export type Authorizer = (channels: string[], signal: AbortSignal) => Promise<AuthorizationToken | AuthorizationToken[]>
 
 /** Configures the Murmur client. */
@@ -35,7 +35,7 @@ export interface MurmurOptions extends Partial<RetryOptions> {
   /** The full server-sent events endpoint. */
   url: string
 
-  /** The endpoint that issues tokens for private topics. */
+  /** The endpoint that issues tokens for token-protected topics. */
   authEndpoint?: string
 
   /** Options for the built-in authorization request. */
@@ -173,6 +173,7 @@ type JoinedTopic = {
 /** The prefix that identifies a private topic on the server. */
 const privatePrefix = 'private-'
 
+/** Reports whether a wire topic needs a signed grant. */
 function requiresToken(topic: string): boolean {
   return topic.startsWith(privatePrefix) || topic.startsWith(presencePrefix)
 }
@@ -310,8 +311,11 @@ export class Murmur {
 
   /** Capabilities announced on the current connection. */
   protected readonly capabilities = new Set<string>()
+  /** Presence support announced by the current stream. */
   protected presenceSupported?: boolean
-  protected readonly unsupportedPresence = new Set<string>()
+
+  /** Channel instances already notified of an unsupported stream. */
+  protected readonly unsupportedPresence = new WeakSet<PresenceChannel>()
 
   /** Presence joins that were left locally before the server removed their topics. */
   protected readonly presenceAwaitingRemoval = new Set<string>()
@@ -619,7 +623,6 @@ export class Murmur {
     }
     this.cachedTokens.clear()
     this.deniedTopics.clear()
-    this.unsupportedPresence.clear()
     this.updateEvents()
     this.reportPreparation('disconnected')
     this.preparationListeners.clear()
@@ -1148,7 +1151,7 @@ export class Murmur {
     if (!this.eventSourceFits) {
       this.reportPreparation('failed')
       this.emit('error', new Error(
-        `Murmur subscription URL exceeds the request budget with ${privateTopics.length} private channels requested. Use a multi-topic token for large private subscriptions or reduce the topic list.`,
+        `Murmur subscription URL exceeds the request budget with ${privateTopics.length} token-protected channels requested. Use a multi-topic token for large protected subscriptions or reduce the topic list.`,
       ))
       return
     }
@@ -1193,7 +1196,7 @@ export class Murmur {
     }))
   }
 
-  /** Records valid tokens or marks only the requested private topics denied. */
+  /** Records valid tokens or marks only the requested token-protected topics denied. */
   protected async authorizeTopics(
     topics: string[],
     signal: AbortSignal,
@@ -1453,12 +1456,11 @@ export class Murmur {
     }
   }
 
-  /** Reports missing presence support once for each topic in this client. */
+  /** Reports missing presence support once for each channel instance. */
   protected reportUnsupportedPresence(channel: PresenceChannel): void {
     if (this.presenceSupported !== false || this.deniedTopics.has(channel.name)) return
-    channel.clearMembers()
-    if (this.unsupportedPresence.has(channel.name)) return
-    this.unsupportedPresence.add(channel.name)
+    if (this.unsupportedPresence.has(channel)) return
+    this.unsupportedPresence.add(channel)
     channel.reportPresenceError('unsupported')
   }
 

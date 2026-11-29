@@ -533,7 +533,7 @@ it('registers presence names through fallback and reconnect until the last prese
   })
   const events = ['members', 'joined', 'left', 'failed'].map(name => `murmur.presence.${name}`)
   try {
-    m.channel('public-room')
+    m.channel('public-room').listen('.murmur.presence.members', vi.fn())
     m.presence('room')
     await vi.waitFor(() => expect(sources).toHaveLength(1))
     for (const event of events) expect(added).toHaveBeenCalledWith(event, expect.any(Function))
