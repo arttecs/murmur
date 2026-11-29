@@ -50,6 +50,8 @@ class WhisperHandler
 
     private int $pending = 0;
 
+    private int|float|null $lastStaleReport = null;
+
     public function __construct(
         private ServerConfig $config,
         private SubscriptionRegistry $registry,
@@ -125,7 +127,11 @@ class WhisperHandler
         if ($retry !== null) {
             return new ChangeResult(429, retryAfter: $retry);
         }
-        if ($this->relay === null || ! $this->relay->healthy()) {
+        if ($this->relay instanceof RedisSubscriptionRelay) {
+            if (! $this->relay->whisperHealthy()) {
+                return new ChangeResult(503);
+            }
+        } elseif ($this->relay === null || ! $this->relay->healthy()) {
             return $this->notFound();
         }
         if ($this->pending >= 1000) {
@@ -156,6 +162,9 @@ class WhisperHandler
             ->then(function (?array $reply) use ($request, &$late): ChangeResult {
                 if ($reply === null && $late) {
                     $this->metrics->increment('murmur_relay_timeouts_total');
+                }
+                if ($this->relay instanceof RedisSubscriptionRelay && $reply === RedisSubscriptionRelay::WHISPER_UNAVAILABLE) {
+                    return new ChangeResult(503);
                 }
                 $verified = $reply === null ? null : $this->envelope->verifyReply($request, $reply);
 
@@ -214,7 +223,8 @@ class WhisperHandler
         if ($coverage === null) {
             return new ChangeResult(403, ['error' => 'forbidden_topic']);
         }
-        if ($this->fanout !== null && ! $this->fanout->canPublish()) {
+        if (($this->fanout !== null && ! $this->fanout->canPublish())
+            || ($this->relay instanceof RedisSubscriptionRelay && ! $this->relay->whisperHealthy())) {
             return new ChangeResult(503);
         }
         $envelope = ['topic' => $input->topic, 'data' => $input->data, 'whisper' => true];
@@ -237,7 +247,7 @@ class WhisperHandler
         } else {
             $message = json_encode([$input->topic, (int) floor(microtime(true) * 1000), $handle, $input->event, $data], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR);
             try {
-                $this->fanout->broadcast(hash_hmac('sha256', $message, $this->key).'.'.$message, $this->config->relayTimeoutSeconds)
+                $this->fanout->broadcast($input->topic."\n".hash_hmac('sha256', $message, $this->key).'.'.$message, $this->config->relayTimeoutSeconds)
                     ->then(function (int $subscribers): void {
                         if ($subscribers === 0) {
                             throw new RuntimeException('Redis whisper publish reached no subscribers.');
@@ -253,7 +263,7 @@ class WhisperHandler
         return new ChangeResult(202);
     }
 
-    /** Verify the signed envelope before delivering on the shared channel. */
+    /** Skip unrelated topics before authenticating the fan-out message. */
     public function receiveFanout(string $wire): void
     {
         if (strlen($wire) > 8 * $this->config->maxWhisperBytes + 2 * $this->config->presenceMaxMemberBytes + 1024) {
@@ -261,24 +271,39 @@ class WhisperHandler
 
             return;
         }
+        $prefixLength = strcspn($wire, "\n", 0, 201);
+        if ($prefixLength === 0 || $prefixLength > 200 || ($wire[$prefixLength] ?? null) !== "\n") {
+            $this->drop('unauthenticated');
+
+            return;
+        }
+        $prefix = substr($wire, 0, $prefixLength);
+        if (! $this->hub->hasSubscribers($prefix)) {
+            return;
+        }
+
+        $wire = substr($wire, $prefixLength + 1);
         $message = substr($wire, 65);
         $payload = substr($wire, 64, 1) === '.' && hash_equals(hash_hmac('sha256', $message, $this->key), substr($wire, 0, 64))
             ? json_decode($message, true) : null;
         [$topic, $sentAt, $handle, $event, $data] = is_array($payload) && array_is_list($payload) && count($payload) === 5
             ? $payload : [null, null, null, null, null];
         if (! is_string($handle) || preg_match('/\A[0-9a-f]{32}\z/', $handle) !== 1 || ! self::validEvent($event)
-            || ! is_string($topic) || ! Topic::isValid($topic) || ! Topic::requiresToken($topic)
+            || $topic !== $prefix || ! Topic::isValid($topic) || ! Topic::requiresToken($topic)
             || ! is_int($sentAt) || ! is_string($data)) {
             $this->drop('unauthenticated');
 
             return;
         }
-        if (abs(microtime(true) * 1000 - $sentAt) > 60000) {
+        $skew = microtime(true) * 1000 - $sentAt;
+        if (abs($skew) > 60000) {
             $this->drop('stale');
+            $now = hrtime(true);
+            if ($this->lastStaleReport === null || $now - $this->lastStaleReport >= 60_000_000_000) {
+                $this->lastStaleReport = $now;
+                ErrorReporter::report(new RuntimeException(sprintf('Dropped stale whisper with observed clock skew of %+.0f ms.', $skew)), force: true);
+            }
 
-            return;
-        }
-        if (! $this->hub->hasSubscribers($topic)) {
             return;
         }
         $envelope = json_decode($data);

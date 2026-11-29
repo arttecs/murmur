@@ -4,6 +4,7 @@ namespace Arttecs\Murmur\Server\Relay;
 
 use Arttecs\Murmur\Contracts\SubscriptionRelay;
 use Arttecs\Murmur\Server\ErrorReporter;
+use Arttecs\Murmur\Server\RateLimiter;
 use Closure;
 use Clue\React\Redis\Client;
 use Clue\React\Redis\Factory;
@@ -40,9 +41,19 @@ class RedisSubscriptionRelay implements SubscriptionRelay
 
     private int $whisperMessageBytes;
 
-    private ?self $whisperPublisher = null;
+    private ?self $whisperRelay = null;
 
     private int $pendingWhispers = 0;
+
+    public const WHISPER_UNAVAILABLE = ['whisper_transport_unavailable' => true];
+
+    private bool $whisperChannel = false;
+
+    private ?Closure $receiveWhisper = null;
+
+    private ?RateLimiter $whisperIngress = null;
+
+    private ?Closure $dropWhisper = null;
 
     /** Loop shared by the two Redis clients and relay timers. */
     protected LoopInterface $loop;
@@ -114,6 +125,27 @@ class RedisSubscriptionRelay implements SubscriptionRelay
         $this->start($node);
     }
 
+    /** Start the independent Redis subscriber and writer for forwarded whispers. */
+    public function listenForWhispers(string $node, int $rate, Closure $onDrop): void
+    {
+        if ($this->closed || $this->whisperRelay !== null || ! self::hex($node, 16)) {
+            return;
+        }
+
+        $lane = $this->whisperRelay = new self($this->redisUrl, $this->prefix, $this->loop);
+        $lane->whisperChannel = true;
+        $lane->receiveWhisper = fn (string $message) => $this->receiveMessage($message, true);
+        $this->whisperIngress = new RateLimiter($rate);
+        $this->dropWhisper = $onDrop;
+        $lane->start($node);
+    }
+
+    /** Report whether the independent whisper subscriber can receive replies. */
+    public function whisperHealthy(): bool
+    {
+        return $this->whisperRelay?->healthy() ?? false;
+    }
+
     /** Start the subscriber after configuring the message handler. */
     protected function start(string $node): void
     {
@@ -126,7 +158,9 @@ class RedisSubscriptionRelay implements SubscriptionRelay
     {
         try {
             $client = $this->subscriber = (new Factory($this->loop))->createLazyClient($this->redisUrl);
-            $client->on('message', fn (string $channel, string $message) => $this->receive($message));
+            $client->on('message', $this->receiveWhisper === null
+                ? fn (string $channel, string $message) => $this->receive($message)
+                : fn (string $channel, string $message) => ($this->receiveWhisper)($message));
             $client->on('unsubscribe', $this->reconnect(...));
             timeout($client->subscribe($this->channel($this->node)), 5.0, $this->loop)->then(
                 function () use ($client): void {
@@ -207,7 +241,10 @@ class RedisSubscriptionRelay implements SubscriptionRelay
     {
         $whisper = ($request['type'] ?? null) === 'whisper';
         $pending = $whisper ? $this->pendingWhispers : count($this->pending) - $this->pendingWhispers;
-        if (! $this->healthy() || ! self::hex($node, 16) || ! is_finite($timeoutSeconds) || $timeoutSeconds <= 0 || $pending >= 1000) {
+        if ($whisper && ! $this->whisperHealthy()) {
+            return resolve(self::WHISPER_UNAVAILABLE);
+        }
+        if ((! $whisper && ! $this->healthy()) || ! self::hex($node, 16) || ! is_finite($timeoutSeconds) || $timeoutSeconds <= 0 || $pending >= 1000) {
             return resolve(null);
         }
 
@@ -223,9 +260,9 @@ class RedisSubscriptionRelay implements SubscriptionRelay
             $this->pendingWhispers += (int) $whisper;
 
             $this->publish($node, 'request', $id, $request, $timeoutSeconds, $whisper)->then(
-                function ($receivers) use ($id): void {
+                function ($receivers) use ($id, $whisper): void {
                     if ($receivers === 0 && isset($this->pending[$id])) {
-                        $this->settle($id, null);
+                        $this->settle($id, $whisper ? self::WHISPER_UNAVAILABLE : null);
                     }
                 },
                 fn () => $this->settle($id, null),
@@ -252,9 +289,9 @@ class RedisSubscriptionRelay implements SubscriptionRelay
             throw new InvalidArgumentException('Subscription relay envelope exceeds its size limit.');
         }
 
-        $publisher = $whisper ? ($this->whisperPublisher ??= new self($this->redisUrl, $this->prefix, $this->loop)) : $this;
+        $publisher = $whisper ? $this->whisperRelay : $this;
 
-        return $publisher->publishRaw($this->channel($node), $message, $deadline);
+        return $publisher->publishRaw($publisher->channel($node), $message, $deadline);
     }
 
     /** Encode the transport wrapper using the same rules for sizing and sending. */
@@ -291,12 +328,18 @@ class RedisSubscriptionRelay implements SubscriptionRelay
     /** Dispatch a validated envelope, containing all failures within the callback. */
     protected function receive(string $message): void
     {
+        $this->receiveMessage($message, false);
+    }
+
+    /** Validate that the transport message belongs to the receiving channel. */
+    private function receiveMessage(string $message, bool $whisperLane): void
+    {
         if ($this->closed) {
             return;
         }
 
         try {
-            $data = strlen($message) <= max($this->maxMessageBytes, $this->whisperMessageBytes) ? json_decode($message, true, 16) : null;
+            $data = strlen($message) <= ($whisperLane ? max($this->baseMessageBytes, $this->whisperMessageBytes) : $this->maxMessageBytes) ? json_decode($message, true, 16) : null;
             $type = $data['type'] ?? null;
             $id = $data['id'] ?? null;
             $from = $data['from'] ?? null;
@@ -310,11 +353,26 @@ class RedisSubscriptionRelay implements SubscriptionRelay
             }
 
             if ($type === 'reply') {
-                if (($this->pending[$id][0] ?? null) === $from) {
+                if (($this->pending[$id][0] ?? null) === $from && $this->pending[$id][3] === $whisperLane
+                    && $payload !== self::WHISPER_UNAVAILABLE) {
                     $this->settle($id, $payload);
                 }
 
                 return;
+            }
+
+            if ($whisper !== $whisperLane) {
+                return;
+            }
+            if ($whisperLane) {
+                if (($payload['from'] ?? null) !== $from) {
+                    return;
+                }
+                if ($this->whisperIngress->attempt($from, hrtime(true) / 1e9) !== null) {
+                    ($this->dropWhisper)();
+
+                    return;
+                }
             }
 
             $reply = ($this->handler)($payload);
@@ -355,7 +413,7 @@ class RedisSubscriptionRelay implements SubscriptionRelay
     /** Form the Redis channel for a validated node address. */
     protected function channel(string $node): string
     {
-        return $this->prefix.':'.$node;
+        return $this->prefix.':'.$node.($this->whisperChannel ? ':whisper' : '');
     }
 
     /** Check a fixed-width hexadecimal address or correlation ID. */
@@ -390,9 +448,9 @@ class RedisSubscriptionRelay implements SubscriptionRelay
 
         $this->subscriber?->close();
         $this->commands?->close();
-        $this->whisperPublisher?->close();
-        $this->whisperPublisher = null;
+        $this->whisperRelay?->close();
+        $this->whisperRelay = null;
         $this->subscriber = $this->commands = null;
-        $this->handler = null;
+        $this->handler = $this->receiveWhisper = null;
     }
 }
