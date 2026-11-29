@@ -243,6 +243,12 @@ class WorkerOutput
         return $this->ready;
     }
 
+    /** Report how many appended events a ready worker tolerates without a reset. */
+    public function room(): ?int
+    {
+        return $this->ready && $this->cursor !== null ? $this->log->room($this->cursor) : null;
+    }
+
     /** Check the destination delivery budget. */
     public function canWhisper(string $frame): bool
     {

@@ -42,8 +42,8 @@ class Sequencer
     /** Divide retained history between releases and concurrent worker traffic. */
     protected const RELEASE_HEADROOM = 2;
 
-    /** Maximum entries released per monitor tick. */
-    protected int $releaseBudget;
+    /** Frames written to workers for membership releases per monitor tick. */
+    protected const RELEASE_WRITES = 20_000;
 
     /** Central membership store when presence is enabled. */
     protected ?SequencedPresence $presence;
@@ -58,11 +58,9 @@ class Sequencer
         protected int $memberBytes = Member::DEFAULT_MAX_BYTES,
         protected int $whisperBytes = 0,
         protected ?int $inboundFrameLimit = null,
-        int $workers = 1,
     ) {
         $this->lastCheck = hrtime(true);
         $this->presence = $maxMembers > 0 ? new SequencedPresence($log, $maxMembers, $memberBytes) : null;
-        $this->releaseBudget = max(1, intdiv($log->capacity(), self::RELEASE_HEADROOM * $workers));
     }
 
     /** Get the maximum frame sent to a worker. */
@@ -114,7 +112,7 @@ class Sequencer
             }
             $output->checkProgress($now, $this->stallSeconds);
         }
-        $this->presence?->release($this->releaseBudget);
+        $this->presence?->release($this->releaseBudget());
         $this->pump();
         foreach ($this->routes as $origin => $requests) {
             foreach ($requests as $request => [, $node, $deadline, $whisper]) {
@@ -230,6 +228,25 @@ class Sequencer
             }
             $this->pump();
         }
+    }
+
+    /**
+     * Size one tick of membership releases.
+     *
+     * Releases use at most half of the history that the slowest ready worker
+     * can still let pass, and a fixed number of frame writes across workers.
+     */
+    protected function releaseBudget(): int
+    {
+        $budget = intdiv(self::RELEASE_WRITES, max(1, count($this->outputs)));
+        foreach ($this->outputs as $output) {
+            $room = $output->room();
+            if ($room !== null) {
+                $budget = min($budget, intdiv($room, self::RELEASE_HEADROOM));
+            }
+        }
+
+        return max(1, $budget);
     }
 
     /** Validate and serialize a presence operation with publishes. */

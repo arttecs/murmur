@@ -343,7 +343,7 @@ class ServeCommand extends Command
                 $sequencer = new Sequencer(new BatchLog($log->capacity()), $config->maxTopicsPerPublish, WorkerProtocol::frameLimit($config->maxPayloadBytes, $config->maxTopicsPerPublish, $config->maxTopicsPerConnection, $config->presenceMaxMemberBytes, $config->presenceMaxMembers, $config->maxWhisperBytes),
                     maxMembers: $config->presence ? $config->presenceMaxMembers : 0, memberBytes: $config->presenceMaxMemberBytes,
                     whisperBytes: $config->clientEvents ? WorkerProtocol::whisperLimit($config->maxWhisperBytes, $config->presenceMaxMemberBytes) : 0,
-                    inboundFrameLimit: WorkerProtocol::frameLimit($config->maxPayloadBytes, $config->maxTopicsPerPublish, $config->maxTopicsPerConnection, $config->presenceMaxMemberBytes, 0, $config->maxWhisperBytes), workers: $count);
+                    inboundFrameLimit: WorkerProtocol::frameLimit($config->maxPayloadBytes, $config->maxTopicsPerPublish, $config->maxTopicsPerConnection, $config->presenceMaxMemberBytes, 0, $config->maxWhisperBytes));
             } else {
                 if ($config->liveSubscriptions && ! $hasRelay) {
                     throw new InvalidArgumentException('Several Murmur workers require a subscription relay when live subscriptions are enabled.');
