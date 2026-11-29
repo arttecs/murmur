@@ -56,7 +56,9 @@ class Connection
 
         $this->stream->on('drain', $this->handleDrain(...));
 
-        $this->stream->on('error', fn () => $this->close('error'));
+        if (! $this->stream instanceof DirectSseWriter) {
+            $this->stream->on('error', fn () => $this->close('error'));
+        }
         $this->stream->on('close', [$this, 'close']);
     }
 
