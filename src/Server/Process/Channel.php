@@ -39,6 +39,7 @@ class Channel
         protected ReadableStreamInterface $input,
         protected WritableStreamInterface $output,
         protected int $maxFrameBytes = self::MAX_FRAME_BYTES,
+        protected ?int $maxWriteFrameBytes = null,
     ) {
         $output->on('drain', function (): void {
             $this->bufferedBytes = 0;
@@ -46,7 +47,7 @@ class Channel
     }
 
     /** Open and verify the channel inherited by the serving child. */
-    public static function inherited(LoopInterface $loop, ?int $maxFrameBytes = null): self
+    public static function inherited(LoopInterface $loop, ?int $maxFrameBytes = null, ?int $maxWriteFrameBytes = null): self
     {
         $input = @fopen('php://fd/'.self::INPUT, 'rb');
         $output = @fopen('php://fd/'.self::OUTPUT, 'wb');
@@ -67,6 +68,7 @@ class Channel
             new ReadableResourceStream($input, $loop),
             new WritableResourceStream($output, $loop, $maxFrameBytes === null ? null : 1),
             $maxFrameBytes ?? self::MAX_FRAME_BYTES,
+            $maxWriteFrameBytes,
         );
     }
 
@@ -164,8 +166,14 @@ class Channel
     /** Check the frame and outbound backlog budgets without writing. */
     public function canSend(int $length): bool
     {
-        return $this->writable() && $length <= $this->maxFrameBytes
+        return $this->writable() && $length <= ($this->maxWriteFrameBytes ?? $this->maxFrameBytes)
             && ($this->backlogLimit === null || $this->bufferedBytes + $length <= max($this->backlogLimit, $length));
+    }
+
+    /** Check that an ephemeral write leaves room for reliable traffic. */
+    public function canSendWithReserve(int $payloadBytes, int $reserve): bool
+    {
+        return $this->backlogLimit === null || $this->bufferedBytes + $payloadBytes <= $this->backlogLimit - $reserve;
     }
 
     /** Encode a header followed by an optional opaque JSON payload. */
@@ -183,7 +191,7 @@ class Channel
     /** Check the wire length of a complete frame. */
     public function fits(string $frame): bool
     {
-        return strlen($frame) <= $this->maxFrameBytes;
+        return strlen($frame) <= ($this->maxWriteFrameBytes ?? $this->maxFrameBytes);
     }
 
     /** Write a checked frame and report whether the pipe can accept more. */

@@ -29,7 +29,7 @@ function atomicTestWrite(string $path, string $contents): void
 /** @internal */
 class ServeWorkersTestServiceProvider extends ServiceProvider
 {
-    /** Bind worker two to a test port when deterministic placement is required. */
+    /** Bind additional workers to test ports when deterministic placement is required. */
     public function register(): void
     {
         if (getenv('MURMUR_TEST_SECOND_PORT')) {
@@ -39,8 +39,13 @@ class ServeWorkersTestServiceProvider extends ServiceProvider
                 public function makeConfig(): ServerConfig
                 {
                     $config = parent::makeConfig();
-                    if ($this->internalWorkerIndex() === 2) {
-                        return new ServerConfig(...array_replace(get_object_vars($config), ['port' => (int) getenv('MURMUR_TEST_SECOND_PORT')]));
+                    $port = match ($this->internalWorkerIndex()) {
+                        2 => getenv('MURMUR_TEST_SECOND_PORT'),
+                        3 => getenv('MURMUR_TEST_THIRD_PORT'),
+                        default => false,
+                    };
+                    if ($port !== false) {
+                        return new ServerConfig(...array_replace(get_object_vars($config), ['port' => (int) $port]));
                     }
 
                     return $config;

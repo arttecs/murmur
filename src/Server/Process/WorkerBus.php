@@ -11,6 +11,8 @@ use React\Promise\Deferred;
 use React\Promise\PromiseInterface;
 use RuntimeException;
 
+use function React\Promise\resolve;
+
 /**
  * Bootstrap a worker replica and forward validated publish batches.
  *
@@ -27,11 +29,41 @@ class WorkerBus
     /** Maximum buffered bytes for worker requests to the supervisor. */
     protected const OUTBOUND_BYTES = 8_388_608;
 
+    /** Concurrent presence operations, in a separate pool from publishes. */
+    public const PRESENCE_PENDING = 2048;
+
+    /** Concurrent whisper admissions. */
+    public const WHISPER_PENDING = 32;
+
+    /** Bytes reserved for pending whisper payloads, allowing one larger payload. */
+    protected const WHISPER_PENDING_BYTES = 262_144;
+
+    /** Cooldown after an unsuccessful admission. */
+    protected const WHISPER_RETRY_NS = 10_000_000;
+
+    /** Concurrent publish requests. */
+    protected const PUBLISH_PENDING = 2048;
+
+    /** Payload bytes in outstanding whisper requests. */
+    protected int $pendingWhisperBytes = 0;
+
+    /** Outstanding whisper requests. */
     protected int $pendingWhispers = 0;
 
+    /** Earliest monotonic retry time. */
     protected int $whisperRetryAt = 0;
 
+    /** Consumer of a whisper delivery. */
     protected ?Closure $receiveWhisper = null;
+
+    /** Consumer of per-destination delivery drops. */
+    protected ?Closure $recordWhisperDrops = null;
+
+    /** Separate tracker for presence operations. */
+    protected PendingRequests $presenceRequests;
+
+    /** Separate tracker for ephemeral requests. */
+    protected PendingRequests $whisperRequests;
 
     /** The tracker for publisher acknowledgements. */
     protected PendingRequests $requests;
@@ -53,10 +85,14 @@ class WorkerBus
     ) {
         $channel->limitBacklog($outboundBytes);
         $this->requests = new PendingRequests($loop, $channel);
+        $this->presenceRequests = new PendingRequests($loop, $channel);
+        $this->whisperRequests = new PendingRequests($loop, $channel);
         $this->log->setBarrier($this->barrier(...));
         $channel->receive($this->receive(...));
         $channel->onClose(function (): void {
             $this->requests->close();
+            $this->presenceRequests->close();
+            $this->whisperRequests->close();
             $this->log->close();
         });
     }
@@ -110,49 +146,61 @@ class WorkerBus
             }
 
             return true;
-        }, lost: 504, maxPending: 2048);
+        }, lost: 504, maxPending: self::PUBLISH_PENDING);
     }
 
-    public function listenForWhispers(Closure $receive): void
+    /** Register delivery and drop consumers. */
+    public function listenForWhispers(Closure $receive, ?Closure $recordDrops = null): void
     {
         $this->receiveWhisper = $receive;
+        $this->recordWhisperDrops = $recordDrops;
     }
 
+    /** Check whether new ephemeral requests can be sent. */
     public function canWhisper(): bool
     {
-        return $this->channel->canSend(1) && $this->pendingWhispers < 32 && hrtime(true) >= $this->whisperRetryAt;
+        return $this->channel->canSend(1) && $this->pendingWhispers < self::WHISPER_PENDING && hrtime(true) >= $this->whisperRetryAt;
     }
 
     /** Submit ephemeral traffic directly with no retry queue. */
     public function whisper(string $message, float $timeout): PromiseInterface
     {
-        $this->pendingWhispers++;
+        $bytes = strlen($message);
+        if (! $this->canWhisper() || $this->pendingWhisperBytes + $bytes > max(self::WHISPER_PENDING_BYTES, $bytes)
+            || ! $this->channel->canSendWithReserve($bytes, self::WHISPER_PENDING_BYTES)) {
+            return resolve(0);
+        }
 
-        return $this->requests->send([
+        $this->pendingWhispers++;
+        $this->pendingWhisperBytes += $bytes;
+
+        return $this->whisperRequests->send([
             'type' => 'whisper_send', 'data' => $message,
             'deadline' => hrtime(true) + (int) ($timeout * 1e9),
         ], $timeout, static fn (array $reply): bool => ($reply['type'] ?? null) === 'whisper_result'
-            && is_bool($reply['accepted'] ?? null), maxPending: 2048)
+            && is_bool($reply['accepted'] ?? null))
             ->then(function (?bool $accepted): int {
                 if ($accepted !== true) {
-                    $this->whisperRetryAt = hrtime(true) + 10_000_000;
+                    $this->whisperRetryAt = hrtime(true) + self::WHISPER_RETRY_NS;
                 }
 
                 return (int) $accepted;
             })
-            ->finally(function (): void {
+            ->finally(function () use ($bytes): void {
                 $this->pendingWhispers--;
+                $this->pendingWhisperBytes -= $bytes;
             });
     }
 
     /** Send a bounded presence operation. The tracker retries a failed leave. */
     public function presence(array $operation): PromiseInterface
     {
-        return $this->requests->send($operation + ['deadline' => hrtime(true) + self::PUBLISH_DEADLINE_NS],
+        return $this->presenceRequests->send($operation + ['deadline' => hrtime(true) + self::PUBLISH_DEADLINE_NS],
             static::PUBLISH_TIMEOUT, static fn (array $message): bool => ($message['type'] ?? null) === 'presence_result',
-            lost: false, maxPending: 2048);
+            lost: false, maxPending: self::PRESENCE_PENDING);
     }
 
+    /** Whether the supervisor channel can still send requests. */
     public function connected(): bool
     {
         return $this->channel->writable();
@@ -205,13 +253,17 @@ class WorkerBus
         } elseif ($type === 'published') {
             $this->requests->receive($message, $message['ids'] ?? null);
         } elseif ($type === 'whisper_result') {
-            $this->requests->receive($message, $message['accepted'] ?? null);
+            $drops = $message['drops'] ?? 0;
+            if (is_int($drops) && $drops > 0 && $this->recordWhisperDrops !== null) {
+                ($this->recordWhisperDrops)($drops);
+            }
+            $this->whisperRequests->receive($message, $message['accepted'] ?? null);
         } elseif ($type === 'whisper' && is_string($message['data'] ?? null)) {
             if ($this->receiveWhisper !== null) {
                 ($this->receiveWhisper)($message['data']);
             }
         } elseif ($type === 'presence_result') {
-            $this->requests->receive($message, $message);
+            $this->presenceRequests->receive($message, $message);
         } elseif ($type === 'rejected') {
             $this->requests->receive($message, 503);
         } elseif ($type === 'barrier_done') {

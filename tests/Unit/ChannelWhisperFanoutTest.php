@@ -34,3 +34,18 @@ it('delivers channel fan-out through the listener and reports admission backpres
     $input->write(Channel::encode(['type' => 'whisper', 'data' => 'closed']));
     expect($messages)->toBe(['remote', 'local']);
 });
+
+it('enforces pending whisper count and byte budgets independently', function (int $bytes, int $expected) {
+    $input = new ThroughStream;
+    $output = new ThroughStream;
+    $bus = new WorkerBus(new Channel($input, $output, 512_000), new StreamSelectLoop, new ReplicaEventLog(10));
+    $frames = 0;
+    $output->on('data', function () use (&$frames): void {
+        $frames++;
+    });
+    foreach (range(1, 33) as $index) {
+        $bus->whisper(str_repeat('x', $bytes), 1);
+    }
+    expect($frames)->toBe($expected);
+    $input->close();
+})->with([[10, 32], [150_000, 1]]);

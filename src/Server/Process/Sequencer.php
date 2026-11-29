@@ -50,22 +50,30 @@ class Sequencer
         int $maxMembers = 0,
         protected int $memberBytes = Member::DEFAULT_MAX_BYTES,
         protected int $whisperBytes = 0,
+        int $presenceEntries = PHP_INT_MAX,
+        protected ?int $inboundFrameLimit = null,
     ) {
         $this->lastCheck = hrtime(true);
-        $this->presence = $maxMembers > 0 ? new SequencedPresence($log, $maxMembers, $memberBytes) : null;
+        $this->presence = $maxMembers > 0 ? new SequencedPresence($log, $maxMembers, $memberBytes, $presenceEntries) : null;
     }
 
-    /** Get the maximum accepted frame length. */
+    /** Get the maximum frame sent to a worker. */
     public function frameLimit(): int
     {
         return $this->frameLimit;
+    }
+
+    /** Get the maximum frame accepted from a worker. */
+    public function inboundFrameLimit(): int
+    {
+        return $this->inboundFrameLimit ?? $this->frameLimit;
     }
 
     /** Start a worker at the oldest retained batch. */
     public function attach(Channel $channel, Closure $kill): string
     {
         $worker = sprintf('%032x', ++$this->incarnation);
-        $this->outputs[$worker] = new WorkerOutput($channel, $this->log, $kill, fn () => $this->presence?->clear($worker));
+        $this->outputs[$worker] = new WorkerOutput($channel, $this->log, $kill, $this->frameLimit);
         $channel->onClose(fn () => $this->detach($worker));
 
         return $worker;
@@ -171,26 +179,35 @@ class Sequencer
         }
     }
 
-    /** Admit a whisper only if all other workers can accept it. */
+    /** Route an admitted whisper to ready destinations with room. */
     protected function receiveWhisper(string $worker, string $request, WorkerOutput $output, array $message): void
     {
         $data = $message['data'] ?? null;
         $deadline = $message['deadline'] ?? null;
         if ($this->whisperBytes === 0 || ! is_string($data) || strlen($data) > $this->whisperBytes || ! is_int($deadline)
             || ! WorkerProtocol::validWhisper($data)) {
-            ErrorReporter::report(new InvalidArgumentException('Invalid Murmur worker whisper request.'));
+            $output->whisperResult($request, false);
 
             return;
         }
 
         $frame = Channel::encode(['type' => 'whisper', 'data' => $data]);
         $accepted = $deadline > hrtime(true);
-        $destinations = $this->outputs;
-        unset($destinations[$worker]);
-        foreach ($destinations as $destination) {
-            $accepted = $accepted && $destination->canWhisper($frame);
+        $destinations = [];
+        $drops = 0;
+        if ($accepted) {
+            foreach ($this->outputs as $id => $destination) {
+                if ($id === $worker || ! $destination->isReady()) {
+                    continue;
+                }
+                if ($destination->canWhisper($frame)) {
+                    $destinations[] = $destination;
+                } else {
+                    $drops++;
+                }
+            }
         }
-        if ($output->whisperResult($request, $accepted) && $accepted) {
+        if ($output->whisperResult($request, $accepted, $drops)) {
             foreach ($destinations as $destination) {
                 $destination->queueWhisper($frame);
             }
@@ -211,6 +228,8 @@ class Sequencer
                 throw new InvalidArgumentException('Invalid Murmur worker presence request.');
             }
             if ($deadline <= hrtime(true) || ! $output->canReplyPresence()) {
+                $output->rejectPresence($request);
+
                 return;
             }
 
@@ -225,6 +244,7 @@ class Sequencer
             $this->pump();
         } catch (InvalidArgumentException $exception) {
             ErrorReporter::report($exception);
+            $output->rejectPresence($request);
         }
     }
 

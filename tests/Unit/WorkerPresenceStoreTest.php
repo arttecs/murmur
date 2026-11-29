@@ -1,6 +1,7 @@
 <?php
 
 use Arttecs\Murmur\Server\Auth\Member;
+use Arttecs\Murmur\Server\Event;
 use Arttecs\Murmur\Server\Log\ReplicaEventLog;
 use Arttecs\Murmur\Server\Presence\WorkerPresenceStore;
 use Arttecs\Murmur\Server\Process\Channel;
@@ -94,3 +95,41 @@ it('times out missing snapshots and retries an unacknowledged leave by entry', f
         ->and(array_column($requests, 'type'))->toBe(['presence_join', 'presence_leave', 'presence_leave'])
         ->and(array_column($requests, 'entry'))->toBe(['entry', 'entry', 'entry']);
 });
+
+it('rejects oversized snapshots and fails its heartbeat when the channel closes', function () {
+    $input = new ThroughStream;
+    $output = new ThroughStream;
+    $log = new ReplicaEventLog(10);
+    $bus = new WorkerBus(new Channel($input, $output), new StreamSelectLoop, $log);
+    $store = new WorkerPresenceStore($bus, $log, 64, 1);
+    $input->write(Channel::encode(['type' => 'reset', 'floor' => '1-0']));
+    $input->write(Channel::encode(['type' => 'batch', 'topics' => ['presence-room'], 'name' => 'murmur.presence.joined',
+        'ids' => ['2-0'], 'data' => '{"id":"ada"}']));
+    $output->on('data', function (string $frame) use ($input): void {
+        $request = json_decode(explode("\n", $frame, 2)[0], true);
+        $input->write(Channel::encode(['type' => 'presence_result', 'request' => $request['request'],
+            'status' => 'joined', 'position' => '2-0', 'members' => ['{"id":"ada"}', '{"id":"ben"}']]));
+    });
+    expect(fn () => await($store->join('presence-room', 'entry', new Member('ada'))))->toThrow(RuntimeException::class)
+        ->and(await($store->heartbeat()))->toBe('worker-channel');
+    $input->close();
+    expect(fn () => await($store->heartbeat()))->toThrow(RuntimeException::class, 'channel closed');
+});
+
+it('keeps publish and presence request slots independent', function (bool $fillPresence) {
+    $input = new ThroughStream;
+    $output = new ThroughStream;
+    $bus = new WorkerBus(new Channel($input, $output), new StreamSelectLoop, new ReplicaEventLog(10));
+    $publish = fn () => $bus->publish([new Event('news', 'update', true)]);
+    $presence = fn () => $bus->presence(['type' => 'presence_leave', 'topic' => 'presence-room', 'entry' => 'entry']);
+    $requests = [];
+    $output->on('data', function (string $frame) use (&$requests): void {
+        $requests[] = json_decode(explode("\n", $frame, 2)[0], true)['type'];
+    });
+    foreach (range(1, 2049) as $index) {
+        $fillPresence ? $presence() : $publish();
+    }
+    $fillPresence ? $publish() : $presence();
+    expect($requests)->toHaveCount(2049)->and(end($requests))->toBe($fillPresence ? 'publish' : 'presence_leave');
+    $input->close();
+})->with([true, false]);

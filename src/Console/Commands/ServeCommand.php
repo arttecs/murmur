@@ -170,7 +170,7 @@ class ServeCommand extends Command
                     $control = $index === null ? null : Channel::inherited($loop);
                     $log = $this->makeLog();
                 } else {
-                    $control = Channel::inherited($loop, WorkerProtocol::frameLimit($config->maxPayloadBytes, $config->maxTopicsPerPublish, $config->maxTopicsPerConnection, $config->presenceMaxMemberBytes, $config->presenceMaxMembers, $config->maxWhisperBytes));
+                    $control = Channel::inherited($loop, WorkerProtocol::frameLimit($config->maxPayloadBytes, $config->maxTopicsPerPublish, $config->maxTopicsPerConnection, $config->presenceMaxMemberBytes, $config->presenceMaxMembers, $config->maxWhisperBytes), WorkerProtocol::frameLimit($config->maxPayloadBytes, $config->maxTopicsPerPublish, $config->maxTopicsPerConnection, $config->presenceMaxMemberBytes, 0, $config->maxWhisperBytes));
                     $size = filter_var($capacity, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
                     if ($size === false) {
                         throw new InvalidArgumentException('Invalid Murmur worker log capacity.');
@@ -342,7 +342,9 @@ class ServeCommand extends Command
             if ($log instanceof MemoryEventLog) {
                 $sequencer = new Sequencer(new BatchLog($log->capacity()), $config->maxTopicsPerPublish, WorkerProtocol::frameLimit($config->maxPayloadBytes, $config->maxTopicsPerPublish, $config->maxTopicsPerConnection, $config->presenceMaxMemberBytes, $config->presenceMaxMembers, $config->maxWhisperBytes),
                     maxMembers: $config->presence ? $config->presenceMaxMembers : 0, memberBytes: $config->presenceMaxMemberBytes,
-                    whisperBytes: $config->clientEvents ? WorkerProtocol::whisperLimit($config->maxWhisperBytes, $config->presenceMaxMemberBytes) : 0);
+                    whisperBytes: $config->clientEvents ? WorkerProtocol::whisperLimit($config->maxWhisperBytes, $config->presenceMaxMemberBytes) : 0,
+                    presenceEntries: WorkerProtocol::presenceEntries($config->maxConnections, $config->maxTopicsPerConnection),
+                    inboundFrameLimit: WorkerProtocol::frameLimit($config->maxPayloadBytes, $config->maxTopicsPerPublish, $config->maxTopicsPerConnection, $config->presenceMaxMemberBytes, 0, $config->maxWhisperBytes));
             } else {
                 if ($config->liveSubscriptions && ! $hasRelay) {
                     throw new InvalidArgumentException('Several Murmur workers require a subscription relay when live subscriptions are enabled.');
@@ -368,7 +370,6 @@ class ServeCommand extends Command
 
         if ($sequencer !== null) {
             $command .= ' --internal-memory='.$log->capacity();
-
         }
 
         $logger = $channel === null ? null : Log::channel($channel);

@@ -137,11 +137,18 @@ it('fits maximally escaped presence snapshots, joins and raw whisper payloads', 
     $whisperBytes = 600_000;
     $member = json_encode(['id' => 'member', 'info' => str_repeat('"', ($memberBytes - 26) / 2)], JSON_THROW_ON_ERROR);
     $snapshotLimit = WorkerProtocol::frameLimit(64, 1, 1, $memberBytes, $members, 64);
-    $whisperLimit = WorkerProtocol::frameLimit(64, 1, 1, $memberBytes, 1, $whisperBytes);
+    $whisperLimit = WorkerProtocol::frameLimit($whisperBytes, 1, 1, $memberBytes, 0, $whisperBytes);
+    $body = '{"topic":"private-room","event":"client-typing","data":"'.str_repeat('\"', ($whisperBytes - 58) / 2).'"}';
+    $requestData = json_decode($body, true, flags: JSON_THROW_ON_ERROR);
+    $envelope = json_encode(['topic' => $requestData['topic'], 'whisper' => true, 'data' => $requestData['data']], JSON_THROW_ON_ERROR);
+    $wire = "private-room\n".str_repeat('a', 64).'.'.json_encode(['private-room', 1, str_repeat('a', 32), 'client-typing', $envelope], JSON_THROW_ON_ERROR);
     $request = str_repeat('f', 32);
     $topic = 'presence-'.str_repeat('"', 191);
 
-    expect(strlen($member))->toBeGreaterThan($memberBytes - 10)
+    expect(strlen($body))->toBe($whisperBytes)
+        ->and(WorkerProtocol::validWhisper($wire))->toBeTrue()
+        ->and(strlen($wire))->toBeLessThanOrEqual(WorkerProtocol::whisperLimit($whisperBytes, $memberBytes))
+        ->and(strlen($member))->toBeGreaterThan($memberBytes - 10)
         ->and(strlen(Channel::encode(['type' => 'presence_result', 'request' => $request, 'status' => 'joined',
             'position' => '999999999999999999-999999999999999999', 'members' => array_fill(0, $members, $member)])))
         ->toBeLessThanOrEqual($snapshotLimit)
@@ -149,6 +156,28 @@ it('fits maximally escaped presence snapshots, joins and raw whisper payloads', 
             'entry' => str_repeat('f', 16).'.'.$request, 'deadline' => PHP_INT_MAX, 'data' => $member])))
         ->toBeLessThanOrEqual(WorkerProtocol::frameLimit(64, 1, 1, $memberBytes, 1, 64))
         ->and(strlen(Channel::encode(['type' => 'whisper_send', 'request' => $request, 'deadline' => PHP_INT_MAX,
-            'data' => str_repeat('"', WorkerProtocol::whisperLimit($whisperBytes, $memberBytes))])))
+            'data' => $wire])))
         ->toBeLessThanOrEqual($whisperLimit);
+});
+
+it('accepts a snapshot only in the supervisor-to-worker direction', function () {
+    $inbound = WorkerProtocol::frameLimit(64, 1, 1, 2048, 0, 64);
+    $outbound = WorkerProtocol::frameLimit(64, 1, 1, 2048, 1000, 64);
+    $supervisorInput = new ThroughStream;
+    $workerInput = new ThroughStream;
+    $supervisor = new Channel($supervisorInput, $workerInput, $inbound, $outbound);
+    $worker = new Channel($workerInput, $supervisorInput, $outbound, $inbound);
+    $snapshot = ['type' => 'presence_result', 'status' => 'joined', 'members' => array_fill(0, 1000, json_encode(['id' => str_repeat('x', 100)]))];
+    $received = [];
+    $worker->receive(function (array $message) use (&$received): void {
+        $received[] = $message;
+    });
+    $supervisor->receive(function (array $message): void {
+        throw new LogicException('Supervisor admitted an oversized frame.');
+    });
+    expect($supervisor->send($snapshot))->toBeTrue()
+        ->and($received)->toBe([$snapshot])
+        ->and($worker->send($snapshot))->toBeFalse();
+    $supervisorInput->write(Channel::encode($snapshot));
+    expect($supervisor->writable())->toBeFalse();
 });
