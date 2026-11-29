@@ -518,9 +518,24 @@ it('rejects an invalid MURMUR_PRESENCE environment value before serving', functi
     expect($process->getOutput().$process->getErrorOutput())->toContain('MURMUR_PRESENCE');
 });
 
-it('refuses an undersized presence event payload limit on either driver', function (string $driver) {
-    config(['murmur.driver' => $driver, 'murmur.server.max_payload_bytes' => 1024]);
-    $this->artisan('murmur:serve')
-        ->expectsOutputToContain('MURMUR_MAX_PAYLOAD_BYTES must be at least 2459 to fit MURMUR_PRESENCE_MAX_MEMBER_BYTES')
-        ->assertExitCode(1);
-})->with(['http', 'redis']);
+it('refuses an undersized Redis presence payload with a bounded process', function () {
+    $process = new Process([PHP_BINARY, 'vendor/bin/testbench', 'murmur:serve', '--port=12345'], env: [
+        'MURMUR_DRIVER' => 'redis',
+        'MURMUR_SECRET' => str_repeat('x', 32),
+        'MURMUR_MAX_PAYLOAD_BYTES' => '1024',
+    ], timeout: 3);
+    $process->run();
+    expect($process->getExitCode())->toBe(1)
+        ->and($process->getOutput().$process->getErrorOutput())->toContain(
+            'MURMUR_MAX_PAYLOAD_BYTES must be at least 2459',
+            'MURMUR_PRESENCE=false',
+        );
+});
+
+it('accepts a small HTTP payload limit with presence enabled', function () {
+    config(['murmur.driver' => 'http', 'murmur.server.max_payload_bytes' => 1024]);
+    $command = app(ServeCommand::class);
+    $command->setLaravel(app());
+    $command->setInput(new ArrayInput(['--port' => '12345'], $command->getDefinition()));
+    expect($command->makeConfig()->maxPayloadBytes)->toBe(1024);
+});

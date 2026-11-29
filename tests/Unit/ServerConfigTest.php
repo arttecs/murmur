@@ -3,6 +3,7 @@
 use Arttecs\Murmur\Server\Auth\Member;
 use Arttecs\Murmur\Server\Event;
 use Arttecs\Murmur\Server\Http\Origin;
+use Arttecs\Murmur\Server\Presence\PresenceFrames;
 use Arttecs\Murmur\Server\ServerConfig;
 use Arttecs\Murmur\Server\Sse\Frame;
 
@@ -115,9 +116,9 @@ it('requires the full maximal presence event to fit the payload limit', function
     $frame = Frame::event(new Event($topic, 'murmur.presence.joined', $claim));
     $limit = strlen(trim(explode('data: ', $frame, 2)[1]));
     $memberBytes = strlen(json_encode($claim, JSON_THROW_ON_ERROR));
-    expect(fn () => new ServerConfig(str_repeat('k', 32), maxPayloadBytes: $limit - 1, presenceMaxMemberBytes: $memberBytes))
+    expect(fn () => PresenceFrames::validateRedisPayload($limit - 1, $memberBytes))
         ->toThrow(InvalidArgumentException::class, 'MURMUR_MAX_PAYLOAD_BYTES');
-    expect(new ServerConfig(str_repeat('k', 32), maxPayloadBytes: $limit, presenceMaxMemberBytes: $memberBytes)->maxPayloadBytes)->toBe($limit);
+    PresenceFrames::validateRedisPayload($limit, $memberBytes);
 });
 
 it('reports the minimum buffer required by configured presence chunks', function () {

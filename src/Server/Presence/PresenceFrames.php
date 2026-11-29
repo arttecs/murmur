@@ -2,6 +2,7 @@
 
 namespace Arttecs\Murmur\Server\Presence;
 
+use InvalidArgumentException;
 use RuntimeException;
 
 /** @internal */
@@ -26,6 +27,15 @@ class PresenceFrames
     public static function joinedPayloadBytes(int $memberBytes): int
     {
         return $memberBytes + strlen('{"topic":"","data":}') + strlen('presence-') + 2 * (200 - strlen('presence-'));
+    }
+
+    /** Ensure the Redis reader can decode the largest presence event. */
+    public static function validateRedisPayload(int $maxPayloadBytes, int $maxMemberBytes): void
+    {
+        $minimum = self::joinedPayloadBytes($maxMemberBytes);
+        if ($maxPayloadBytes < $minimum) {
+            throw new InvalidArgumentException("MURMUR_MAX_PAYLOAD_BYTES must be at least {$minimum} to fit MURMUR_PRESENCE_MAX_MEMBER_BYTES and the presence event envelope. Set MURMUR_PRESENCE=false to disable presence.");
+        }
     }
 
     /** Encode complete frames once for connections sharing the snapshot. */
