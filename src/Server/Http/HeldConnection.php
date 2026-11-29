@@ -190,7 +190,13 @@ class HeldConnection extends Connection
         $this->loop = $loop ?? Loop::get();
         $this->handle = bin2hex(random_bytes(16));
         parent::__construct($stream, $maxBufferBytes, $metrics, $id);
-        $stream->on('drain', $this->flushPresence(...));
+    }
+
+    /** Resume presence after updating the inherited backpressure state. */
+    protected function handleDrain(): void
+    {
+        parent::handleDrain();
+        $this->flushPresence();
     }
 
     /**
