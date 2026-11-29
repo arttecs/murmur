@@ -369,7 +369,7 @@ it('drops an unauthenticated change addressed to a known stream', function () {
     expect($reader->next()['event'])->toBe('unchanged');
 });
 
-it('round-trips presence over a JSON-only relay and respects the owner switch', function (bool $enabled) {
+it('round-trips presence over a JSON-only relay with or without membership on the owner', function (bool $enabled) {
     $ownerRelay = new InMemorySubscriptionRelay;
     $owner = ServerHarness::start(['presence' => $enabled], relay: $ownerRelay);
     $receiver = ServerHarness::start(relay: new InMemorySubscriptionRelay(
@@ -389,14 +389,17 @@ it('round-trips presence over a JSON-only relay and respects the owner switch', 
         json_encode(['rev' => 1, 'topics' => ['news', 'presence-room'], 'tokens' => [$token]], JSON_THROW_ON_ERROR),
     ));
     expect(json_decode((string) $reply->getBody(), true))->toMatchArray([
-        'topics' => $enabled ? ['news', 'presence-room'] : ['news'],
-        'denied' => $enabled ? [] : ['presence-room'],
+        'topics' => ['news', 'presence-room'],
+        'denied' => [],
     ]);
     if ($enabled) {
         do {
             $snapshot = $reader->next();
         } while ($snapshot['event'] !== 'murmur.presence.members');
         expect(json_decode($snapshot['data'])->members[0]->info->a)->toBeInstanceOf(stdClass::class);
+    } else {
+        $owner->publish('presence-room', 'updated');
+        expect($reader->next()['event'])->toBe('updated');
     }
 })->with([true, false]);
 
