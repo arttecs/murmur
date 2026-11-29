@@ -638,7 +638,10 @@ export class Murmur {
     }
 
     const listeners: ChannelListeners = new Map()
-    const channel = new ChannelType(topic, this.options.namespace ?? 'App.Events', listeners, () => this.updateEvents())
+    const whisperAvailable = () => this.capabilities.has('whisper') && this.subscriptionSync.available && this.channels.get(key)?.channel === channel
+    const sendWhisper = key.startsWith('public:') ? undefined : (event: string, data: unknown) =>
+      whisperAvailable() ? this.subscriptionSync.whisper(topic, event, data) : Promise.resolve(false)
+    const channel: Channel = new ChannelType(topic, this.options.namespace ?? 'App.Events', listeners, () => this.updateEvents(), sendWhisper, whisperAvailable)
     if (!this.closed) {
       const joinedTopic = this.topics.get(topic) ?? { pending: true }
       this.topics.set(topic, joinedTopic)
@@ -1040,6 +1043,7 @@ export class Murmur {
       if (channel instanceof PresenceChannel) {
         for (const event of presenceEvents) events.add(event)
       }
+      for (const event of channel.whisperEvents()) events.add(event)
       for (const event of listeners.keys()) {
         if (!presenceEvents.some(name => name === event)) events.add(event)
       }
@@ -1380,6 +1384,15 @@ export class Murmur {
     }
     if (topic.startsWith(presencePrefix) && !this.deniedTopics.has(topic)) {
       subscriptions.push(this.channels.get('presence:' + topic.slice(presencePrefix.length)))
+    }
+    if (envelope.whisper) {
+      if (event.startsWith('client-')) {
+        const metadata = envelope.member === undefined ? {} : { member: envelope.member }
+        for (const subscription of subscriptions.slice(1)) {
+          subscription?.channel.receiveWhisper(event, payload, metadata)
+        }
+      }
+      return
     }
     for (const subscription of subscriptions) {
       for (const callback of subscription?.listeners.get(event) ?? []) {

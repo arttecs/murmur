@@ -165,7 +165,7 @@ class MurmurEchoChannel {
     return this.stopListening(this.notificationCreatedEvent, callback)
   }
 
-  /** Preserves fluent setup for unsupported client events and warns once. */
+  /** Warns when a public channel attempts to listen for whispers. */
   public listenForWhisper(_event: string, _callback: CallableFunction): this {
     this.onWhisper()
     return this
@@ -225,9 +225,47 @@ class MurmurEchoChannel {
 
 /** Adapts an authorized Murmur subscription to Echo's private channel API. */
 class MurmurEchoPrivateChannel extends MurmurEchoChannel {
-  /** Preserves method chaining without sending an unsupported client event and warns once. */
-  public whisper(_event: string, _data: Record<string, unknown>): this {
-    this.onWhisper()
+  private readonly whisperCallbacks = new Map<string, Map<CallableFunction, (data: unknown) => void>>()
+
+  /** @internal */
+  public override detach(): void {
+    this.whisperCallbacks.clear()
+    super.detach()
+  }
+
+  /** Sends a client event while preserving Echo's chaining API. */
+  public whisper(event: string, data: Record<string, unknown>): this {
+    void this.channel.whisper(event, data)
+    return this
+  }
+
+  /** Registers a client-event listener. */
+  public override listenForWhisper(event: string, callback: CallableFunction): this {
+    if (!this.active) return this
+    const name = event.startsWith('client-') ? event : 'client-' + event
+    const callbacks = this.whisperCallbacks.get(name) ?? new Map()
+    this.whisperCallbacks.set(name, callbacks)
+    if (!callbacks.has(callback)) {
+      const listener = (data: unknown) => callback(data)
+      callbacks.set(callback, listener)
+      this.channel.listenForWhisper(name, listener)
+    }
+    return this
+  }
+
+  /** Removes one or all client-event listeners for the name. */
+  public override stopListeningForWhisper(event: string, callback?: CallableFunction): this {
+    const name = event.startsWith('client-') ? event : 'client-' + event
+    const callbacks = this.whisperCallbacks.get(name)
+    if (callback) {
+      const listener = callbacks?.get(callback)
+      if (listener) this.channel.stopListeningForWhisper(name, listener)
+      callbacks?.delete(callback)
+    } else {
+      this.channel.stopListeningForWhisper(name)
+      callbacks?.clear()
+    }
+    if (!callbacks?.size) this.whisperCallbacks.delete(name)
     return this
   }
 }
@@ -470,7 +508,7 @@ export class MurmurConnector {
   protected warnAboutWhispers(): void {
     if (!this.whisperWarned) {
       this.whisperWarned = true
-      console.warn('Murmur does not support client events: whisper and listenForWhisper do nothing.')
+      console.warn('Murmur client events require a private or presence channel.')
     }
   }
 }

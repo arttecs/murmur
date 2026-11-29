@@ -571,3 +571,14 @@ it('listens for numbered heartbeats on a stream without an application heartbeat
   assert.isDefined(next)
   expect(new URL(next.url).searchParams.get('lastEventId')).toBe('102-0')
 })
+
+it('keeps whispers out of ordinary independent stream listeners', async () => {
+  const seen = vi.fn()
+  client().stream(URL_1).on('client-typing', seen)
+  await flush()
+  const source = FakeEventSource.instances[0]
+  assert.isDefined(source)
+  source.emit('client-typing', { topic: 'private-c', data: 'broadcast' }, '101-0')
+  source.emit('client-typing', { topic: 'private-c', data: 'whisper', whisper: true }, '101-0')
+  expect(seen).toHaveBeenCalledExactlyOnceWith('broadcast')
+})
