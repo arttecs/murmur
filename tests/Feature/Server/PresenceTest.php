@@ -406,6 +406,7 @@ it('delivers ordinary presence topic events without a presence store', function 
     $reader->start(onConnected: function (array $frame): void {
         expect(json_decode($frame['data'], true)['capabilities'])->not->toContain('presence');
     });
+    $log->append(new Event('presence-room', 'murmur.presence.joined', ['id' => 'remote']));
     $log->append(new Event('presence-room', 'updated'));
     expect($reader->next()['event'])->toBe('updated');
 })->with([[false, true], [true, true], [false, false], [true, false]]);

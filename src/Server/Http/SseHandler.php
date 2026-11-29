@@ -244,7 +244,7 @@ class SseHandler
             $cursor ?? new EventId(0, 0),
             $topics,
             $this->config->maxReplayEvents,
-            fn (Event $event): bool => $event->except !== $connection->id,
+            fn (Event $event): bool => $event->except !== $connection->id && $this->hub->allowsEvent($event),
         ))->catch(function (Throwable $error) use ($connection): ?Replay {
             if (! $connection->isClosed()) {
                 $this->reportReplayFailure($error);
