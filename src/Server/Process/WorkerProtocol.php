@@ -25,14 +25,16 @@ class WorkerProtocol
      * at two bytes per input byte, its assigned ID and JSON delimiters.
      * A relay has a requested topic list and up to three grants per connection
      * topic slot, one active and two spare. Each grant has one escaped topic,
-     * JSON field names and delimiters, and a numeric expiration. Replies have
-     * at most two topic lists.
+     * JSON field names and delimiters, a numeric expiration, and one signed
+     * presence member at two bytes per input byte with its field name. Replies
+     * have at most two topic lists.
      */
-    public static function frameLimit(int $payloadBytes, int $publishTopics, int $connectionTopics): int
+    public static function frameLimit(int $payloadBytes, int $publishTopics, int $connectionTopics, int $memberBytes): int
     {
         $cap = intdiv(PHP_INT_MAX, 4);
         $batchTopic = 2 * Topic::MAX_BYTES + 48;
-        $relayTopic = (2 * Topic::MAX_BYTES + 3) + 3 * (2 * Topic::MAX_BYTES + 56);
+        $member = 2 * min(max(0, $memberBytes), intdiv($cap, 16)) + 16;
+        $relayTopic = (2 * Topic::MAX_BYTES + 3) + 3 * (2 * Topic::MAX_BYTES + 56 + $member);
         $batch = 5 * min($payloadBytes, intdiv($cap, 5)) + $batchTopic * min($publishTopics, intdiv($cap, $batchTopic));
         $relay = $relayTopic * min($connectionTopics, intdiv($cap, $relayTopic));
 

@@ -116,10 +116,10 @@ it('stops dispatching buffered frames when the receiver closes the channel', fun
     expect($messages)->toBe(['first']);
 });
 
-it('fits a relay envelope with maximum escaped topic names and spare grants', function () {
+it('fits a relay envelope with maximum escaped topic names, spare grants and presence members', function (int $memberBytes) {
     $limit = 100;
     $topics = array_map(fn (int $index): string => str_repeat('\\', 197).sprintf('%03d', $index), range(0, 3 * $limit - 1));
-    $grants = array_map(fn (string $topic): array => ['topics' => [$topic], 'expires_at' => PHP_FLOAT_MAX], $topics);
+    $grants = array_map(fn (string $topic): array => ['topics' => [$topic], 'expires_at' => PHP_FLOAT_MAX, 'member' => str_repeat('"', $memberBytes)], $topics);
     $frame = Channel::encode([
         'type' => 'relay_send',
         'request' => str_repeat('a', 32),
@@ -128,5 +128,5 @@ it('fits a relay envelope with maximum escaped topic names and spare grants', fu
         'body' => ['topics' => array_slice($topics, 0, $limit), 'grants' => $grants],
     ]);
 
-    expect(strlen($frame))->toBeLessThanOrEqual(WorkerProtocol::frameLimit(64, 1, $limit));
-});
+    expect(strlen($frame))->toBeLessThanOrEqual(WorkerProtocol::frameLimit(64, 1, $limit, $memberBytes));
+})->with([0, 2048, 65536]);
