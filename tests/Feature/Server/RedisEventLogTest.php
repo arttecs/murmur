@@ -452,3 +452,20 @@ it('replays valid Redis topic names within the byte limit', function (string $to
 
     expect(array_map(fn (Event $event) => (string) $event->id, $result->events))->toBe($valid ? [$id] : []);
 })->with('wire topic boundaries');
+
+it('rejects malformed Redis exclusion fields during decode', function (array $fields) {
+    $log = new RedisEventLog('redis://127.0.0.1:6379', 'unused');
+    $decode = new ReflectionMethod($log, 'decode');
+
+    try {
+        expect($decode->invoke($log, ['1-0', ['topic', 'news', 'name', 'update', 'data', 'null', ...$fields]]))->toBeNull();
+    } finally {
+        $log->close();
+    }
+})->with([
+    'uppercase tab' => [['except', str_repeat('a', 32), 'except_tab', '0123456789abcdeF']],
+    'empty tab' => [['except', str_repeat('a', 32), 'except_tab', '']],
+    'orphaned tab' => [['except_tab', '0123456789abcdef']],
+    'malformed base' => [['except', 'short', 'except_tab', '0123456789abcdef']],
+    'suffix in base' => [['except', str_repeat('a', 32).'.0123456789abcdef']],
+]);

@@ -273,3 +273,23 @@ it('delivers redis tab exclusions across nodes and keeps publisher fields nested
     expect($reconnected->next())->toBe($frame);
     $reconnected->attached();
 })->with(['XADD' => [false], 'Lua batch' => [true]]);
+
+/**
+ * The previous decoder mapped field pairs and read only `topic`, `name`, `data`, and `except`:
+ * return new Event($values['topic'], $values['name'], $data, $id, $values['except'] ?? null);
+ */
+it('stores tab exclusions in fields that previous Redis readers can consume', function () {
+    [$client, $key, $url] = redisStream();
+    config(['murmur.driver' => 'redis', 'murmur.redis.stream' => $key, 'database.redis.default' => ['url' => $url], 'database.redis.options.prefix' => '']);
+    $base = str_repeat('a', 32);
+    $tab = '0123456789abcdef';
+
+    Murmur::publish('news', 'updated', except: "$base.$tab");
+    Murmur::publishToTopics(['news', 'updates'], 'updated', except: "$base.$tab");
+    $fields = array_column(await($client->xrange($key, '-', '+')), 1);
+
+    expect($fields)->toBe(array_map(
+        fn (string $topic): array => ['topic', $topic, 'name', 'updated', 'data', 'null', 'except', $base, 'except_tab', $tab],
+        ['news', 'news', 'updates'],
+    ));
+});

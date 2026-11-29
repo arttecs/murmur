@@ -62,6 +62,14 @@ class Event
     }
 
     /**
+     * Determine whether the event should be skipped entirely for this connection.
+     */
+    public function excludes(string $connectionId): bool
+    {
+        return $this->exceptTab === null && $this->exceptConnection === $connectionId;
+    }
+
+    /**
      * Determine if the given event name is valid.
      */
     public static function isValidName(string $name): bool

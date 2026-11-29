@@ -119,6 +119,27 @@ abstract class EventLogConformanceTestCase extends TestCase
     }
 
     /**
+     * Preserve a tab exclusion when storing and reading the event.
+     */
+    public function test_preserves_tab_exclusions_in_live_delivery_and_replay(): void
+    {
+        [$this->log, $append] = $this->createEventLog(10, $this->loop);
+        $cursor = $this->append($append, new Event('news', 'cursor'));
+        $delivered = new Deferred;
+        $this->log->subscribe($delivered->resolve(...));
+        $this->await($this->log->ready());
+
+        $except = str_repeat('a', 32).'.0123456789abcdef';
+        $event = new Event('news', 'update', except: $except);
+        $id = $this->append($append, $event);
+        $live = $this->await($delivered->promise());
+        $replayed = $this->await($this->log->since($cursor, ['news'], 10))->events;
+
+        self::assertEquals($event->withId($id), $live);
+        self::assertEquals([$event->withId($id)], $replayed);
+    }
+
+    /**
      * Replay only matching events after the cursor and enforce the matching event limit.
      */
     public function test_replays_matching_events_after_the_cursor_up_to_the_limit(): void

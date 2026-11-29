@@ -139,15 +139,15 @@ class Connection
      */
     protected function eventFrame(Event $event, ?string $frame = null, ?Closure $marked = null): ?string
     {
-        if ($event->exceptConnection !== $this->id) {
-            return $frame ?? Frame::event($event);
-        }
-
-        if ($event->exceptTab === null) {
+        if ($event->excludes($this->id)) {
             return null;
         }
 
-        return $marked === null ? Frame::event($event, $event->exceptTab) : $marked();
+        if ($event->exceptTab !== null && $event->exceptConnection === $this->id) {
+            return $marked === null ? Frame::event($event, $event->exceptTab) : $marked();
+        }
+
+        return $frame ?? Frame::event($event);
     }
 
     /**

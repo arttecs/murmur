@@ -26,3 +26,13 @@ it('preserves a tab exclusion in event copies and rejects malformed suffixes', f
         ->and($copy->withExcept(null)->except)->toBeNull()
         ->and(fn () => $event->withExcept("$base.0123456789abcdeF"))->toThrow(InvalidArgumentException::class);
 });
+
+it('skips only the connection targeted by a plain exclusion', function () {
+    $id = str_repeat('a', 32);
+    $event = new Event('news', 'updated', except: $id);
+
+    expect($event->excludes($id))->toBeTrue()
+        ->and($event->excludes(str_repeat('b', 32)))->toBeFalse()
+        ->and($event->withExcept("$id.0123456789abcdef")->excludes($id))->toBeFalse()
+        ->and($event->withExcept(null)->excludes($id))->toBeFalse();
+});

@@ -317,3 +317,37 @@ it('supplies a new cursor in a heartbeat after an empty log could not number the
     $resumed->start(replaying: true);
     expect($resumed->attached()['id'])->toBe($id);
 })->with(['memory', 'redis']);
+
+it('marks a live tab exclusion held during an HTTP replay', function () {
+    $release = new Deferred;
+    $log = new class($release) extends MemoryEventLog
+    {
+        public function __construct(protected Deferred $release)
+        {
+            parent::__construct();
+        }
+
+        public function since(EventId $after, array $topics, int $limit, ?callable $filter = null): PromiseInterface
+        {
+            $snapshot = parent::since($after, $topics, $limit, $filter);
+
+            return $this->release->promise()->then(fn () => $snapshot);
+        }
+    };
+    $h = ServerHarness::start(log: $log);
+    $id = str_repeat('a', 32);
+    $tab = '0123456789abcdef';
+    $cursor = $log->append(new Event('news', 'seen'))->id;
+    $history = $log->append(new Event('news', 'history'))->id;
+    $reader = SseReader::open($h->url('/sse?topics=news&connection='.$id), ['Last-Event-ID' => (string) $cursor]);
+    $reader->start(replaying: true);
+
+    $response = $h->rawPublish(json_encode(['topic' => 'news', 'event' => 'live', 'except' => "$id.$tab"], JSON_THROW_ON_ERROR));
+    expect($response->getStatusCode())->toBe(202);
+    $live = json_decode((string) $response->getBody(), true, flags: JSON_THROW_ON_ERROR)['id'];
+    $release->resolve(null);
+
+    expect($reader->next()['id'])->toBe((string) $history)
+        ->and($reader->attached()['id'])->toBe((string) $history)
+        ->and($reader->nextRaw())->toBe("id: {$live}\nevent: live\ndata: {\"topic\":\"news\",\"data\":null,\"except_tab\":\"{$tab}\"}");
+});
