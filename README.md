@@ -82,6 +82,18 @@ Read the [Murmur documentation](https://murmur.arttecs.com/docs/).
 - [Migrating from Laravel Reverb](https://murmur.arttecs.com/docs/migrate-from-reverb/)
 - [Compatibility and public API](https://murmur.arttecs.com/docs/compatibility/)
 
+## Whisper wire protocol
+
+Set `MURMUR_CLIENT_EVENTS=true` alongside live subscriptions to enable client events with the HTTP or Redis driver. Enabled streams advertise `whisper` in the `murmur.connected` capabilities. Send `POST /sse/whisper` with the stream's control credential as `Authorization: Bearer <control>` and a JSON body such as `{"topic":"private-room","event":"client-typing","data":{"active":true}}`. Browser preflights use the same CORS policy as subscriptions. Whispers require an attached stream with current token coverage for the requested private or presence topic.
+
+A whisper arrives as an SSE event named `client-<name>` without an `id`. Its JSON envelope contains `topic`, `data`, and `whisper: true`. Presence whispers also carry `member` when the owner has a signed member ID. Only the server sets the top-level `whisper` marker and `member`. A published event may use the same event name and keeps its payload under `data`. Whispers skip the sending stream, reach other eligible streams including other tabs, and never enter the replay log.
+
+202 means the whisper was accepted; delivery is best effort and a whisper can be lost if the Redis fan-out fails after acceptance.
+
+The endpoint returns `400` for invalid requests, `401` with a Bearer challenge for invalid credentials, `403` for refused origins or topics, `404` when disabled or the owning stream cannot be found, `409` before attachment, `413` for oversized bodies, `429` with `Retry-After` when rate limits are reached, and `503` when draining or when fan-out is known unavailable.
+
+Configure the body limit with `MURMUR_MAX_WHISPER_BYTES` (default 4096), the per-stream rate with `MURMUR_WHISPERS_PER_MINUTE` (default 300), and the per-node send rate with `MURMUR_WHISPER_SENDS_PER_MINUTE` (default 6000). Redis nodes use the shared `<relay prefix>:whisper` channel and the server secret to authenticate fan-out. Track HTTP responses, delivered frames, and drops with `murmur_whispers_total`, `murmur_whispers_delivered_total`, and `murmur_whispers_dropped_total`.
+
 ## Presence wire frames
 
 Presence topics require a signed member token even when the server does not advertise `presence` in `murmur.connected`. Without that capability, the topic delivers ordinary events without a member list. A member is `{"id":"<string>","info":<optional JSON value>}`.
