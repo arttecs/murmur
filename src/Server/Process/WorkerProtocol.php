@@ -2,6 +2,7 @@
 
 namespace Arttecs\Murmur\Server\Process;
 
+use Arttecs\Murmur\Server\Auth\Member;
 use Arttecs\Murmur\Server\ConnectionId;
 use Arttecs\Murmur\Server\Event;
 use Arttecs\Murmur\Server\EventId;
@@ -16,6 +17,8 @@ use JsonException;
  */
 class WorkerProtocol
 {
+    public const PRESENCE_ENTRIES = 65536;
+
     /**
      * Bound the publish payload, batch metadata and subscription relay envelopes.
      *
@@ -131,7 +134,17 @@ class WorkerProtocol
         [$name, $time, $handle, $event, $data] = $body;
 
         return $name === $topic && is_int($time) && self::token($handle) && is_string($event)
-            && $event !== 'client-' && str_starts_with($event, 'client-') && Event::isValidName($event) && is_string($data);
+            && $event !== 'client-' && str_starts_with($event, 'client-') && Event::isValidName($event) && is_string($data) && self::validWhisperData($data, $topic);
+    }
+
+    protected static function validWhisperData(string $data, string $topic): bool
+    {
+        $body = json_decode($data);
+
+        return $body instanceof \stdClass && ($body->topic ?? null) === $topic && ($body->whisper ?? null) === true
+            && property_exists($body, 'data') && strpbrk($data, "\r\n") === false
+            && (! property_exists($body, 'member') || (Topic::isPresence($topic) && is_string($body->member)
+                && Member::isValidId($body->member)));
     }
 
     /** Check the address format required by the relay. */

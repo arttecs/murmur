@@ -345,3 +345,83 @@ it('validates and preserves tab exclusions in replicated batches', function () {
     }
     expect(WorkerProtocol::validBatch($batch + ['except' => $base.'.BAD'], 1))->toBeFalse();
 });
+
+it('validates and sequences worker membership mutations by owned entry', function () {
+    $log = new BatchLog(30);
+    $sequencer = new Sequencer($log, 2, 8192, maxMembers: 1, memberBytes: 64);
+    [$a, $aPipe] = sequencerTestWorker($sequencer);
+    [$b, $bPipe] = sequencerTestWorker($sequencer);
+    $operation = [
+        'type' => 'presence_join', 'request' => str_repeat('a', 32), 'topic' => 'presence-room',
+        'entry' => str_repeat('a', 16).'.'.str_repeat('b', 32), 'deadline' => hrtime(true) + 5_000_000_000,
+        'data' => '{"id":"ada"}',
+    ];
+    foreach ([
+        ['topic' => 'news'], ['request' => []], ['topic' => 'presence-room bad'], ['entry' => '.'],
+        ['data' => 'not JSON'], ['data' => '{"id":"'.str_repeat('x', 64).'"}'], ['deadline' => 0],
+    ] as $invalid) {
+        $sequencer->receive($a, $invalid + $operation);
+    }
+    $sequencer->receive($a, ['name' => 'murmur.presence.joined'] + sequencerTestPublish(1));
+    expect($log->head())->toBe(0);
+
+    $sequencer->receive($a, $operation);
+    $sequencer->receive($a, $operation);
+    $sequencer->receive($b, ['data' => '{"id":"ben"}'] + $operation);
+    $sequencer->receive($b, $operation);
+    $bPipe->flush();
+    expect($log->head())->toBe(1)
+        ->and(array_column($bPipe->frames, 'status'))->toBe(['full', 'joined'])
+        ->and($bPipe->frames[2]['name'])->toBe('murmur.presence.joined')
+        ->and($bPipe->frames[4]['position'])->toBe($bPipe->frames[2]['ids'][0]);
+
+    $leave = ['type' => 'presence_leave'] + $operation;
+    $sequencer->receive($a, ['entry' => str_repeat('b', 16).'.'.str_repeat('c', 32)] + $leave);
+    $sequencer->receive($a, $leave);
+    $sequencer->receive($a, $leave);
+    expect($log->head())->toBe(1);
+
+    $sequencer->detach($b);
+    $sequencer->detach($b);
+    $aPipe->flush();
+    expect($log->head())->toBe(2)
+        ->and(array_column($aPipe->frames, 'name'))->toBe(['murmur.presence.joined', 'murmur.presence.left']);
+});
+
+it('clears a worker presence entry when its replica falls off retained history', function () {
+    $log = new BatchLog(1);
+    $sequencer = new Sequencer($log, 2, 8192, maxMembers: 2);
+    [$a, $pipe] = sequencerTestWorker($sequencer);
+    [$b] = sequencerTestWorker($sequencer);
+    $sequencer->receive($a, [
+        'type' => 'presence_join', 'request' => str_repeat('a', 32), 'topic' => 'presence-room',
+        'entry' => str_repeat('a', 16).'.'.str_repeat('b', 32), 'deadline' => hrtime(true) + 5_000_000_000,
+        'data' => '{"id":"ada"}',
+    ]);
+    $sequencer->receive($b, sequencerTestPublish(1));
+    $sequencer->receive($b, sequencerTestPublish(2));
+    $pipe->flush();
+
+    expect($log->head())->toBe(4)
+        ->and(array_column($pipe->frames, 'name'))->toBe(['murmur.presence.joined', 'murmur.presence.left'])
+        ->and(array_column($pipe->frames, 'status'))->toBe([]);
+});
+
+it('caps a whisper-only stall and gives reliable frames priority after drain', function () {
+    $sequencer = new Sequencer(new BatchLog(30), 2, 8192, 0.0, whisperBytes: 4096);
+    [$a, $sender] = sequencerTestWorker($sequencer);
+    [$b, $target] = sequencerTestWorker($sequencer);
+    $data = "private-room\n".str_repeat('a', 64).'.'.json_encode([
+        'private-room', 1, str_repeat('a', 32), 'client-typing', '{"topic":"private-room","whisper":true,"data":true}',
+    ], JSON_THROW_ON_ERROR);
+    foreach (range(1, 34) as $index) {
+        $sequencer->receive($a, ['type' => 'whisper_send', 'request' => sprintf('%032x', $index),
+            'data' => $data, 'deadline' => hrtime(true) + 5_000_000_000]);
+        $sender->flush();
+    }
+    $sequencer->checkProgress();
+    expect(array_column($sender->frames, 'accepted'))->toBe([...array_fill(0, 33, true), false]);
+    $sequencer->receive($a, sequencerTestPublish(35));
+    $target->flush();
+    expect(array_slice(array_column($target->frames, 'type'), 2, 3))->toBe(['whisper', 'batch', 'whisper']);
+});

@@ -130,3 +130,25 @@ it('fits a relay envelope with maximum escaped topic names, spare grants and pre
 
     expect(strlen($frame))->toBeLessThanOrEqual(WorkerProtocol::frameLimit(64, 1, $limit, $memberBytes, 100, 4096));
 })->with([0, 2048, 65536]);
+
+it('fits maximally escaped presence snapshots, joins and raw whisper payloads', function () {
+    $memberBytes = 2048;
+    $members = 1000;
+    $whisperBytes = 600_000;
+    $member = json_encode(['id' => 'member', 'info' => str_repeat('"', ($memberBytes - 26) / 2)], JSON_THROW_ON_ERROR);
+    $snapshotLimit = WorkerProtocol::frameLimit(64, 1, 1, $memberBytes, $members, 64);
+    $whisperLimit = WorkerProtocol::frameLimit(64, 1, 1, $memberBytes, 1, $whisperBytes);
+    $request = str_repeat('f', 32);
+    $topic = 'presence-'.str_repeat('"', 191);
+
+    expect(strlen($member))->toBeGreaterThan($memberBytes - 10)
+        ->and(strlen(Channel::encode(['type' => 'presence_result', 'request' => $request, 'status' => 'joined',
+            'position' => '999999999999999999-999999999999999999', 'members' => array_fill(0, $members, $member)])))
+        ->toBeLessThanOrEqual($snapshotLimit)
+        ->and(strlen(Channel::encode(['type' => 'presence_join', 'request' => $request, 'topic' => $topic,
+            'entry' => str_repeat('f', 16).'.'.$request, 'deadline' => PHP_INT_MAX, 'data' => $member])))
+        ->toBeLessThanOrEqual(WorkerProtocol::frameLimit(64, 1, 1, $memberBytes, 1, 64))
+        ->and(strlen(Channel::encode(['type' => 'whisper_send', 'request' => $request, 'deadline' => PHP_INT_MAX,
+            'data' => str_repeat('"', WorkerProtocol::whisperLimit($whisperBytes, $memberBytes))])))
+        ->toBeLessThanOrEqual($whisperLimit);
+});
