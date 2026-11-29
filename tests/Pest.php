@@ -4,6 +4,7 @@ use Arttecs\Murmur\Contracts\Publisher;
 use Arttecs\Murmur\Facades\Murmur;
 use Arttecs\Murmur\MurmurManager;
 use Arttecs\Murmur\Server\Connection;
+use Arttecs\Murmur\Server\ErrorReporter;
 use Arttecs\Murmur\Server\Log\RedisEventLog;
 use Arttecs\Murmur\Tests\Support\FakePublisher;
 use Arttecs\Murmur\Tests\Support\ServerHarness;
@@ -180,6 +181,14 @@ function xadd(string $key, string $topic, string $name, mixed $data = null, ?int
     } finally {
         $client->close();
     }
+}
+
+/**
+ * Let the next delivery error be reported without waiting out the one-per-second limit.
+ */
+function allowErrorReport(): void
+{
+    (new ReflectionProperty(ErrorReporter::class, 'lastReport'))->setValue(null, null);
 }
 
 /**

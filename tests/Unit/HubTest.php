@@ -1,7 +1,6 @@
 <?php
 
 use Arttecs\Murmur\Server\Connection;
-use Arttecs\Murmur\Server\ErrorReporter;
 use Arttecs\Murmur\Server\Event;
 use Arttecs\Murmur\Server\EventId;
 use Arttecs\Murmur\Server\Http\HeldConnection;
@@ -181,7 +180,7 @@ it('closes every connection with the shutdown reason', function () {
 });
 
 it('closes a failed connection, reports its error and continues fan-out', function () {
-    (new ReflectionProperty(ErrorReporter::class, 'lastReport'))->setValue(null, null);
+    allowErrorReport();
     $errorLog = tempnam(sys_get_temp_dir(), 'murmur');
     $previous = ini_set('error_log', $errorLog);
 
