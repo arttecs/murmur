@@ -35,6 +35,8 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Changed
 
+- Echo's private and presence `whisper` and `listenForWhisper` methods now send and receive client events. They previously did nothing and warned. Public channels still warn once with “Murmur client events require a private or presence channel.” Unlike a bound `client-x` handler in Pusher or Reverb, Murmur Echo's `listen('.client-x')` excludes whispers. `listenForWhisper('x', callback)` trusts the server-set marker and passes only `data`. The core listener also exposes the member ID in its metadata.
+- When client events are enabled, a server with a subscription relay requires Redis fan-out to start. Keep Redis nodes' clocks within one minute of each other for whisper delivery.
 - With Redis and presence enabled, `MURMUR_MAX_PAYLOAD_BYTES` must fit a maximal joined event. The minimum is 2,459 bytes with the default member size limit.
 - With presence enabled, which is the default, the server refuses to start when `MURMUR_MAX_BUFFER_BYTES` is below eight times the member size limit plus 768 bytes: 22,528 bytes with the default limits. Raise the buffer, lower `MURMUR_PRESENCE_MAX_MEMBER_BYTES`, or set `MURMUR_PRESENCE=false`.
 - With Redis and presence enabled, the server refuses to start unless the full stream key contains a non-empty hash tag or no braces. Presence keys are derived from it so they share its cluster slot.
