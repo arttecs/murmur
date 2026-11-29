@@ -228,7 +228,7 @@ class Hub
         $this->metrics?->increment('murmur_events_received_total');
         $connections = $this->topics[$event->topic] ?? null;
 
-        if ($connections !== null) {
+        if ($connections !== null && $this->allowsEvent($event)) {
             $frame = Frame::event($event);
             $this->sendTo($connections, fn (Connection $connection) => $connection->sendEvent($event, $frame));
         }
@@ -236,6 +236,12 @@ class Hub
         if ($event->id !== null && ($this->lastDispatchedId === null || $event->id->compare($this->lastDispatchedId) > 0)) {
             $this->lastDispatchedId = $event->id;
         }
+    }
+
+    /** Suppress membership events from a shared log when this node cannot provide membership. */
+    public function allowsEvent(Event $event): bool
+    {
+        return $this->supportsPresence() || ! str_starts_with($event->name, 'murmur.presence.');
     }
 
     /** Whether this hub can create and refresh presence snapshots. */
