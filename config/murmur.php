@@ -69,6 +69,14 @@ return [
         /** Allow clients to update subscriptions on an open stream. */
         'live_subscriptions' => filter_var($setting('MURMUR_LIVE_SUBSCRIPTIONS', true), FILTER_VALIDATE_BOOL, FILTER_NULL_ON_FAILURE)
             ?? throw new InvalidArgumentException('The MURMUR_LIVE_SUBSCRIPTIONS setting must be a boolean.'),
+        'client_events' => filter_var($setting('MURMUR_CLIENT_EVENTS', false), FILTER_VALIDATE_BOOL, FILTER_NULL_ON_FAILURE)
+            ?? throw new InvalidArgumentException('The MURMUR_CLIENT_EVENTS setting must be a boolean.'),
+        'max_whisper_bytes' => filter_var($setting('MURMUR_MAX_WHISPER_BYTES', 4096), FILTER_VALIDATE_INT, FILTER_NULL_ON_FAILURE)
+            ?? throw new InvalidArgumentException('The MURMUR_MAX_WHISPER_BYTES setting must be an integer.'),
+        'whispers_per_minute' => filter_var($setting('MURMUR_WHISPERS_PER_MINUTE', 300), FILTER_VALIDATE_INT, FILTER_NULL_ON_FAILURE)
+            ?? throw new InvalidArgumentException('The MURMUR_WHISPERS_PER_MINUTE setting must be an integer.'),
+        'whisper_sends_per_minute' => filter_var($setting('MURMUR_WHISPER_SENDS_PER_MINUTE', 6000), FILTER_VALIDATE_INT, FILTER_NULL_ON_FAILURE)
+            ?? throw new InvalidArgumentException('The MURMUR_WHISPER_SENDS_PER_MINUTE setting must be an integer.'),
         /** Enable presence channels. A member's info is fixed when the member joins a channel and updates only after the member has fully left. */
         'presence' => filter_var($setting('MURMUR_PRESENCE', true), FILTER_VALIDATE_BOOL, FILTER_NULL_ON_FAILURE)
             ?? throw new InvalidArgumentException('The MURMUR_PRESENCE setting must be a boolean.'),

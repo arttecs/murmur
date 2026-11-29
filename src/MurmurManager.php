@@ -214,6 +214,8 @@ class MurmurManager
                 $this->config->get('murmur.redis.relay_prefix', 'murmur:relay'),
                 maxTopicsPerConnection: (int) $this->config->get('murmur.server.max_topics_per_connection', 50),
                 presenceMaxMemberBytes: (int) $this->config->get('murmur.server.presence_max_member_bytes', 2048),
+                maxWhisperBytes: $this->config->get('murmur.server.client_events', false)
+                    ? (int) $this->config->get('murmur.server.max_whisper_bytes', 4096) : 0,
             )
             : null;
     }

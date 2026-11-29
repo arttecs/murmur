@@ -21,6 +21,7 @@ it('declares zero value counters in order and reads gauges on each snapshot', fu
         'murmur_replay_failures_total',
         'murmur_replayed_events_total',
         'murmur_gaps_total',
+        'murmur_whispers_delivered_total',
         'murmur_presence_joins_total',
         'murmur_presence_leaves_total',
         'murmur_relay_timeouts_total',
@@ -31,7 +32,7 @@ it('declares zero value counters in order and reads gauges on each snapshot', fu
         'murmur_errors_total',
         'murmur_connections',
     ]);
-    expect(array_column($snapshot, 'value'))->toBe([...array_fill(0, 18, 0), 2]);
+    expect(array_column($snapshot, 'value'))->toBe([...array_fill(0, 19, 0), 2]);
     expect($snapshot[0])->toBe([
         'name' => 'murmur_connections_opened_total',
         'type' => 'counter',
@@ -101,4 +102,12 @@ it('formats a snapshot as prometheus text with escaped label values', function (
     ]));
     expect($text)->toEndWith("# HELP murmur_temperature Test\\\\ gauge.\\nSecond line.\n# TYPE murmur_temperature gauge\nmurmur_temperature 3.5\n");
     expect(substr_count($text, '# TYPE murmur_publish_requests_total'))->toBe(1);
+});
+
+it('registers whisper metrics for the exported metric whitelist', function () {
+    expect(Metrics::names())->toContain(
+        'murmur_whispers_total',
+        'murmur_whispers_delivered_total',
+        'murmur_whispers_dropped_total',
+    );
 });

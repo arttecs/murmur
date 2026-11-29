@@ -8,6 +8,7 @@ use Arttecs\Murmur\Server\Event;
 use Arttecs\Murmur\Server\EventId;
 use Arttecs\Murmur\Server\Presence\PresenceFrames;
 use Arttecs\Murmur\Server\Presence\RedisPresenceStore;
+use Arttecs\Murmur\Server\Relay\RedisWhisperFanout;
 use Arttecs\Murmur\Server\Replay;
 use Arttecs\Murmur\Server\Topic;
 use Clue\React\Redis\Client;
@@ -139,8 +140,14 @@ class RedisEventLog implements EventLog
     }
 
     /**
-     * Make the write-side presence store for this stream on a dedicated client.
+     * Build the whisper transport without sharing the stream reader.
      */
+    public function whisperFanout(string $prefix): RedisWhisperFanout
+    {
+        return new RedisWhisperFanout($this->redisUrl, $prefix, $this->loop);
+    }
+
+    /** Make the write-side presence store for this stream on a dedicated client. */
     public function presenceStore(string $node, int $maxMembers, int $maxMemberBytes): RedisPresenceStore
     {
         PresenceFrames::validateRedisPayload($this->maxPayloadBytes, $maxMemberBytes);

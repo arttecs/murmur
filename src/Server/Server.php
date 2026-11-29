@@ -10,10 +10,13 @@ use Arttecs\Murmur\Server\Http\Cors;
 use Arttecs\Murmur\Server\Http\PublishHandler;
 use Arttecs\Murmur\Server\Http\SseHandler;
 use Arttecs\Murmur\Server\Http\SubscriptionChangeHandler;
+use Arttecs\Murmur\Server\Http\WhisperHandler;
 use Arttecs\Murmur\Server\Log\MemoryEventLog;
 use Arttecs\Murmur\Server\Log\RedisEventLog;
 use Arttecs\Murmur\Server\Presence\MemoryPresenceStore;
 use Arttecs\Murmur\Server\Presence\PresenceTracker;
+use Arttecs\Murmur\Server\Relay\RecentKeys;
+use Arttecs\Murmur\Server\Relay\RedisWhisperFanout;
 use Arttecs\Murmur\Server\Sse\Frame;
 use Closure;
 use LogicException;
@@ -164,6 +167,8 @@ class Server
 
     protected string $node;
 
+    protected ?RedisWhisperFanout $whisperFanout = null;
+
     /**
      * Create a server with an event log and optional server integrations.
      *
@@ -253,9 +258,26 @@ class Server
             ? new SubscriptionRegistry($this->config, $this->hub, $this->loop, $this->node)
             : null;
         $accepting = fn (): bool => $this->shutdown === null;
+        $whisper = null;
+        $relayBudget = $deadNodes = $deadHandles = null;
+        if ($this->config->clientEvents) {
+            $relayBudget = new RateLimiter($this->config->relaySendsPerMinute, 1);
+            $deadNodes = new RecentKeys;
+            $deadHandles = new RecentKeys;
+            if ($this->log instanceof RedisEventLog) {
+                $this->whisperFanout = $this->log->whisperFanout($this->config->relayPrefix);
+            }
+            $whisper = new WhisperHandler(
+                $this->config, $registry, $this->hub, $accepting, $this->metrics, $this->loop, $this->relay, $this->whisperFanout,
+                $relayBudget, $deadNodes, $deadHandles,
+            );
+        }
         $change = $registry === null
             ? null
-            : new SubscriptionChangeHandler($this->config, $registry, $this->authorizer, $accepting, $this->metrics, $this->relay, loop: $this->loop);
+            : new SubscriptionChangeHandler(
+                $this->config, $registry, $this->authorizer, $accepting, $this->metrics, $this->relay,
+                loop: $this->loop, whisper: $whisper, relayBudget: $relayBudget, deadNodes: $deadNodes, deadHandles: $deadHandles,
+            );
         $sse = new SseHandler(
             $this->config,
             $this->log,
@@ -270,7 +292,7 @@ class Server
             ? new PublishHandler($this->config, $this->log)
             : null;
 
-        $http = new HttpServer($this->loop, new StreamingRequestMiddleware, function (ServerRequestInterface $request) use ($sse, $publish, $change): ResponseInterface|PromiseInterface {
+        $http = new HttpServer($this->loop, new StreamingRequestMiddleware, function (ServerRequestInterface $request) use ($sse, $publish, $change, $whisper): ResponseInterface|PromiseInterface {
             $route = $request->getMethod().' '.$request->getUri()->getPath();
             $client = $this->clientFor($request);
 
@@ -282,6 +304,8 @@ class Server
                     'OPTIONS /sse' => Cors::preflight($request, $this->config),
                     'OPTIONS /sse/subscriptions' => $change === null ? new Response(404) : Cors::preflight($request, $this->config),
                     'POST /sse/subscriptions' => $change === null ? new Response(404) : $change($request, $client),
+                    'OPTIONS /sse/whisper' => $whisper === null ? new Response(404) : Cors::preflight($request, $this->config),
+                    'POST /sse/whisper' => $whisper === null ? new Response(404) : $whisper($request),
                     'GET /ready' => $this->readinessResponse(),
                     'GET /health' => new Response(200, ['Content-Type' => 'application/json'], json_encode([
                         'status' => 'ok',
@@ -352,6 +376,10 @@ class Server
             } catch (Throwable $error) {
                 ErrorReporter::report($error);
             }
+        }
+
+        if ($this->whisperFanout !== null) {
+            $this->whisperFanout->startFanout($this->node, $whisper->receiveFanout(...));
         }
 
         $this->heartbeat = new PeriodicTimer(
@@ -439,11 +467,12 @@ class Server
             $this->metrics->increment('murmur_connections_rejected_total', labels: ['status' => (string) $status]);
         }
 
-        if (in_array($route, ['GET /sse', 'POST /sse', 'POST /sse/subscriptions', 'GET /health', 'GET /ready'], true)) {
+        $whisper = $this->config->clientEvents && $route === 'POST /sse/whisper';
+        if ($whisper || in_array($route, ['GET /sse', 'POST /sse', 'POST /sse/subscriptions', 'GET /health', 'GET /ready'], true)) {
             $response = $response->withHeader('X-Murmur-Protocol', (string) static::PROTOCOL);
         }
 
-        if (in_array($route, ['GET /sse', 'POST /sse', 'POST /sse/subscriptions'], true) && $response->hasHeader('Access-Control-Allow-Origin')) {
+        if (($whisper || in_array($route, ['GET /sse', 'POST /sse', 'POST /sse/subscriptions'], true)) && $response->hasHeader('Access-Control-Allow-Origin')) {
             $response = $response->withHeader('Access-Control-Expose-Headers', 'Retry-After, X-Murmur-Protocol');
         }
 
@@ -675,6 +704,8 @@ class Server
     /** Close the optional relay once and isolate transport failures. */
     protected function closeRelay(): void
     {
+        $this->whisperFanout?->close();
+        $this->whisperFanout = null;
         $relay = $this->relay;
         $this->relay = null;
 

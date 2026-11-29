@@ -61,7 +61,7 @@ class Frame
     /**
      * Announce the connection ID, capabilities, and optional control credential without setting a replay cursor.
      */
-    public static function connected(string $id, float $heartbeat, ?string $control = null, bool $presence = false): string
+    public static function connected(string $id, float $heartbeat, ?string $control = null, bool $presence = false, bool $whisper = false): string
     {
         $data = ['connection_id' => $id, 'protocol' => Server::PROTOCOL, 'capabilities' => ['post'], 'heartbeat' => $heartbeat];
 
@@ -71,6 +71,10 @@ class Frame
 
         if ($presence) {
             $data['capabilities'][] = 'presence';
+        }
+
+        if ($whisper) {
+            $data['capabilities'][] = 'whisper';
         }
 
         return "event: murmur.connected\ndata: ".json_encode($data, JSON_THROW_ON_ERROR)."\n\n";

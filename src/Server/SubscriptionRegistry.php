@@ -30,6 +30,8 @@ class SubscriptionRegistry
     /** The rate limiter for live changes. */
     protected RateLimiter $limiter;
 
+    protected RateLimiter $whisperLimiter;
+
     /**
      * Create the registry and its node identity.
      *
@@ -45,6 +47,7 @@ class SubscriptionRegistry
     ) {
         $this->node = $node ?? bin2hex(random_bytes(8));
         $this->limiter = new RateLimiter($config->subscriptionChangesPerMinute);
+        $this->whisperLimiter = new RateLimiter($config->whispersPerMinute, $config->maxConnections);
     }
 
     /**
@@ -68,6 +71,7 @@ class SubscriptionRegistry
         $connection->onClose(function () use ($handle, $expiry): void {
             unset($this->streams[$handle]);
             $this->limiter->forget($handle);
+            $this->whisperLimiter->forget($handle);
             $expiry->schedule(null);
         });
         $expiry->schedule($expiresAt);
@@ -98,10 +102,33 @@ class SubscriptionRegistry
         return $wait === null ? null : new ChangeResult(429, retryAfter: $wait);
     }
 
+    /** Check attachment and charge the whisper against its stream. */
+    public function admitWhisper(string $handle): ?ChangeResult
+    {
+        $rejection = $this->checkRevision($handle, null);
+        if ($rejection !== null) {
+            return $rejection;
+        }
+
+        $wait = $this->whisperLimiter->attempt($handle, hrtime(true) / 1e9);
+
+        return $wait === null ? null : new ChangeResult(429, retryAfter: $wait);
+    }
+
+    /** Read current token coverage for a topic held by the stream. */
+    public function whisperCoverage(string $handle, string $topic): ?array
+    {
+        $stream = $this->streams[$handle];
+        $coverage = $stream['coverage'][$topic] ?? null;
+
+        return Topic::requiresToken($topic) && in_array($topic, $stream['topics'], true)
+            && $coverage !== null && $coverage['expiry'] > microtime(true) ? $coverage : null;
+    }
+
     /**
      * Check that a revision still belongs to an attached, live stream.
      */
-    protected function checkRevision(string $handle, int $rev): ?ChangeResult
+    protected function checkRevision(string $handle, ?int $rev): ?ChangeResult
     {
         $stream = $this->streams[$handle] ?? null;
 
@@ -113,7 +140,7 @@ class SubscriptionRegistry
             return new ChangeResult(409, ['error' => 'not_attached']);
         }
 
-        if ($rev <= $stream['rev']) {
+        if ($rev !== null && $rev <= $stream['rev']) {
             return new ChangeResult(409, ['error' => 'stale_revision', 'rev' => $stream['rev'], 'topics' => $stream['topics']]);
         }
 

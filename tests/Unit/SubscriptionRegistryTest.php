@@ -133,3 +133,16 @@ it('cancels and replaces the expiry timer when applying a change', function () {
 
     Mockery::close();
 });
+
+it('rejects expired whisper coverage while the expiry callback is pending', function () {
+    $config = new ServerConfig(str_repeat('x', 32), clientEvents: true);
+    $registry = new SubscriptionRegistry($config, new Hub, new StreamSelectLoop);
+    $connection = new HeldConnection(new ThroughStream, 4096, null);
+    $connection->release();
+    $topic = 'private-room';
+    $control = $registry->register($connection, [$topic], [new Grant([$topic], time())], fn () => null);
+    $handle = ControlCredential::verify($config->secret, $control)['handle'];
+
+    expect($registry->admitWhisper($handle))->toBeNull()
+        ->and($registry->whisperCoverage($handle, $topic))->toBeNull();
+});
