@@ -6,6 +6,8 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Added
 
+- Share one JavaScript client stream across same-origin browser tabs with opt-in `shareAcrossTabs`, including Laravel Echo, leader takeover, and tab-scoped sender exclusion.
+- Report the browser sharing role in `stats().sharing` and the group size in the leader’s `stats().tabs`.
 - Accept tab-suffixed socket IDs for sender exclusion. Advertise `tab-exclusion` in `murmur.connected` and send a server-set `except_tab` field on matching streams during live delivery and replay.
 - Enable ephemeral client events on private and presence channels. `MURMUR_CLIENT_EVENTS` defaults to `false`. Enable it on HTTP or Redis servers with live subscriptions. Both JavaScript transports and Laravel Echo support whispers.
 - Send whispers to `POST /sse/whisper`. It returns `202` when accepted, `400` for invalid requests, `401` with a Bearer challenge for invalid credentials, `403` for refused origins or topics, `404` when disabled or the stream cannot be found, `409` before attachment, `413` for oversized bodies, `429` with `Retry-After` when rate-limited, and `503` when draining or the whisper transport is known unavailable. 202 means the whisper was accepted; delivery is best effort and a whisper can be lost if the Redis fan-out fails after acceptance.
