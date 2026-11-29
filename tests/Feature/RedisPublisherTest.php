@@ -75,6 +75,7 @@ it('reports a payload that cannot be encoded as a publish failure', function () 
         Murmur::publish('news', 'updated', ['value' => INF]);
     } catch (PublishFailed $exception) {
         expect($exception->getPrevious())->toBeInstanceOf(JsonException::class);
+        expect($exception->hasUnknownOutcome())->toBeFalse();
 
         return;
     }
@@ -91,6 +92,8 @@ it('reports a redis error reply as a publish failure', function () {
         Murmur::publish('news', 'updated');
     } catch (PublishFailed $exception) {
         expect($exception->getPrevious()->getMessage())->toContain('WRONGTYPE');
+        expect($exception->hasUnknownOutcome())->toBeTrue();
+        expect($exception->isSafeToRetry())->toBeFalse();
 
         return;
     }

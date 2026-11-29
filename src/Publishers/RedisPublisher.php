@@ -9,6 +9,7 @@ use Arttecs\Murmur\Server\Event;
 use Arttecs\Murmur\Server\EventId;
 use Illuminate\Contracts\Redis\Factory;
 use Illuminate\Redis\Connections\PhpRedisConnection;
+use JsonException;
 use RuntimeException;
 use Throwable;
 
@@ -59,7 +60,7 @@ class RedisPublisher implements Publisher, PublishesToManyTopics
         } catch (PublishFailed $exception) {
             throw $exception;
         } catch (Throwable $exception) {
-            throw new PublishFailed('The publish request to Redis failed.', 0, $exception);
+            throw new PublishFailed('The publish request to Redis failed.', 0, $exception, unknownOutcome: true);
         }
     }
 
@@ -114,7 +115,7 @@ class RedisPublisher implements Publisher, PublishesToManyTopics
         } catch (PublishFailed $exception) {
             throw $exception;
         } catch (Throwable $exception) {
-            throw new PublishFailed('The publish request to Redis failed.', 0, $exception);
+            throw new PublishFailed('The publish request to Redis failed.', 0, $exception, unknownOutcome: true);
         }
     }
 
@@ -122,11 +123,14 @@ class RedisPublisher implements Publisher, PublishesToManyTopics
      * Encode the shared stream entry data within the configured size limit.
      *
      * @throws PublishFailed
-     * @throws \JsonException
      */
     protected function encodeData(mixed $data): string
     {
-        $encoded = json_encode($data, JSON_THROW_ON_ERROR);
+        try {
+            $encoded = json_encode($data, JSON_THROW_ON_ERROR);
+        } catch (JsonException $exception) {
+            throw new PublishFailed('The publish request to Redis failed.', 0, $exception);
+        }
 
         if (strlen($encoded) > $this->maxPayloadBytes) {
             throw new PublishFailed('The Redis event payload exceeds the configured size limit.');

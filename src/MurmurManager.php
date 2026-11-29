@@ -372,8 +372,22 @@ class MurmurManager
             return;
         }
 
-        foreach ($publications as $publication) {
-            $publisher->publish($publication);
+        $accepted = [];
+
+        foreach ($publications as $topic => $publication) {
+            try {
+                $publisher->publish($publication);
+            } catch (PublishFailed $exception) {
+                throw $accepted === [] ? $exception : new PublishFailed(
+                    $exception->getMessage().' Earlier topics in this call were already published.',
+                    $exception->getCode(),
+                    $exception,
+                    unknownOutcome: $exception->hasUnknownOutcome(),
+                    acceptedTopics: $accepted,
+                );
+            }
+
+            $accepted[] = (string) $topic;
         }
     }
 
