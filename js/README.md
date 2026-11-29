@@ -116,7 +116,7 @@ Echo private and presence channels expose chainable `whisper`, `listenForWhisper
 
 Pusher and Reverb can deliver client events to a bound `client-x` handler. Murmur Echo excludes whispers from `listen('.client-x')`. Use `listenForWhisper('x', callback)`, which trusts the server-set marker and passes only `data`. The sender's presence member ID is available as `metadata.member` in the core client's callback.
 
-On servers with subscription relays, enabling client events requires Redis fan-out at startup. Redis nodes need clocks within one minute of each other for whispers.
+On servers with subscription relays, enabling client events requires Redis fan-out at startup. Redis nodes need clocks within one minute of each other for whispers. The built-in Redis relay uses dedicated channels for forwarded whispers. With a custom relay, forwarded whispers share its transport.
 
 ## Documentation
 
