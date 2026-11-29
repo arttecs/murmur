@@ -7,7 +7,6 @@ use Psr\Http\Message\ResponseInterface;
 use React\EventLoop\LoopInterface;
 use React\Socket\Connection;
 use React\Stream\WritableStreamInterface;
-use RuntimeException;
 
 /**
  * Write a close-delimited or chunked SSE response on an exclusively owned TCP write side.
@@ -25,6 +24,8 @@ final class DirectSseWriter extends EventEmitter implements WritableStreamInterf
     private bool $deferWrite = false;
 
     private bool $closed = false;
+
+    private string $closeReason = 'client';
 
     /** @var resource */
     private $resource;
@@ -189,7 +190,7 @@ final class DirectSseWriter extends EventEmitter implements WritableStreamInterf
     private function checkWrite(int|false $sent, bool $failed = false): ?int
     {
         if ($sent === false || ($sent === 0 && ($failed || feof($this->resource)))) {
-            $this->emit('error', [new RuntimeException('Unable to write to the SSE socket.')]);
+            $this->closeReason = 'error';
             $this->close();
 
             return null;
@@ -210,7 +211,7 @@ final class DirectSseWriter extends EventEmitter implements WritableStreamInterf
             $this->pending = '';
         }
 
-        $this->emit('close');
+        $this->emit('close', [$this->closeReason]);
         $this->removeAllListeners();
     }
 }
