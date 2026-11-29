@@ -1,4 +1,5 @@
-import { PresenceChannel, presenceEvents, presencePrefix } from './presence.js'
+import { TabSharing, type Announcement, type Frame, type Leader, type Outcome, type State, type Topic } from './tab-sharing.js'
+import { PresenceChannel, presenceEvents, presencePrefix, type PresenceError } from './presence.js'
 import { FetchSource } from './fetch-source.js'
 import { retryAfterDelay } from './retry-after.js'
 import { Channel, type ChannelListeners } from './channel.js'
@@ -32,6 +33,9 @@ export type Authorizer = (channels: string[], signal: AbortSignal) => Promise<Au
 
 /** Configures the Murmur client. */
 export interface MurmurOptions extends Partial<RetryOptions> {
+  /** Shares channel subscriptions across browser tabs using the same key. */
+  shareAcrossTabs?: boolean | { key?: string }
+
   /** The full server-sent events endpoint. */
   url: string
 
@@ -83,6 +87,12 @@ export interface MurmurOptions extends Partial<RetryOptions> {
 
 /** A point-in-time snapshot of the client and its shared connection. */
 export interface MurmurStats {
+  /** Whether browser tabs coordinate this stream and the role of this tab. */
+  sharing: 'off' | 'unsupported' | 'leader' | 'follower'
+
+  /** The number of tabs coordinated by this leader, including itself. */
+  tabs?: number
+
   /** Whether the shared connection is currently open. */
   connected: boolean
 
@@ -288,6 +298,8 @@ export class Murmur {
   /** The private topics waiting for explicit authorization or a new join. */
   protected readonly deniedTopics = new Set<string>()
 
+  private readonly denialStatuses = new Map<string, number>()
+
   /** The subscriptions sent on the attempt waiting for its attach marker. */
   protected attemptSubscriptions: Subscription[] = []
 
@@ -383,6 +395,20 @@ export class Murmur {
   /** Live joins waiting for the stream cursor to reach their attach position. */
   private readonly liveConfirmations = new Map<Subscription, string | null>()
 
+  private sharing?: TabSharing
+  private sharedState?: State
+  private readonly sharedOutcomes = new Map<string, number>()
+  private readonly sharedPresenceFailures = new Map<string, PresenceError['reason']>()
+  private relay?: {
+    frame(value: Frame): void
+    state(): void
+    events: Set<string>
+    preparation: ConnectionPreparation
+    announcement?: Announcement
+    replaying: boolean
+    attached: Set<string>
+  }
+
   /** Creates a client for the given streaming endpoint. */
   public constructor(protected readonly options: MurmurOptions) {
     const timeoutMs = options.subscriptionTimeoutMs ?? 5000
@@ -429,7 +455,11 @@ export class Murmur {
     this.transport = new Transport(
       this.retryOptions,
       (signal, lastEventId) => this.prepareStream(signal, lastEventId),
-      (event, data, id) => this.receive(event, data, id),
+      (event, data, id) => {
+        this.receive(event, data, id)
+        if (this.relay && event !== 'murmur.connected') this.relay.frame({ event, data, id })
+        if (event !== 'murmur.heartbeat') this.relay?.state()
+      },
       (event, _madeProgress, kind) => {
         this.openTransport = kind
         this.capabilities.clear()
@@ -445,14 +475,30 @@ export class Murmur {
           this.attemptSubscriptions = []
           this.counts.disconnections++
         }
+        if (this.relay) this.relay.announcement = undefined
         this.emit(event)
+        this.relay?.state()
       },
       (url, status, code, kind, openingThrew) => this.handlePreOpenError(url, status, code, kind, openingThrew),
       undefined,
       options.heartbeatTimeoutMs,
       () => { this.counts.staleReconnects++ },
+      () => this.relay?.frame({ event: 'murmur.heartbeat', data: '{}' }),
     )
-    if (options.lifecycle !== false) {
+    this.sharing = TabSharing.create(options, {
+      lead: cursor => this.openTabLeader(cursor),
+      frame: ({ event, data, id }) => this.receive(event, data, id),
+      state: state => this.applySharedState(state),
+      demote: () => this.disconnectSharedState(),
+      unsupported: () => {
+        this.disconnectSharedState()
+        this.sharing = undefined
+        if (options.lifecycle !== false) this.listenForLifecycle()
+        this.updateEvents()
+        this.scheduleConnection()
+      },
+    })
+    if (!this.sharing && options.lifecycle !== false) {
       this.listenForLifecycle()
     }
   }
@@ -524,11 +570,15 @@ export class Murmur {
     this.attachedSubscriptions.delete(subscription)
     subscription.channel.detach()
     this.channels.delete(key)
+    this.sharedOutcomes.delete(key)
+    this.sharedPresenceFailures.delete(key)
+    this.relay?.attached.delete(key)
     const topic = subscription.channel.name
     if (subscription.channel instanceof PresenceChannel && this.liveSession) this.presenceAwaitingRemoval.add(topic)
     if (![...this.channels.values()].some(({ channel }) => channel.name === topic)) {
       this.topics.delete(topic)
       this.deniedTopics.delete(topic)
+      this.denialStatuses.delete(topic)
       const group = this.cachedTokens.get(topic)
       this.cachedTokens.delete(topic)
       if (group && group.length > 1) {
@@ -545,6 +595,10 @@ export class Murmur {
 
   /** Retries authorization for denied channels with this name, or for all denied channels. */
   public reauthorize(name?: string): void {
+    if (this.sharing) {
+      this.sharing.reauthorize(name)
+      return
+    }
     if (name !== undefined) {
       const privateDenied = this.deniedTopics.delete(privatePrefix + name)
       const presenceDenied = this.deniedTopics.delete(presencePrefix + name)
@@ -583,6 +637,9 @@ export class Murmur {
 
   /** Returns the server-issued ID used for Laravel sender exclusion. */
   public socketId(): string | undefined {
+    if (this.connectionId && this.sharing && this.capabilities.has('tab-exclusion')) {
+      return this.connectionId + '.' + this.sharing.id
+    }
     return this.connectionId
   }
 
@@ -591,18 +648,23 @@ export class Murmur {
     return {
       ...this.counts,
       connected: this.transport.connected,
+      ...this.sharedState?.stats,
+      sharing: this.sharing?.role ?? (this.options.shareAcrossTabs ? 'unsupported' : 'off'),
+      ...(this.sharing?.role === 'leader' ? { tabs: this.sharing.tabs } : {}),
       channels: this.channels.size,
       presenceChannels: [...this.channels.values()].filter(({ channel }) => channel instanceof PresenceChannel).length,
       streams: this.streams.size,
-      lastEventId: this.transport.replayCursor,
+      lastEventId: this.sharing ? this.sharing.lastEventId : this.transport.replayCursor,
       connectionId: this.connectionId,
-      lastEventAt: this.lastEventAt,
+      lastEventAt: this.sharedState?.stats.lastEventAt ?? this.lastEventAt,
     }
   }
 
   /** Closes channels and streams and cancels outstanding connection attempts. */
   public close(): void {
     this.closed = true
+    this.sharing?.close()
+    if (this.sharedState) this.sharedState.stats = { ...this.sharedState.stats, connected: false }
     this.removeLifecycleListeners?.()
     this.removeLifecycleListeners = undefined
     clearTimeout(this.hiddenTimer)
@@ -638,9 +700,11 @@ export class Murmur {
     }
 
     const listeners: ChannelListeners = new Map()
-    const whisperAvailable = () => this.capabilities.has('whisper') && this.subscriptionSync.available && this.channels.get(key)?.channel === channel
+    const whisperAvailable = () => this.capabilities.has('whisper') && (this.sharing !== undefined || this.subscriptionSync.available) && this.channels.get(key)?.channel === channel
     const sendWhisper = key.startsWith('public:') ? undefined : (event: string, data: unknown) =>
-      whisperAvailable() ? this.subscriptionSync.whisper(topic, event, data) : Promise.resolve(false)
+      whisperAvailable()
+        ? this.sharing?.whisper(key, event, data) ?? this.subscriptionSync.whisper(topic, event, data)
+        : Promise.resolve(false)
     const channel: Channel = new ChannelType(topic, this.options.namespace ?? 'App.Events', listeners, () => this.updateEvents(), sendWhisper, whisperAvailable)
     if (!this.closed) {
       const joinedTopic = this.topics.get(topic) ?? { pending: true }
@@ -663,6 +727,10 @@ export class Murmur {
 
   /** Applies channel changes together when the current tick ends. */
   protected scheduleConnection(): void {
+    if (this.sharing) {
+      this.updateEvents()
+      return
+    }
     if (this.channels.size > 0 && this.liveSession && !this.liveDisabled) {
       this.syncDirty = true
       this.liveAuthorization?.abort()
@@ -1038,7 +1106,13 @@ export class Murmur {
 
   /** Synchronizes the stream's named events with the active channel listeners. */
   protected updateEvents(): void {
-    const events = new Set<string>()
+    if (this.sharing) {
+      if (!this.closed) this.sharing.update([...this.channels].map(([key, { channel, listeners }]) => ({
+        key, events: [...listeners.keys(), ...channel.whisperEvents()],
+      })))
+      return
+    }
+    const events = new Set(this.relay?.events)
     for (const { channel, listeners } of this.channels.values()) {
       if (channel instanceof PresenceChannel) {
         for (const event of presenceEvents) events.add(event)
@@ -1085,6 +1159,7 @@ export class Murmur {
 
   /** Builds a stream request for the current subscriptions. */
   protected async prepareStream(signal: AbortSignal, lastEventId: string | undefined): Promise<StreamAttempt | undefined> {
+    this.relay?.attached.clear()
     this.capabilities.clear()
     this.presenceSupported = undefined
     for (const { channel } of this.channels.values()) {
@@ -1113,7 +1188,7 @@ export class Murmur {
     }
 
     const subscriptions = [...this.channels.values()].filter(({ channel }) => !this.deniedTopics.has(channel.name))
-    const fresh = lastEventId === undefined ? [] : topics.filter(topic => this.topics.get(topic)?.pending)
+    const fresh = lastEventId === undefined ? [] : topics.filter(topic => !this.relay?.replaying && this.topics.get(topic)?.pending)
     this.attemptTokens = tokens
     const eventSourceUrl = new URL(url)
     eventSourceUrl.searchParams.set('topics', topics.join(','))
@@ -1170,6 +1245,10 @@ export class Murmur {
   /** Reports a shared connection preparation state to the connector. */
   protected reportPreparation(state: ConnectionPreparation): void {
     this.preparationFailed = state === 'failed'
+    if (this.relay) {
+      this.relay.preparation = state
+      this.relay.state()
+    }
     for (const listener of this.preparationListeners) {
       invokeListener(listener, state)
     }
@@ -1263,6 +1342,7 @@ export class Murmur {
   protected deny(topics: string[], status: number): void {
     const denied = new Set(topics)
     for (const topic of denied) {
+      this.denialStatuses.set(topic, status)
       this.deniedTopics.add(topic)
       this.cachedTokens.delete(topic)
     }
@@ -1270,6 +1350,7 @@ export class Murmur {
     for (const { channel } of subscriptions) {
       channel.authorizationDenied(status)
     }
+    this.relay?.state()
     for (const topic of denied) {
       this.emit('unauthorized', status, topic.slice(topic.startsWith(presencePrefix) ? presencePrefix.length : privatePrefix.length))
     }
@@ -1365,8 +1446,16 @@ export class Murmur {
         return
       }
       if (typeof frame?.topic !== 'string' || this.deniedTopics.has(frame.topic)) return
-      const channel = this.channels.get('presence:' + frame.topic.slice(presencePrefix.length))?.channel
-      if (channel instanceof PresenceChannel && channel.name === frame.topic) channel.receivePresence(event, frame, id)
+      const key = 'presence:' + frame.topic.slice(presencePrefix.length)
+      const channel = this.channels.get(key)?.channel
+      if (channel instanceof PresenceChannel && channel.name === frame.topic) {
+        if (event === 'murmur.presence.failed' && (frame.reason === 'full' || frame.reason === 'unavailable')) {
+          this.sharedPresenceFailures.set(key, frame.reason)
+        } else if (event === 'murmur.presence.members' && frame.more !== true) {
+          this.sharedPresenceFailures.delete(key)
+        }
+        channel.receivePresence(event, frame, id)
+      }
       return
     }
 
@@ -1376,6 +1465,7 @@ export class Murmur {
     }
 
     this.lastEventAt = Date.now()
+    if (this.sharing && envelope.exceptTab === this.sharing.id) return
     const { topic, data: payload } = envelope
     const subscriptions = [this.channels.get('public:' + topic)]
     if (topic.startsWith(privatePrefix)) {
@@ -1403,6 +1493,7 @@ export class Murmur {
 
   /** Acknowledges only the joins included on the connection that attached. */
   protected receiveAttachment(): void {
+    if (this.relay) this.relay.replaying = false
     this.preOpenCredentialFailures = 0
     this.nextCredentialRefresh = 2
     const attached = this.attemptSubscriptions
@@ -1460,6 +1551,15 @@ export class Murmur {
       this.subscriptionSync.reset('control' in announcement && typeof announcement.control === 'string' ? announcement.control : undefined)
     }
     this.connectionId = announcement.connection_id
+    if (this.relay) {
+      this.relay.announcement = {
+        connection_id: this.connectionId,
+        protocol: announcement.protocol as string | number,
+        capabilities: [...this.capabilities],
+        heartbeat: 'heartbeat' in announcement && typeof announcement.heartbeat === 'number' &&
+          Number.isFinite(announcement.heartbeat) && announcement.heartbeat > 0 ? announcement.heartbeat : undefined,
+      }
+    }
     for (const { channel } of this.channels.values()) {
       if (channel instanceof PresenceChannel) this.reportUnsupportedPresence(channel)
     }
@@ -1467,6 +1567,163 @@ export class Murmur {
       this.protocolMismatchReported = true
       this.emit('error', new Error(`Murmur server announced protocol ${JSON.stringify(announcement.protocol)}; expected 1.`))
     }
+  }
+
+  /** Runs the existing protocol client against the union of tab subscriptions. */
+  private openTabLeader(cursor?: string): Leader {
+    const client = new Murmur({ ...this.options, shareAcrossTabs: false, lifecycle: false })
+    client.transport.seedReplayCursor(cursor)
+    const relay: NonNullable<Murmur['relay']> = client.relay = {
+      frame: value => this.sharing?.publishFrame(value),
+      state: () => this.sharing?.publishState(),
+      events: new Set(),
+      preparation: 'disconnected',
+      replaying: cursor !== undefined,
+      attached: new Set(),
+    }
+    let hidden = false
+    const lifetime = new AbortController()
+    let timer: ReturnType<typeof setTimeout> | undefined
+    return {
+      update: topics => client.updateTabTopics(topics),
+      state: includeRoster => ({
+        stats: client.stats(),
+        preparation: relay.preparation,
+        announcement: relay.announcement,
+        outcomes: client.tabOutcomes(includeRoster),
+        hidden: client.suspended === 'hidden',
+      }),
+      hide: allHidden => {
+        if (allHidden === hidden) return
+        hidden = allHidden
+        clearTimeout(timer)
+        if (!hidden && client.suspended === 'hidden') client.resumeConnection()
+        const delay = this.options.closeWhenHiddenMs
+        if (hidden && typeof delay === 'number') timer = setTimeout(() => client.suspendConnection('hidden'), delay)
+      },
+      wake: online => {
+        if (!client.suspended) client.transport.wake(online)
+      },
+      replayFrom: cursor => {
+        const current = client.transport.replayCursor
+        if (current === undefined || !isLaterEventId(current, cursor)) return
+        relay.replaying = true
+        client.resetLiveSession()
+        client.transport.close()
+        client.transport.seedReplayCursor(cursor)
+        relay.announcement = undefined
+        client.scheduleConnection()
+      },
+      reauthorize: name => client.reauthorize(name),
+      whisper: (key, event, data) => {
+        const channel = client.channels.get(key)?.channel
+        return channel && client.capabilities.has('whisper')
+          ? client.subscriptionSync.whisper(channel.name, event, data, lifetime.signal) : Promise.resolve(false)
+      },
+      close: () => {
+        client.relay = undefined
+        client.close()
+        lifetime.abort()
+        clearTimeout(timer)
+      },
+    }
+  }
+
+  private updateTabTopics(topics: Topic[]): void {
+    if (!this.relay) return
+    const wanted = new Set(topics.map(topic => topic.key))
+    for (const key of this.channels.keys()) {
+      if (!wanted.has(key)) {
+        const [kind] = key.split(':', 1)
+        this.leaveSubscription(key.slice(key.indexOf(':') + 1), kind === 'presence' ? 'presence' : kind === 'private')
+      }
+    }
+    for (const { key } of topics) {
+      if (this.channels.has(key)) continue
+      const name = key.slice(key.indexOf(':') + 1)
+      const channel = key.startsWith('private:') ? this.private(name) :
+        key.startsWith('presence:') ? this.presence(name) : this.channel(name)
+      channel.onAttached(() => {
+        this.relay?.attached.add(key)
+        queueMicrotask(() => this.relay?.state())
+      })
+    }
+    this.relay.events = new Set(topics.flatMap(topic => topic.events))
+    this.updateEvents()
+  }
+
+  private tabOutcomes(includeRoster: boolean): Outcome[] {
+    return [...this.channels].flatMap(([key, subscription]) => {
+      const { channel } = subscription
+      if (this.deniedTopics.has(channel.name)) return [{ key, status: this.denialStatuses.get(channel.name) ?? 403 }]
+      if (!this.transport.connected || !this.relay?.attached.has(key)) return []
+      const members = includeRoster && channel instanceof PresenceChannel && channel.hasRoster ? channel.members() : undefined
+      return [{ key, status: 0, members, presenceFailure: this.sharedPresenceFailures.get(key) }]
+    })
+  }
+
+  private disconnectSharedState(): void {
+    const connected = this.sharedState?.stats.connected
+    if (this.sharedState) {
+      this.sharedState = { ...this.sharedState, stats: { ...this.sharedState.stats, connected: false }, outcomes: [], announcement: undefined }
+    }
+    this.capabilities.clear()
+    this.presenceSupported = undefined
+    this.sharedOutcomes.clear()
+    this.deniedTopics.clear()
+    for (const { channel } of this.channels.values()) {
+      if (channel instanceof PresenceChannel) channel.discardPartialSnapshot()
+    }
+    if (connected && !this.closed) this.emit('disconnected')
+    if (!this.closed && this.channels.size) this.reportPreparation('connecting')
+  }
+
+  private applySharedState(state: State): void {
+    const previous = this.sharedState
+    this.sharedState = state
+    if (previous?.stats.connected !== state.stats.connected) {
+      this.capabilities.clear()
+      this.presenceSupported = undefined
+      for (const [key, status] of this.sharedOutcomes) {
+        if (status === 0) this.sharedOutcomes.delete(key)
+      }
+      if (state.stats.connected) this.emit('connected')
+      else if (previous?.stats.connected || state.stats.disconnections > (previous?.stats.disconnections ?? 0)) this.emit('disconnected')
+    } else if (!state.stats.connected && state.stats.disconnections > (previous?.stats.disconnections ?? 0)) {
+      this.emit('disconnected')
+    }
+    if (state.announcement && JSON.stringify(state.announcement) !== JSON.stringify(previous?.announcement)) {
+      const { connection_id, protocol, capabilities } = state.announcement
+      this.receiveConnection(JSON.stringify({ connection_id, protocol, capabilities }))
+    }
+    if (!state.stats.connected && previous?.preparation !== state.preparation) {
+      this.reportPreparation(state.preparation)
+      if (state.preparation === 'failed') this.emit('error', new Error('Murmur could not open the shared stream.'))
+    }
+    for (const { key, status, members, presenceFailure } of state.outcomes) {
+      const subscription = this.channels.get(key)
+      if (!subscription) continue
+      const { channel } = subscription
+      if (status === 0 && channel instanceof PresenceChannel && !channel.hasRoster && members !== undefined) {
+        channel.receivePresence('murmur.presence.members', { part: 0, position: null, more: false, members })
+      }
+      if (channel instanceof PresenceChannel && presenceFailure !== undefined && this.sharedPresenceFailures.get(key) !== presenceFailure) {
+        this.sharedPresenceFailures.set(key, presenceFailure)
+        channel.reportPresenceError(presenceFailure)
+      }
+      if (this.sharedOutcomes.get(key) === status) continue
+      this.sharedOutcomes.set(key, status)
+      if (status !== 0) {
+        this.deniedTopics.add(channel.name)
+        channel.authorizationDenied(status)
+        this.emit('unauthorized', status, channel.name.slice(channel.name.startsWith(presencePrefix) ? presencePrefix.length : privatePrefix.length))
+        continue
+      }
+      this.deniedTopics.delete(channel.name)
+      channel.attachmentConfirmed()
+    }
+    if (state.stats.connected && state.outcomes.some(outcome => outcome.status === 0) &&
+      !previous?.outcomes.some(outcome => outcome.status === 0)) this.emit('attached')
   }
 
   /** Reports missing presence support once for each channel instance. */

@@ -51,6 +51,10 @@ export class PresenceChannel extends Channel {
   protected readonly presenceErrors = new Set<(error: PresenceError) => void>()
 
   /** Returns a copy of the current members in list order. */
+  public get hasRoster(): boolean {
+    return this.initialized
+  }
+
   public members(): PresenceMember[] {
     return structuredClone([...this.list.values()])
   }

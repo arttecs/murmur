@@ -26,3 +26,15 @@ export function verifyPresenceTypes(client: Murmur.Murmur, connector: Echo.Murmu
   connector.join('room').leave()
   return channel.members()
 }
+
+/** Uses opt-in tab sharing through both published entry points. */
+export function verifyTabSharingTypes(
+  options: Murmur.MurmurOptions,
+  echo: Echo.MurmurConnectorOptions,
+  client: Murmur.Murmur,
+): Murmur.MurmurStats['sharing'] {
+  options.shareAcrossTabs = true
+  echo.shareAcrossTabs = { key: 'user' }
+  const count: number | undefined = client.stats().tabs
+  return count === undefined ? client.stats().sharing : 'leader'
+}

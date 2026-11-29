@@ -155,6 +155,7 @@ export class Transport {
     protected readonly initialCursor?: string,
     protected readonly heartbeatTimeoutMs?: number | false,
     protected readonly onStale?: () => void,
+    protected readonly onHeartbeat?: () => void,
   ) {}
 
   /** Reports whether the active source has opened. */
@@ -165,6 +166,11 @@ export class Transport {
   /** Returns the cursor used when opening the next source. */
   public get replayCursor(): string | undefined {
     return this.lastEventId ?? this.initialCursor
+  }
+
+  /** Seeds a replacement leader before its first attempt. */
+  public seedReplayCursor(cursor?: string): void {
+    this.lastEventId = cursor
   }
 
   /** Replaces the active connection with a new attempt. */
@@ -449,6 +455,8 @@ export class Transport {
       if (connection.attached && id !== undefined) {
         this.lastEventId = id
         this.onMessage(event, data, id)
+      } else {
+        this.onHeartbeat?.()
       }
       return
     }

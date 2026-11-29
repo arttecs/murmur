@@ -1110,7 +1110,7 @@ it.each([
 it('returns a fresh plain statistics snapshot with empty initial values', () => {
   const m = client()
   const initial = {
-    connected: false, connections: 0, disconnections: 0, staleReconnects: 0, events: 0, gaps: 0,
+    sharing: 'off', connected: false, connections: 0, disconnections: 0, staleReconnects: 0, events: 0, gaps: 0,
     tokenRequests: 0, tokenFailures: 0, channels: 0, presenceChannels: 0, streams: 0, subscriptionChanges: 0, subscriptionFallbacks: 0,
     lastEventId: undefined, lastEventAt: undefined, connectionId: undefined,
   }
@@ -1221,7 +1221,7 @@ it('counts active streams without including their traffic or failures in shared 
   expect(m.stats().streams).toBe(1)
   explicitlyClosed.close()
   expect(m.stats()).toStrictEqual({
-    connected: false, connections: 0, disconnections: 0, staleReconnects: 0, events: 0, gaps: 0,
+    sharing: 'off', connected: false, connections: 0, disconnections: 0, staleReconnects: 0, events: 0, gaps: 0,
     tokenRequests: 0, tokenFailures: 0, channels: 0, presenceChannels: 0, streams: 0, subscriptionChanges: 0, subscriptionFallbacks: 0,
     lastEventId: undefined, lastEventAt: undefined, connectionId: undefined,
   })
@@ -1288,7 +1288,7 @@ it('keeps the final statistics after close while clearing live state', async () 
   m.close()
   const final = m.stats()
   expect(final).toStrictEqual({
-    connected: false, connections: 1, disconnections: 0, staleReconnects: 0, events: 1, gaps: 0,
+    sharing: 'off', connected: false, connections: 1, disconnections: 0, staleReconnects: 0, events: 1, gaps: 0,
     tokenRequests: 1, tokenFailures: 0, channels: 0, presenceChannels: 0, streams: 0, subscriptionChanges: 0, subscriptionFallbacks: 0,
     lastEventId: '1-0', lastEventAt, connectionId: undefined,
   })
