@@ -86,8 +86,8 @@ readonly class ServerConfig
             throw new InvalidArgumentException('MURMUR_MAX_WHISPER_BYTES must be at least 64 and, when client events are enabled, no greater than MURMUR_MAX_PAYLOAD_BYTES.');
         }
 
-        if ($whispersPerMinute < 1 || $whisperSendsPerMinute < 1) {
-            throw new InvalidArgumentException('MURMUR_WHISPERS_PER_MINUTE and MURMUR_WHISPER_SENDS_PER_MINUTE must be at least 1.');
+        if ($whispersPerMinute < 1 || $whispersPerMinute > 1000000 || $whisperSendsPerMinute < 1 || $whisperSendsPerMinute > 1000000) {
+            throw new InvalidArgumentException('MURMUR_WHISPERS_PER_MINUTE and MURMUR_WHISPER_SENDS_PER_MINUTE must be from 1 to 1000000.');
         }
 
         $origins = [];

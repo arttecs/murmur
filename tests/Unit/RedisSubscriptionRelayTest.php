@@ -16,7 +16,7 @@ it('settles a reply only from the addressed node', function () {
     $deferred->promise()->then(function ($reply) use (&$replies): void {
         $replies[] = $reply;
     });
-    $pending->setValue($relay, [$id => [$owner, $deferred, $loop->addTimer(1, fn () => null)]]);
+    $pending->setValue($relay, [$id => [$owner, $deferred, $loop->addTimer(1, fn () => null), false]]);
     $reply = ['type' => 'reply', 'id' => $id, 'payload' => ['status' => 503]];
 
     try {

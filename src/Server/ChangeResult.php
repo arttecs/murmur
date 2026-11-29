@@ -50,7 +50,7 @@ readonly class ChangeResult
             200 => ['rev', 'topics', 'denied', 'expires_at', 'position'],
             403, 404, 422 => ['error'],
             409 => ($body['error'] ?? null) === 'stale_revision' ? ['error', 'rev', 'topics'] : ['error'],
-            202, 400, 429, 503 => [],
+            202, 400, 413, 429, 503 => [],
             default => null,
         };
 
@@ -73,7 +73,7 @@ readonly class ChangeResult
                 || ($body['error'] === 'stale_revision' && is_int($body['rev']) && static::validTopics($body['topics'])),
             422 => $body['error'] === 'invalid_token',
             429 => $retryAfter !== null,
-            202, 400, 503 => true,
+            202, 400, 413, 503 => true,
         };
 
         return $valid ? new self($status, $body, $retryAfter === null ? null : max(1, min(60, $retryAfter))) : null;
