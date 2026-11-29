@@ -1,11 +1,11 @@
 import { parseEnvelope } from './envelope.js'
 import { isLaterEventId } from './transport.js'
 import type { MurmurOptions, MurmurStats } from './client.js'
-import type { PresenceError, PresenceMember } from './presence.js'
+import type { PresenceError, PresenceMember, PresenceTransition } from './presence.js'
 
 export type Preparation = 'connecting' | 'disconnected' | 'failed'
 export type Topic = { key: string; events: string[] }
-export type Outcome = { key: string; status: number; members?: PresenceMember[]; presenceFailure?: PresenceError['reason'] }
+export type Outcome = { key: string; status: number; denial?: string; members?: PresenceMember[]; position?: string | null; tail?: PresenceTransition[]; presenceFailure?: PresenceError['reason'] }
 export type Frame = { event: string; data: string; id?: string }
 export type Announcement = { connection_id: string; protocol: string | number; capabilities: string[]; heartbeat?: number }
 export type State = {
@@ -14,20 +14,20 @@ export type State = {
   announcement?: Announcement
   outcomes: Outcome[]
   hidden: boolean
+  refreshRoster?: boolean
 }
 export type Leader = {
   update(topics: Topic[]): void
   state(includeRoster: boolean): State
   hide(hidden: boolean): void
   wake(online: boolean): void
-  replayFrom(cursor: string): void
   reauthorize(name?: string): void
   whisper(key: string, event: string, data: unknown): Promise<boolean>
   close(): void
 }
 type Peer = { topics: Topic[]; cursor?: string; hidden: boolean }
 type Host = {
-  lead(cursor?: string): Leader
+  lead(cursor: string | undefined, denials: Outcome[], epoch: number): Leader
   frame(frame: Frame): void
   state(state: State): void
   demote(): void
@@ -73,7 +73,8 @@ const counters = [
 ]
 
 function state(value: unknown): value is State {
-  if (!record(value) || !record(value.stats) || typeof value.hidden !== 'boolean') return false
+  if (!record(value) || !record(value.stats) || typeof value.hidden !== 'boolean' ||
+    (value.refreshRoster !== undefined && typeof value.refreshRoster !== 'boolean')) return false
   const { stats, preparation, announcement, outcomes } = value
   return typeof stats.connected === 'boolean' &&
     counters.every(name => Number.isSafeInteger(stats[name]) && Number(stats[name]) >= 0) &&
@@ -88,6 +89,11 @@ function state(value: unknown): value is State {
       (announcement.heartbeat === undefined || (Number.isFinite(announcement.heartbeat) && Number(announcement.heartbeat) > 0)))) &&
     Array.isArray(outcomes) && outcomes.every(outcome => record(outcome) && key(outcome.key) &&
       Number.isInteger(outcome.status) &&
+      (outcome.position === undefined || outcome.position === null || cursor(outcome.position)) &&
+      (outcome.status === 0 || typeof outcome.denial === 'string') &&
+      (outcome.tail === undefined || (Array.isArray(outcome.tail) && outcome.tail.length <= 1024 &&
+        outcome.tail.every(item => record(item) && cursor(item.id) && typeof item.joined === 'boolean' &&
+          record(item.member) && typeof item.member.id === 'string'))) &&
       (outcome.presenceFailure === undefined || outcome.presenceFailure === 'full' || outcome.presenceFailure === 'unavailable') &&
       (outcome.members === undefined ||
         (Array.isArray(outcome.members) && outcome.members.every(member => record(member) && typeof member.id === 'string'))))
@@ -118,7 +124,23 @@ export class TabSharing {
 
   public readonly id = Array.from(crypto.getRandomValues(new Uint8Array(8)), byte => byte.toString(16).padStart(2, '0')).join('')
   private readonly bus: BroadcastChannel
-  private readonly peers = new Map<string, Peer>()
+  private readonly peers = new Map<string, Peer & { seen: number }>()
+  private readonly history: { frame: Frame; bytes: number }[] = []
+  private readonly topicCoverage = new Map<string, string | undefined>()
+  private readonly denials = new Map<string, Outcome>()
+  private membershipRelease?: () => void
+  private membership?: AbortController
+  private presencePulse?: ReturnType<typeof setInterval>
+  private historyFloor?: string
+  private historyBytes = 0
+  private lastState?: string
+  private epoch = 0
+  private term = 0
+  private epochOwner = ''
+  private probe?: ReturnType<typeof setTimeout>
+  private probeVersion = 0
+  private takeoverHold?: ReturnType<typeof setTimeout>
+  private finishTakeover?: () => void
   private readonly pending = new Map<number, (result: boolean) => void>()
   private requestId = 0
   private leader?: Leader
@@ -135,7 +157,6 @@ export class TabSharing {
   private heartbeatMs?: number
   private topics: Topic[] = []
   private replay?: string
-  private announcedCursor?: string
   private restoring = false
   private recoveryRequested = false
 
@@ -151,13 +172,13 @@ export class TabSharing {
     if (options.lifecycle !== false) {
       page.addEventListener('visibilitychange', this.visibility)
       page.addEventListener('resume', this.resume)
+      page.addEventListener('freeze', this.freeze)
       globalThis.addEventListener?.('online', this.online)
       globalThis.addEventListener?.('pagehide', this.pageHide)
       globalThis.addEventListener?.('pageshow', this.pageShow)
     }
     queueMicrotask(() => {
-      this.acquire()
-      this.announce()
+      this.enter()
     })
   }
 
@@ -178,30 +199,38 @@ export class TabSharing {
     this.topics = topics
     this.announce()
     this.updateLeader()
-    if (joined && this.leader) this.applyState(this.leader.state(true))
+    if (joined) queueMicrotask(() => {
+      if (this.leader && !this.closed && this.ownsLeadership()) this.applyState(this.leader.state(true))
+    })
   }
 
-  public publishState(to?: string): void {
+  public publishState(to?: string, refreshRoster = false): void {
     const leader = this.leader
-    if (!leader) return
-    const snapshot = leader.state(to !== undefined)
+    if (!leader || !this.ownsLeadership()) return
+    const snapshot = { ...leader.state(to !== undefined), refreshRoster }
+    if (!to) {
+      const signature = JSON.stringify(snapshot)
+      if (signature === this.lastState) return
+      this.lastState = signature
+    }
     this.send('state', { value: snapshot, to })
     if (!to) this.applyState(snapshot)
   }
 
   public publishFrame(value: Frame): void {
-    if (!this.leader) return
+    if (!this.leader || !this.ownsLeadership()) return
+    this.remember(value)
     this.send('frame', { value })
     this.applyFrame(value)
   }
 
   public reauthorize(name?: string): void {
-    if (this.leader) this.leader.reauthorize(name)
-    else this.send('reauthorize', { name })
+    if (this.leader && this.ownsLeadership()) this.leader.reauthorize(name)
+    else this.request('reauthorize', { name })
   }
 
   public whisper(key: string, event: string, data: unknown): Promise<boolean> {
-    if (this.leader) return this.postWhisper(this.id, key, event, data)
+    if (this.leader && this.ownsLeadership()) return this.postWhisper(this.id, key, event, data)
     if (!this.leaderId) return Promise.resolve(false)
     const request = ++this.requestId
     return new Promise(resolve => {
@@ -211,7 +240,7 @@ export class TabSharing {
         this.pending.delete(request)
         resolve(result)
       })
-      if (!this.send('whisper', { key, event, data, request })) this.pending.get(request)?.(false)
+      if (!this.request('whisper', { key, event, data, request })) this.pending.get(request)?.(false)
     })
   }
 
@@ -222,12 +251,19 @@ export class TabSharing {
     this.bus.close()
     this.page.removeEventListener('visibilitychange', this.visibility)
     this.page.removeEventListener('resume', this.resume)
+    this.page.removeEventListener('freeze', this.freeze)
     globalThis.removeEventListener?.('online', this.online)
     globalThis.removeEventListener?.('pagehide', this.pageHide)
     globalThis.removeEventListener?.('pageshow', this.pageShow)
   }
 
-  private readonly resume = () => this.leader?.wake(false)
+  private readonly resume = () => {
+    if (this.cached) this.restore()
+    this.leader?.wake(false)
+    this.arm()
+  }
+
+  private readonly freeze = () => this.suspend()
 
   private readonly online = () => this.leader?.wake(true)
 
@@ -243,6 +279,11 @@ export class TabSharing {
       this.close()
       return
     }
+    this.suspend()
+  }
+
+  private suspend(): void {
+    if (this.cached || this.closed) return
     this.cached = true
     this.stop()
     this.leaderId = undefined
@@ -250,17 +291,79 @@ export class TabSharing {
   }
 
   private readonly pageShow = (event: PageTransitionEvent) => {
-    if (!event.persisted || !this.cached) return
+    if (event.persisted && this.cached) this.restore()
+  }
+
+  private restore(): void {
     this.cached = false
     this.restoring = this.replay !== undefined
     this.recoveryRequested = false
-    this.acquire()
-    this.announce(true)
+    this.enter()
+  }
+
+  /** Holds a browser-owned liveness marker and refreshes the advertised cursor. */
+  private enter(): void {
+    if (this.closed || this.cached) return
+    const controller = this.membership = new AbortController()
+    void Promise.resolve().then(() => this.locks.request(this.name + ':tab:' + this.id,
+      { mode: 'exclusive', signal: controller.signal }, () => {
+        if (controller.signal.aborted) return
+        return new Promise<void>(resolve => {
+          this.membershipRelease = resolve
+          this.acquire()
+          this.announce(true)
+          this.presencePulse = setInterval(() => {
+            this.announce()
+            if (this.release) void this.prunePeers()
+          }, 1000)
+        })
+      })).catch(() => {
+      if (controller.signal.aborted || this.closed) return
+      this.close()
+      this.host.unsupported()
+    })
+  }
+
+  private async prunePeers(): Promise<void> {
+    const peers = [...this.peers]
+    let live: Set<string> | undefined
+    if (typeof this.locks.query === 'function') {
+      try {
+        const snapshot = await this.locks.query()
+        if (snapshot.held) live = new Set(snapshot.held.flatMap(({ name }) => name === undefined ? [] : [name]))
+      } catch {}
+    }
+    for (const [id, peer] of peers) {
+      if (this.peers.get(id) !== peer) continue
+      if (live ? !live.has(this.name + ':tab:' + id) : Date.now() - peer.seen > 8000) this.removePeer(id)
+    }
+  }
+
+  private removePeer(id: string): void {
+    this.peers.delete(id)
+    this.updateLeader()
+    if (this.leaderId === id) {
+      this.leaderId = undefined
+      this.recoveryRequested = false
+      this.host.demote()
+      for (const resolve of this.pending.values()) resolve(false)
+      this.arm()
+    }
   }
 
   private stop(): void {
     this.stopLeader()
     this.send('goodbye')
+    clearTimeout(this.takeoverHold)
+    this.finishTakeover?.()
+    this.finishTakeover = undefined
+    this.membership?.abort()
+    this.membershipRelease?.()
+    this.membershipRelease = undefined
+    clearInterval(this.presencePulse)
+    clearTimeout(this.probe)
+    this.probe = undefined
+    this.probeVersion++
     this.wait?.abort()
     this.wait = undefined
     clearTimeout(this.watchdog)
@@ -295,20 +398,39 @@ export class TabSharing {
       this.restoring = false
       this.recoveryRequested = false
       this.leaderId = this.id
-      if (recovering) this.host.demote()
+      this.epoch = this.term = Math.max(this.epoch + 1, Date.now())
+      this.epochOwner = this.id
+      this.lastState = undefined
+      this.history.length = 0
+      this.topicCoverage.clear()
+      this.historyBytes = 0
+      this.historyFloor = undefined
+      if (recovering) {
+        this.host.demote()
+        for (const resolve of this.pending.values()) resolve(false)
+      }
       this.hiddenStream = false
       clearTimeout(this.watchdog)
       return new Promise<void>(resolve => {
         this.release = resolve
         this.send('leader')
-        this.interval = setInterval(() => this.send('pulse'), Math.min(1000, (this.timeout() ?? 4000) / 4))
-        this.collect = setTimeout(() => {
+        this.interval = setInterval(() => {
+          this.send('pulse')
+          this.publishState()
+        }, Math.min(1000, (this.timeout() ?? 4000) / 4))
+        const term = this.term
+        this.collect = setTimeout(async () => {
+          await this.prunePeers()
+          if (!this.release || this.term !== term || this.epoch !== term) return
           let oldest = this.replay
           for (const { cursor: position } of this.peers.values()) {
             if (position !== undefined && (oldest === undefined || isLaterEventId(oldest, position))) oldest = position
           }
-          this.leader = this.host.lead(oldest)
-          this.updateLeader()
+          const wanted = new Set([this.topics, ...[...this.peers.values()].map(peer => peer.topics)].flat().map(topic => topic.key))
+          const denials = [...this.denials.values()].filter(outcome => wanted.has(outcome.key))
+          this.historyFloor = oldest
+          this.leader = this.host.lead(oldest, denials, this.term)
+          this.updateLeader(true)
           this.publishState()
         }, recovering ? 150 : 0)
       })
@@ -318,7 +440,7 @@ export class TabSharing {
     }).catch(error => {
       if (granted) {
         this.stopLeader()
-        this.leaderId = undefined
+        if (this.leaderId === this.id) this.leaderId = undefined
         this.restoring = this.replay !== undefined
         this.recoveryRequested = false
       }
@@ -343,28 +465,65 @@ export class TabSharing {
 
   private arm(): void {
     clearTimeout(this.watchdog)
+    clearTimeout(this.probe)
+    this.watchdog = undefined
+    this.probe = undefined
+    const version = ++this.probeVersion
     const timeout = this.timeout()
     if (timeout === undefined || this.release || this.cached || (this.hiddenStream && this.page.hidden)) return
     this.watchdog = setTimeout(() => {
       this.watchdog = undefined
-      this.acquire(true)
+      this.request('probe')
+      const grace = 100 + parseInt(this.id.slice(-4), 16) % 250
+      this.probe = setTimeout(() => this.tryTakeover(version), grace)
     }, Math.min(timeout, 2_147_483_647))
   }
 
-  private announce(discover = false): void {
-    if (this.cached || this.closed) return
-    this.announcedCursor = this.replay
-    this.send('peer', { discover, value: { topics: this.topics, cursor: this.replay, hidden: this.options.lifecycle !== false && this.page.hidden === true } })
-    if (!this.watchdog && !this.release) this.arm()
+  /** Lets at most one contender steal while peers learn about the new leader. */
+  private tryTakeover(version: number): void {
+    const current = () => version === this.probeVersion && !this.closed && !this.cached && !this.release
+    void this.locks.request(this.name + ':takeover', { mode: 'exclusive', ifAvailable: true }, lock => {
+      if (!current()) return
+      if (!lock) {
+        this.arm()
+        return
+      }
+      this.acquire(true)
+      return new Promise<void>(resolve => {
+        this.finishTakeover = resolve
+        this.takeoverHold = setTimeout(() => {
+          this.finishTakeover = undefined
+          resolve()
+        }, 500)
+      })
+    }).catch(() => {
+      if (current()) this.arm()
+    })
   }
 
-  private updateLeader(): void {
-    if (!this.leader) return
+  private announce(discover = false): void {
+    if (this.cached || this.closed || !this.membershipRelease) return
+    this.send('peer', { discover, value: { topics: this.topics, cursor: this.replay, hidden: this.options.lifecycle !== false && this.page.hidden === true } })
+    if (!this.watchdog && !this.probe && !this.release) this.arm()
+  }
+
+  private ownsLeadership(): boolean {
+    return this.term === this.epoch && this.leaderId === this.id
+  }
+
+  private updateLeader(initial = false): void {
+    if (!this.leader || !this.ownsLeadership()) return
     const union = new Map<string, Set<string>>()
     for (const { key, events } of [this.topics, ...[...this.peers.values()].map(item => item.topics)].flat()) {
       const combined = union.get(key) ?? new Set()
       union.set(key, combined)
       for (const event of events) combined.add(event)
+    }
+    for (const key of this.topicCoverage.keys()) {
+      if (!union.has(key)) this.topicCoverage.delete(key)
+    }
+    for (const key of union.keys()) {
+      if (!this.topicCoverage.has(key)) this.topicCoverage.set(key, initial ? undefined : (this.replay ?? '0-0'))
     }
     this.leader.update([...union].map(([key, events]) => ({ key, events: [...events] })))
     this.leader.hide(this.options.lifecycle !== false && this.page.hidden === true && [...this.peers.values()].every(item => item.hidden))
@@ -372,7 +531,7 @@ export class TabSharing {
 
   private send(type: string, fields: RecordData = {}): boolean {
     try {
-      this.bus.postMessage({ v: 1, from: this.id, type, ...fields })
+      this.bus.postMessage({ v: 1, from: this.id, type, epoch: this.term, ...fields })
       return true
     } catch {
       return false
@@ -381,8 +540,8 @@ export class TabSharing {
 
   private applyFrame(value: Frame): void {
     const { id, event } = value
-    const presence = event.startsWith('murmur.presence.')
-    const transient = presence || parseEnvelope(value.data)?.whisper === true
+    const transient = event === 'murmur.presence.members' || event === 'murmur.presence.failed' ||
+      parseEnvelope(value.data)?.whisper === true
     if (!transient && id !== undefined) {
       if (this.replay !== undefined && !isLaterEventId(id, this.replay)) return
       this.replay = id
@@ -399,16 +558,64 @@ export class TabSharing {
     const heartbeat = value.announcement?.heartbeat
     if (heartbeat !== undefined) this.heartbeatMs = heartbeat * 1000
     this.hiddenStream = value.hidden
+    this.denials.clear()
+    for (const outcome of value.outcomes) {
+      if (outcome.status !== 0) this.denials.set(outcome.key, outcome)
+    }
     this.host.state(value)
     this.arm()
   }
 
+  private request(type: string, fields: RecordData = {}): boolean {
+    return this.leaderId !== undefined && this.send(type, { ...fields, to: this.leaderId, epoch: this.epoch })
+  }
+
+  /** Buffers durable frames so individual tabs can recover without reopening SSE. */
+  private remember(value: Frame): void {
+    const id = value.id
+    if (value.event === 'murmur.gap') {
+      this.history.length = 0
+      this.historyBytes = 0
+      this.historyFloor = undefined
+      return
+    }
+    if (value.event === 'murmur.attached' && !id && this.history.length === 0) this.historyFloor ??= '0-0'
+    const newest = this.history.at(-1)?.frame.id
+    if (id && newest && !isLaterEventId(id, newest)) return
+    if (!id || value.event === 'murmur.presence.members' || value.event === 'murmur.presence.failed' ||
+      parseEnvelope(value.data)?.whisper || (this.historyFloor && !isLaterEventId(id, this.historyFloor))) return
+    if (value.event === 'murmur.attached' && this.history.length === 0) {
+      this.historyFloor ??= id
+      return
+    }
+    const bytes = 3 * (value.event.length + value.data.length + id.length) + 64
+    this.history.push({ frame: value, bytes })
+    this.historyBytes += bytes
+    while (this.history.length > 256 || this.historyBytes > 512 * 1024) {
+      const removed = this.history.shift()!
+      this.historyFloor = removed.frame.id
+      this.historyBytes -= removed.bytes
+    }
+  }
+
+  private recover(to: string, position: string): void {
+    const behind = this.replay !== undefined && isLaterEventId(this.replay, position)
+    const uncovered = this.peers.get(to)?.topics.some(({ key }) => {
+      const start = this.topicCoverage.get(key)
+      return start !== undefined && !isLaterEventId(position, start)
+    })
+    const gap = uncovered === true || (behind && (this.historyFloor === undefined || isLaterEventId(this.historyFloor, position)))
+    const frames = gap ? [] : this.history.map(({ frame }) => frame).filter(frame => frame.id && isLaterEventId(frame.id, position))
+    this.send('recovered', { to, frames, gap, cursor: this.replay })
+    this.publishState(to, true)
+  }
+
   private async postWhisper(from: string, key: string, event: string, data: unknown, request?: number): Promise<boolean> {
     const leader = this.leader
-    if (!leader) return false
+    if (!leader || !this.ownsLeadership()) return false
     let result = false
     try { result = await leader.whisper(key, event, data) } catch {}
-    if (this.leader !== leader) return false
+    if (this.leader !== leader || !this.ownsLeadership()) return false
     if (request !== undefined) this.send('result', { to: from, request, result })
     if (result) {
       const topic = key.replace(/^private:/, 'private-').replace(/^presence:/, 'presence-')
@@ -424,8 +631,10 @@ export class TabSharing {
     const { from, type, value } = message
     if (type === 'peer' && peer(value) && (message.discover === undefined || typeof message.discover === 'boolean')) {
       const previous = this.peers.get(from)
-      this.peers.set(from, value)
-      this.updateLeader()
+      this.peers.set(from, { ...value, seen: Date.now() })
+      if (!previous || previous.hidden !== value.hidden || JSON.stringify(previous.topics) !== JSON.stringify(value.topics)) {
+        this.updateLeader()
+      }
       if (message.discover || !previous ||
         JSON.stringify(previous.topics.map(topic => topic.key)) !== JSON.stringify(value.topics.map(topic => topic.key))) {
         this.publishState(from)
@@ -433,34 +642,33 @@ export class TabSharing {
       return
     }
     if (type === 'goodbye') {
-      this.peers.delete(from)
-      this.updateLeader()
-      if (this.leaderId === from) {
-        this.leaderId = undefined
-        this.recoveryRequested = false
-        this.host.demote()
-        this.arm()
-      }
+      this.removePeer(from)
       return
     }
-    if (type === 'leader' && !this.release) {
-      if (this.leaderId !== from) {
+    const epoch = message.epoch
+    if (typeof epoch !== 'number' || !Number.isSafeInteger(epoch) || epoch < 1) return
+    const directedState = type === 'state' && message.to === this.id && state(value)
+    if ((type === 'leader' || directedState) &&
+      (epoch > this.epoch || (epoch === this.epoch && from >= this.epochOwner))) {
+      const changed = this.leaderId !== from || this.epoch !== epoch
+      this.epoch = epoch
+      this.epochOwner = from
+      this.leaderId = from
+      this.seenLeader = true
+      if (changed) {
         this.host.demote()
         this.recoveryRequested = false
         for (const resolve of this.pending.values()) resolve(false)
+        this.announce()
       }
-      this.leaderId = from
-      this.seenLeader = true
-      this.announce()
       this.arm()
-      return
+      if (type === 'leader') return
     }
     if (this.release) {
-      if (!this.peers.has(from)) return
-      if (type === 'recover' && this.leader && cursor(message.cursor)) {
-        this.leader.replayFrom(message.cursor)
-        this.send('recovered', { to: from })
-      }
+      if (message.to !== this.id || epoch !== this.term || this.term !== this.epoch ||
+        this.leaderId !== this.id || !this.peers.has(from)) return
+      if (type === 'probe') this.send('pulse', { to: from })
+      if (type === 'recover' && this.leader && cursor(message.cursor)) this.recover(from, message.cursor)
       if (type === 'reauthorize' && (message.name === undefined || typeof message.name === 'string')) this.leader?.reauthorize(message.name)
       if (type === 'whisper' && key(message.key) && !message.key.startsWith('public:') &&
         this.peers.get(from)?.topics.some(topic => topic.key === message.key) &&
@@ -470,24 +678,25 @@ export class TabSharing {
       }
       return
     }
-    if (!this.leaderId && type === 'state' && state(value) && (message.to === this.id || message.to === undefined)) {
-      this.leaderId = from
-      this.seenLeader = true
-    }
-    if (from !== this.leaderId) return
-    if (type === 'pulse') {
-      this.arm()
-      if (this.announcedCursor !== this.replay) this.announce()
-    }
+    if (from !== this.leaderId || epoch !== this.epoch || (message.to !== undefined && message.to !== this.id)) return
+    this.arm()
     if (type === 'state' && state(value) && (message.to === this.id || message.to === undefined)) {
       if (this.restoring && !this.recoveryRequested && this.replay !== undefined) {
-        this.recoveryRequested = this.send('recover', { cursor: this.replay })
+        this.recoveryRequested = this.request('recover', { cursor: this.replay })
       }
       this.applyState(value)
     }
-    if (type === 'recovered' && message.to === this.id && this.recoveryRequested) {
+    if (type === 'recovered' && message.to === this.id && this.recoveryRequested &&
+      typeof message.gap === 'boolean' && Array.isArray(message.frames) && message.frames.length <= 256 &&
+      message.frames.every(frame) && (message.cursor === undefined || cursor(message.cursor))) {
       this.restoring = false
       this.recoveryRequested = false
+      if (message.gap) {
+        this.host.frame({ event: 'murmur.gap', data: '{}' })
+        if (message.cursor && (this.replay === undefined || isLaterEventId(message.cursor, this.replay))) this.replay = message.cursor
+      } else {
+        for (const value of message.frames) this.applyFrame(value)
+      }
     }
     if (type === 'frame' && frame(value)) {
       this.arm()
