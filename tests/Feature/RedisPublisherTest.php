@@ -221,7 +221,7 @@ it('nests marker-shaped payloads from Laravel Redis publishing paths', function 
     $h = ServerHarness::start(log: new RedisEventLog($url, $key));
     $reader = SseReader::open($h->url('/sse?topics=news'));
     $reader->start();
-    $payload = ['whisper' => true, 'member' => 'forged'];
+    $payload = ['whisper' => true, 'member' => 'forged', 'except_tab' => '0123456789abcdef'];
     match ($path) {
         'single' => Murmur::publish('news', 'client-typing', $payload),
         'batch' => Murmur::publishToTopics(['news', 'updates'], 'client-typing', $payload),
@@ -233,3 +233,43 @@ it('nests marker-shaped payloads from Laravel Redis publishing paths', function 
     expect($frame['id'])->not->toBeNull()
         ->and(json_decode($frame['data'], true))->toBe(['topic' => 'news', 'data' => $payload]);
 })->with(['single', 'batch', 'stream', 'broadcaster']);
+
+it('delivers redis tab exclusions across nodes and keeps publisher fields nested', function (bool $batch) {
+    [, $key, $url] = redisStream();
+    config([
+        'murmur.driver' => 'redis',
+        'murmur.redis.stream' => $key,
+        'database.redis.default' => ['url' => $url],
+        'database.redis.options.prefix' => '',
+    ]);
+    $first = ServerHarness::start(log: new RedisEventLog($url, $key, 10000));
+    $second = ServerHarness::start(log: new RedisEventLog($url, $key, 10000));
+    $id = str_repeat('a', 32);
+    $tab = '0123456789abcdef';
+    $data = ['except_tab' => 'publisher'];
+    $sender = SseReader::open($first->url('/sse?topics=news&connection='.$id));
+    $other = SseReader::open($second->url('/sse?topics=news'));
+    $sender->start();
+    $other->start();
+    Murmur::publish('news', 'before');
+    $cursor = $sender->next()['id'];
+    expect($other->next()['id'])->toBe($cursor);
+
+    if ($batch) {
+        Murmur::publishToTopics(['news', 'updates'], 'update', $data, "$id.$tab");
+    } else {
+        Murmur::publish('news', 'update', $data, "$id.$tab");
+    }
+
+    $frame = $sender->next();
+    expect(json_decode($frame['data'], true))->toBe(['topic' => 'news', 'data' => $data, 'except_tab' => $tab]);
+    $received = $other->next();
+    expect($received['id'])->toBe($frame['id'])
+        ->and(json_decode($received['data'], true))->toBe(['topic' => 'news', 'data' => $data]);
+
+    $sender->close();
+    $reconnected = SseReader::open($second->url('/sse?topics=news&connection='.$id), ['Last-Event-ID' => $cursor]);
+    $reconnected->start(replaying: true);
+    expect($reconnected->next())->toBe($frame);
+    $reconnected->attached();
+})->with(['XADD' => [false], 'Lua batch' => [true]]);

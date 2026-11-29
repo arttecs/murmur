@@ -230,7 +230,11 @@ class Hub
 
         if ($connections !== null && $this->allowsEvent($event)) {
             $frame = Frame::event($event);
-            $this->sendTo($connections, fn (Connection $connection) => $connection->sendEvent($event, $frame));
+            $marked = null;
+            $encodeMarked = $event->exceptTab === null ? null : function () use ($event, &$marked): string {
+                return $marked ??= Frame::event($event, $event->exceptTab);
+            };
+            $this->sendTo($connections, fn (Connection $connection) => $connection->sendEvent($event, $frame, $encodeMarked));
         }
 
         if ($event->id !== null && ($this->lastDispatchedId === null || $event->id->compare($this->lastDispatchedId) > 0)) {

@@ -9,6 +9,12 @@ use InvalidArgumentException;
  */
 class Event
 {
+    /** The connection ID targeted by the exclusion. */
+    public readonly ?string $exceptConnection;
+
+    /** The tab targeted by a tab exclusion. */
+    public readonly ?string $exceptTab;
+
     /**
      * Create a new event.
      *
@@ -29,9 +35,14 @@ class Event
             throw new InvalidArgumentException('Invalid event name.');
         }
 
-        if ($except !== null && ! ConnectionId::isValid($except)) {
+        $socket = $except === null ? null : ConnectionId::parseSocketId($except);
+
+        if ($except !== null && $socket === null) {
             throw new InvalidArgumentException('Invalid excluded connection ID.');
         }
+
+        $this->exceptTab = $socket[1] ?? null;
+        $this->exceptConnection = $socket[0] ?? null;
     }
 
     /**

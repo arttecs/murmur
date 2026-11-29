@@ -77,3 +77,50 @@ it('delivers a laravel toOthers broadcast only to the other subscriber', functio
     expect(json_decode($frame['data'], true))->toBe(['topic' => $topic, 'data' => ['orderId' => 42]]);
     expect(fn () => $sender->next(0.05))->toThrow(RuntimeException::class, 'Timed out');
 });
+
+it('uses a tab socket from the laravel request for toOthers', function () {
+    $h = ServerHarness::start();
+    $topic = 'private-orders.42';
+    $id = str_repeat('a', 32);
+    $tab = '0123456789abcdef';
+    $query = http_build_query(['topics' => $topic, 'token' => Murmur::token([$topic]), 'connection' => $id]);
+    $sender = SseReader::open($h->url('/sse?'.$query));
+    $sender->start();
+
+    foreach ([$tab, 'INVALID'] as $suffix) {
+        $process = runPublishProcess([__DIR__.'/../Support/broadcast.php', $h->url(''), config('murmur.secret'), "$id.$suffix"]);
+        expect($process->getExitCode())->toBe(0, $process->getOutput().$process->getErrorOutput());
+        $frame = $sender->next();
+        expect($frame['event'])->toBe(OrderShipped::class)
+            ->and(json_decode($frame['data'], true))->toBe(
+                ['topic' => $topic, 'data' => ['orderId' => 42]] + ($suffix === $tab ? ['except_tab' => $tab] : []),
+            );
+    }
+});
+
+it('keeps tab marker-shaped data inside Laravel HTTP publications', function (string $path) {
+    $h = ServerHarness::start();
+    $id = str_repeat('a', 32);
+    $tab = '0123456789abcdef';
+    $data = ['except_tab' => 'publisher'];
+    $sender = SseReader::open($h->url('/sse?topics=news&connection='.$id));
+    $other = SseReader::open($h->url('/sse?topics=news'));
+    $sender->start();
+    $other->start();
+
+    $process = runPublishProcess([
+        __DIR__.'/../Support/publish-laravel.php',
+        $h->url(''),
+        config('murmur.secret'),
+        $path,
+        "$id.$tab",
+        json_encode($data, JSON_THROW_ON_ERROR),
+    ]);
+    expect($process->getExitCode())->toBe(0, $process->getOutput().$process->getErrorOutput());
+
+    $frame = $sender->next();
+    $envelope = ['topic' => 'news', 'data' => $data];
+    $marker = $path === 'stream' ? [] : ['except_tab' => $tab];
+    expect(json_decode($frame['data'], true))->toBe($envelope + $marker)
+        ->and(json_decode($other->next()['data'], true))->toBe($envelope);
+})->with(['single', 'batch', 'stream', 'broadcaster']);

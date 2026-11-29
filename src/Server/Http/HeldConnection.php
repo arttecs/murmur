@@ -9,6 +9,7 @@ use Arttecs\Murmur\Server\Metrics;
 use Arttecs\Murmur\Server\Presence\PresenceFrames;
 use Arttecs\Murmur\Server\Replay;
 use Arttecs\Murmur\Server\Sse\Frame;
+use Closure;
 use React\EventLoop\Loop;
 use React\EventLoop\LoopInterface;
 use React\EventLoop\TimerInterface;
@@ -226,9 +227,15 @@ class HeldConnection extends Connection
      *
      * @throws \JsonException
      */
-    public function sendEvent(Event $event, ?string $frame = null): void
+    public function sendEvent(Event $event, ?string $frame = null, ?Closure $marked = null): void
     {
-        if ($this->excludes($event)) {
+        if ($this->held === null && ($this->closed || $this->hasWritten($event))) {
+            return;
+        }
+
+        $frame = $this->eventFrame($event, $frame, $marked);
+
+        if ($frame === null) {
             return;
         }
 
@@ -238,7 +245,6 @@ class HeldConnection extends Connection
             return;
         }
 
-        $frame ??= Frame::event($event);
         $this->hold([$event, $frame], strlen($frame));
     }
 
@@ -298,11 +304,12 @@ class HeldConnection extends Connection
         $gap = $this->cursor !== null && ($replay?->gap ?? false);
 
         foreach ($replay?->events ?? [] as $event) {
-            if ($this->excludes($event)) {
+            $frame = $this->eventFrame($event);
+
+            if ($frame === null) {
                 continue;
             }
 
-            $frame = Frame::event($event);
             $bytes += strlen($frame);
 
             if ($bytes > $this->maxBufferBytes / 2) {
@@ -383,16 +390,13 @@ class HeldConnection extends Connection
 
     /**
      * Write an unseen event and advance the cursor for the rest of the connection.
-     *
-     * @throws \JsonException
      */
-    protected function writeEvent(Event $event, ?string $frame = null, bool $replayed = false): void
+    protected function writeEvent(Event $event, string $frame, bool $replayed = false): void
     {
         if ($this->closed || $this->hasWritten($event)) {
             return;
         }
 
-        $frame ??= Frame::event($event);
         $this->lastWrittenId = $event->id ?? $this->lastWrittenId;
         if (isset($this->presenceCounts[$event->topic]) && in_array($event->name, ['murmur.presence.joined', 'murmur.presence.left'], true)) {
             $this->presenceCounts[$event->topic]++;

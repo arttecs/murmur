@@ -53,6 +53,6 @@ it('keeps comments on a single line', function () {
 it('announces the post capability and an optional control credential', function () {
     $id = str_repeat('a', 32);
 
-    expect(Frame::connected($id, 20))->toBe("event: murmur.connected\ndata: {\"connection_id\":\"{$id}\",\"protocol\":1,\"capabilities\":[\"post\"],\"heartbeat\":20}\n\n")
-        ->and(Frame::connected($id, 20, 'credential'))->toBe("event: murmur.connected\ndata: {\"connection_id\":\"{$id}\",\"protocol\":1,\"capabilities\":[\"post\"],\"heartbeat\":20,\"control\":\"credential\"}\n\n");
+    expect(Frame::connected($id, 20))->toBe("event: murmur.connected\ndata: {\"connection_id\":\"{$id}\",\"protocol\":1,\"capabilities\":[\"post\",\"tab-exclusion\"],\"heartbeat\":20}\n\n")
+        ->and(Frame::connected($id, 20, 'credential'))->toBe("event: murmur.connected\ndata: {\"connection_id\":\"{$id}\",\"protocol\":1,\"capabilities\":[\"post\",\"tab-exclusion\"],\"heartbeat\":20,\"control\":\"credential\"}\n\n");
 });

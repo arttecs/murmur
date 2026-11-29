@@ -18,10 +18,10 @@ class Frame
      *
      * @throws \JsonException
      */
-    public static function event(Event $event): string
+    public static function event(Event $event, ?string $exceptTab = null): string
     {
         $data = json_encode(
-            ['topic' => $event->topic, 'data' => $event->data],
+            ['topic' => $event->topic, 'data' => $event->data] + ($exceptTab === null ? [] : ['except_tab' => $exceptTab]),
             JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR,
         );
 
@@ -63,7 +63,7 @@ class Frame
      */
     public static function connected(string $id, float $heartbeat, ?string $control = null, bool $presence = false, bool $whisper = false): string
     {
-        $data = ['connection_id' => $id, 'protocol' => Server::PROTOCOL, 'capabilities' => ['post'], 'heartbeat' => $heartbeat];
+        $data = ['connection_id' => $id, 'protocol' => Server::PROTOCOL, 'capabilities' => ['post', 'tab-exclusion'], 'heartbeat' => $heartbeat];
 
         if ($control !== null) {
             $data['control'] = $control;
