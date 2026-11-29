@@ -428,8 +428,8 @@ it('strips a member returned by a custom authorizer for a null token', function 
     expect(SseReader::open($h->url('/sse?topics=presence-room'))->status())->toBe(403);
 });
 
-it('denies a live presence change without member coverage', function (array $topics, ?array $member) {
-    $h = ServerHarness::start();
+it('denies a live presence change without member coverage', function (array $topics, ?array $member, bool $enabled) {
+    $h = ServerHarness::start(['presence' => $enabled]);
     $token = (new TokenIssuer('test-secret-with-at-least-32-bytes'))->issue($topics, 60, $member);
     $reader = SseReader::open($h->url('/sse?topics=news'));
     $reader->next();
@@ -441,7 +441,7 @@ it('denies a live presence change without member coverage', function (array $top
         json_encode(['rev' => 1, 'topics' => ['news', 'presence-room'], 'tokens' => [$token]], JSON_THROW_ON_ERROR),
     ));
     expect(json_decode((string) $reply->getBody(), true)['denied'])->toBe(['presence-room']);
-})->with([[['presence-room'], null], [['presence-other'], ['id' => 'member']]]);
+})->with([[['presence-room'], null], [['presence-other'], ['id' => 'member']]])->with([true, false]);
 
 it('fixes the live attach position before issuing the presence join', function () {
     $log = new MemoryEventLog;
