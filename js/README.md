@@ -48,6 +48,39 @@ When browser lifecycle events are available, the shared connection can skip the 
 | `closeWhenHiddenMs` | `false` | Set a positive delay in milliseconds to suspend the shared connection while hidden and resume when visible. |
 | `lifecycle` | Enabled | Set to `false` to disable browser network and page lifecycle handling. |
 
+## Presence channels
+
+Join with the same authorization configuration as a private channel. Laravel's
+`/broadcasting/auth` endpoint issues a signed member token for the topic.
+
+```ts
+const room = client.presence('room')
+room.here(members => console.log(members))
+  .joining(member => console.log('joined', member))
+  .leaving(member => console.log('left', member))
+  .presenceError(({ reason }) => console.log(reason))
+  .listen('.updated', data => console.log(data))
+
+const current = room.members()
+```
+
+Snapshots take effect after their final part, and the client reapplies the last
+1,024 distinct transitions newer than the snapshot position in numeric event ID
+order. The first snapshot fires `here`, and subsequent snapshots, including
+after reconnect, report membership differences through `joining` and `leaving`.
+
+Members have a string `id` and optional `info`. The client's own member follows
+the same rules as every other member. A join that changes an existing
+member's info fires `joining` with the updated member. The server controls the
+maximum member count and info size. `full` and `unavailable` preserve the current
+list. If the server omits the presence capability, the client reports
+`unsupported` once per topic for that client, exposes an empty list, and
+continues receiving ordinary broadcasts. Leaving clears the list and replay tail.
+
+Laravel Echo uses `echo.join('room')` with `here`, `joining`, `leaving`, and
+`error`. Membership callbacks receive each member's info object or `{ id }`
+when there is no info object.
+
 ## Laravel Echo
 
 Install Murmur and Laravel Echo 2.6.3 or a later 2.x release.
