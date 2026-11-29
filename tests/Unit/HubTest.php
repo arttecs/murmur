@@ -442,3 +442,29 @@ it('removes a closed connection from its heartbeat slice', function () {
 it('refuses a hub without heartbeat slices', function () {
     new Hub(heartbeatSlices: 0);
 })->throws(InvalidArgumentException::class);
+
+it('encodes a marked live frame once only when a subscriber matches', function (bool $matching) {
+    $hub = new Hub;
+    $id = str_repeat('a', 32);
+    $tab = '0123456789abcdef';
+    $data = new class implements JsonSerializable
+    {
+        public int $encodings = 0;
+
+        public function jsonSerialize(): string
+        {
+            $this->encodings++;
+
+            return 'payload';
+        }
+    };
+
+    foreach ([$id, $id, str_repeat('b', 32)] as $connectionId) {
+        [$connection, , $stream] = fakeConnection();
+        $hub->attach($matching ? new Connection($stream, id: $connectionId) : $connection, ['news']);
+    }
+
+    $hub->dispatch(new Event('news', 'update', $data, except: "$id.$tab"));
+
+    expect($data->encodings)->toBe($matching ? 2 : 1);
+})->with(['multiple matches' => [true], 'no match' => [false]]);

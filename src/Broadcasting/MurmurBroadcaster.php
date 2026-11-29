@@ -44,7 +44,7 @@ class MurmurBroadcaster extends Broadcaster
         $topics = $this->formatChannels($channels);
 
         $socket = $payload['socket'] ?? null;
-        $except = is_string($socket) && ConnectionId::isValid($socket) ? $socket : null;
+        $except = is_string($socket) && ConnectionId::parseSocketId($socket) !== null ? $socket : null;
         unset($payload['socket']);
 
         if ($topics !== []) {

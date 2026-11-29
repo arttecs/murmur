@@ -70,7 +70,7 @@ class PublishHandler
         if (! $payload instanceof stdClass
             || property_exists($payload, 'topic') === property_exists($payload, 'topics')
             || ! is_string($payload->event ?? null) || ! Event::isPublishableName($payload->event)
-            || (property_exists($payload, 'except') && (! is_string($payload->except) || ! ConnectionId::isValid($payload->except)))) {
+            || (property_exists($payload, 'except') && (! is_string($payload->except) || ConnectionId::parseSocketId($payload->except) === null))) {
             return $this->invalid();
         }
 

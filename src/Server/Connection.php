@@ -3,6 +3,7 @@
 namespace Arttecs\Murmur\Server;
 
 use Arttecs\Murmur\Server\Sse\Frame;
+use Closure;
 use React\Stream\WritableStreamInterface;
 
 /**
@@ -122,19 +123,31 @@ class Connection
      *
      * @throws \JsonException
      */
-    public function sendEvent(Event $event, ?string $frame = null): void
+    public function sendEvent(Event $event, ?string $frame = null, ?Closure $marked = null): void
     {
-        if (! $this->excludes($event)) {
-            $this->writeEventFrame($frame ?? Frame::event($event));
+        $frame = $this->eventFrame($event, $frame, $marked);
+
+        if ($frame !== null) {
+            $this->writeEventFrame($frame);
         }
     }
 
     /**
-     * Determine whether the event excludes this connection.
+     * Resolve the frame for this connection, or skip a plain exclusion.
+     *
+     * @param  (Closure(): string)|null  $marked
      */
-    protected function excludes(Event $event): bool
+    protected function eventFrame(Event $event, ?string $frame = null, ?Closure $marked = null): ?string
     {
-        return $event->except === $this->id;
+        if ($event->exceptConnection !== $this->id) {
+            return $frame ?? Frame::event($event);
+        }
+
+        if ($event->exceptTab === null) {
+            return null;
+        }
+
+        return $marked === null ? Frame::event($event, $event->exceptTab) : $marked();
     }
 
     /**
