@@ -461,7 +461,7 @@ function sequencerWhisper(int $index, string $payload = 'small'): array
 
 it('keeps healthy membership through a detach burst larger than retained history', function () {
     $log = new BatchLog(3);
-    $sequencer = new Sequencer($log, 2, 8192, maxMembers: 6, workers: 2);
+    $sequencer = new Sequencer($log, 2, 8192, maxMembers: 6);
     [$a, $first] = sequencerTestWorker($sequencer);
     [$b, $second] = sequencerTestWorker($sequencer);
     $survivor = sequencerPresenceJoin(100, 'survivor');
@@ -650,6 +650,32 @@ it('drops the oldest publish refusals without disconnecting the worker', functio
     expect($pipe->isWritable())->toBeTrue()
         ->and(array_column($refusals, 'request'))->toBe(array_map(fn (int $index) => sprintf('%032x', $index), range(4, 2051)))
         ->and($log->head())->toBe(1);
+});
+
+it('releases a departed worker as fast as the slowest ready worker allows', function () {
+    $log = new BatchLog(100);
+    $sequencer = new Sequencer($log, 2, 8192, maxMembers: 100);
+    [$a, $first] = sequencerTestWorker($sequencer);
+    [, $second] = sequencerTestWorker($sequencer);
+    foreach (range(1, 80) as $index) {
+        $sequencer->receive($a, sequencerPresenceJoin($index));
+        $first->flush();
+        $second->flush();
+    }
+
+    $before = count($second->frames);
+    $sequencer->detach($a);
+    $sequencer->checkProgress();
+    expect($log->head())->toBe(130);
+
+    $sequencer->checkProgress();
+    expect($log->head())->toBe(155);
+
+    $second->flush();
+    $sequencer->checkProgress();
+    $second->flush();
+    expect($log->head())->toBe(160)
+        ->and(array_column(array_slice($second->frames, $before), 'type'))->toBe(array_fill(0, 80, 'batch'));
 });
 
 it('prioritizes only the bounded whisper results over queued batches and deliveries', function () {

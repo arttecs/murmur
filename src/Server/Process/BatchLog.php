@@ -94,6 +94,12 @@ class BatchLog
         return $this->head;
     }
 
+    /** Count the events a reader at the cursor can let pass before it falls off retained history. */
+    public function room(int $cursor): int
+    {
+        return max(0, $this->capacity - $this->count + $cursor - $this->oldest);
+    }
+
     /** Read a retained wire frame. */
     public function frame(int $position): ?string
     {
