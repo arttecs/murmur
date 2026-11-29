@@ -85,10 +85,10 @@ export async function startMurmur(heartbeatSeconds = 20, replayDelaySeconds?: nu
 }
 
 /** Issues a subscription token and its Unix expiration timestamp. */
-export function tokenFor(topics: string[], ttl: number): { token: string; expires_at: number } {
+export function tokenFor(topics: string[], ttl: number, member?: { id: string; info?: unknown }): { token: string; expires_at: number } {
   const exp = Math.floor(Date.now() / 1000) + ttl
   const header = Buffer.from(JSON.stringify({ typ: 'JWT', alg: 'HS256' })).toString('base64url')
-  const claims = Buffer.from(JSON.stringify({ topics, exp })).toString('base64url')
+  const claims = Buffer.from(JSON.stringify({ topics, exp, member })).toString('base64url')
   const unsigned = `${header}.${claims}`
   const signature = createHmac('sha256', secret).update(unsigned).digest('base64url')
   return { token: `${unsigned}.${signature}`, expires_at: exp }
