@@ -29,6 +29,8 @@ class WorkerBus
 
     protected int $pendingWhispers = 0;
 
+    protected int $whisperRetryAt = 0;
+
     protected ?Closure $receiveWhisper = null;
 
     /** The tracker for publisher acknowledgements. */
@@ -118,7 +120,7 @@ class WorkerBus
 
     public function canWhisper(): bool
     {
-        return $this->connected() && $this->pendingWhispers < 32;
+        return $this->channel->canSend(1) && $this->pendingWhispers < 32 && hrtime(true) >= $this->whisperRetryAt;
     }
 
     /** Submit ephemeral traffic directly with no retry queue. */
@@ -131,7 +133,13 @@ class WorkerBus
             'deadline' => hrtime(true) + (int) ($timeout * 1e9),
         ], $timeout, static fn (array $reply): bool => ($reply['type'] ?? null) === 'whisper_result'
             && is_bool($reply['accepted'] ?? null), maxPending: 2048)
-            ->then(static fn (?bool $accepted): int => (int) $accepted)
+            ->then(function (?bool $accepted): int {
+                if ($accepted !== true) {
+                    $this->whisperRetryAt = hrtime(true) + 10_000_000;
+                }
+
+                return (int) $accepted;
+            })
             ->finally(function (): void {
                 $this->pendingWhispers--;
             });
@@ -141,8 +149,8 @@ class WorkerBus
     public function presence(array $operation): PromiseInterface
     {
         return $this->requests->send($operation + ['deadline' => hrtime(true) + self::PUBLISH_DEADLINE_NS],
-            self::PUBLISH_TIMEOUT, static fn (array $message): bool => ($message['type'] ?? null) === 'presence_result',
-            maxPending: 2048);
+            static::PUBLISH_TIMEOUT, static fn (array $message): bool => ($message['type'] ?? null) === 'presence_result',
+            lost: false, maxPending: 2048);
     }
 
     public function connected(): bool

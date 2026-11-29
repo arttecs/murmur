@@ -152,14 +152,20 @@ class Channel
     public function sendFrame(string $frame): bool
     {
         $length = strlen($frame);
-        if (! $this->writable() || ! $this->fits($frame)
-            || ($this->backlogLimit !== null && $this->bufferedBytes + $length > max($this->backlogLimit, $length))) {
+        if (! $this->canSend($length)) {
             return false;
         }
 
         $this->write($frame);
 
         return true;
+    }
+
+    /** Check the frame and outbound backlog budgets without writing. */
+    public function canSend(int $length): bool
+    {
+        return $this->writable() && $length <= $this->maxFrameBytes
+            && ($this->backlogLimit === null || $this->bufferedBytes + $length <= max($this->backlogLimit, $length));
     }
 
     /** Encode a header followed by an optional opaque JSON payload. */

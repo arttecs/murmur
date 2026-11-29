@@ -381,35 +381,162 @@ it('supervises a custom driver returning a memory event log', function () {
     expect(requestServeWorker($this->port))->toContain('200 OK');
 })->skip(! extension_loaded('pcntl') || ! extension_loaded('posix'));
 
-it('refuses client events for workers sharing an in-memory event log', function () {
-    $this->supervisor = startServeWorkers($this->directory, $this->port, env: [
-        'MURMUR_DRIVER' => 'http',
-        'MURMUR_LIVE_SUBSCRIPTIONS' => 'true',
-        'MURMUR_CLIENT_EVENTS' => 'true',
-    ]);
-    waitForServeWorkers(fn () => ! $this->supervisor->isRunning());
-    expect($this->supervisor->getExitCode())->toBe(1);
-    expect($this->supervisor->getOutput())->toContain('MURMUR_CLIENT_EVENTS requires Redis fan-out when several Murmur workers run.');
+/** Open a signed stream and capture its control credential. */
+function signedServeWorkerStream(int $port, string $topic, ?string $member = null, ?string $after = null, ?string &$control = null): SseReader
+{
+    $token = (new TokenIssuer('test-secret-with-at-least-32-bytes'))->issue([$topic], 60, $member === null ? null : ['id' => $member]);
+    $reader = SseReader::open("http://127.0.0.1:{$port}/sse?topics={$topic}&token=".rawurlencode($token),
+        $after === null ? [] : ['Last-Event-ID' => $after]);
+    $reader->start(replaying: $after !== null, onConnected: function (array $frame) use (&$control): void {
+        $control = json_decode($frame['data'], true)['control'];
+    });
+
+    return $reader;
+}
+
+function serveWorkerMembers(SseReader $reader): array
+{
+    $frame = $reader->next();
+    expect($frame['event'])->toBe('murmur.presence.members');
+
+    return array_column(json_decode($frame['data'], true)['members'], 'id');
+}
+
+function whisperToServeWorker(int $port, string $control, mixed $data = true): PromiseInterface
+{
+    return (new Browser)->withRejectErrorResponse(false)->post("http://127.0.0.1:{$port}/sse/whisper", [
+        'Authorization' => 'Bearer '.$control,
+    ], json_encode(['topic' => 'private-room', 'event' => 'client-typing', 'data' => $data], JSON_THROW_ON_ERROR));
+}
+
+it('sequences cross-worker membership and replays the same event IDs', function () {
+    fclose($this->listener);
+    [$this->supervisor, $second] = startMemoryServeWorkers($this->directory, $this->port, ['MURMUR_PRESENCE_LEAVE_GRACE' => '0']);
+    $ada = signedServeWorkerStream($this->port, 'presence-room', 'ada');
+    $joinedAda = $ada->next();
+    expect($joinedAda['event'])->toBe('murmur.presence.joined')
+        ->and(serveWorkerMembers($ada))->toBe(['ada']);
+
+    $ben = signedServeWorkerStream($second, 'presence-room', 'ben');
+    $joinedBen = $ben->next();
+    expect($joinedBen['event'])->toBe('murmur.presence.joined')
+        ->and($ada->next())->toBe($joinedBen)
+        ->and(serveWorkerMembers($ben))->toBe(['ada', 'ben']);
+    $ben->close();
+    $leftBen = $ada->next();
+    expect($leftBen['event'])->toBe('murmur.presence.left')
+        ->and(EventId::tryParse($joinedBen['id'])->compare(EventId::tryParse($joinedAda['id'])))->toBeGreaterThan(0)
+        ->and(EventId::tryParse($leftBen['id'])->compare(EventId::tryParse($joinedBen['id'])))->toBeGreaterThan(0);
+
+    $replay = signedServeWorkerStream($second, 'presence-room', 'ada', $joinedAda['id']);
+    expect($replay->next())->toBe($joinedBen)->and($replay->next())->toBe($leftBen);
+    $replay->attached();
+    expect(serveWorkerMembers($replay))->toBe(['ada']);
 })->skip(! extension_loaded('pcntl') || ! extension_loaded('posix'));
 
-it('serves presence topics without members for workers sharing an in-memory event log', function () {
+it('counts duplicate identities globally and enforces the member cap across workers', function () {
     fclose($this->listener);
-    $this->supervisor = startServeWorkers($this->directory, $this->port, env: ['MURMUR_DRIVER' => 'http']);
-    waitForServeWorkers(fn () => str_contains($this->supervisor->getOutput(), '(2 workers)'), $this->supervisor);
-    expect($this->supervisor->getOutput())->toContain('Presence membership requires the Redis driver when several Murmur workers run.');
+    [$this->supervisor, $second] = startMemoryServeWorkers($this->directory, $this->port, [
+        'MURMUR_PRESENCE_LEAVE_GRACE' => '0', 'MURMUR_PRESENCE_MAX_MEMBERS' => '2',
+    ]);
+    $observer = signedServeWorkerStream($this->port, 'presence-room', 'observer');
+    $observer->next();
+    serveWorkerMembers($observer);
+    $ada = signedServeWorkerStream($second, 'presence-room', 'ada');
+    expect($ada->next())->toBe($observer->next());
+    serveWorkerMembers($ada);
 
+    $duplicate = signedServeWorkerStream($this->port, 'presence-room', 'ada');
+    expect(serveWorkerMembers($duplicate))->toBe(['observer', 'ada']);
+    $denied = signedServeWorkerStream($second, 'presence-room', 'ben');
+    expect($denied->next())->toMatchArray(['event' => 'murmur.presence.failed', 'data' => '{"topic":"presence-room","reason":"full"}']);
+    $ada->close();
+    expect(fn () => $observer->next(0.15))->toThrow(RuntimeException::class, 'Timed out');
+    $duplicate->close();
+    expect($observer->next())->toMatchArray(['event' => 'murmur.presence.left', 'data' => '{"topic":"presence-room","data":{"id":"ada"}}']);
+})->skip(! extension_loaded('pcntl') || ! extension_loaded('posix'));
+
+it('removes the killed worker memberships and excludes them from later snapshots', function () {
+    fclose($this->listener);
+    [$this->supervisor, $second] = startMemoryServeWorkers($this->directory, $this->port);
+    $ada = signedServeWorkerStream($this->port, 'presence-room', 'ada');
+    $ada->next();
+    serveWorkerMembers($ada);
+    $ben = signedServeWorkerStream($second, 'presence-room', 'ben');
+    expect($ben->next())->toBe($ada->next());
+    serveWorkerMembers($ben);
+
+    posix_kill((int) file_get_contents($this->directory.'/index-2'), SIGKILL);
+    expect($ada->next(3))->toMatchArray(['event' => 'murmur.presence.left', 'data' => '{"topic":"presence-room","data":{"id":"ben"}}']);
+    $later = signedServeWorkerStream($this->port, 'presence-room', 'ada');
+    expect(serveWorkerMembers($later))->toBe(['ada']);
+})->skip(! extension_loaded('pcntl') || ! extension_loaded('posix'));
+
+it('joins a presence member when a subscription change arrives through another worker', function () {
+    fclose($this->listener);
+    [$this->supervisor, $second] = startMemoryServeWorkers($this->directory, $this->port);
+    $reader = streamFromServeWorker($this->port);
+    $control = null;
+    $reader->start(onConnected: function (array $frame) use (&$control): void {
+        $control = json_decode($frame['data'], true)['control'];
+    });
     $token = (new TokenIssuer('test-secret-with-at-least-32-bytes'))->issue(['presence-room'], 60, ['id' => 'ada']);
-    $reader = SseReader::open('http://127.0.0.1:'.$this->port.'/sse?topics=presence-room&token='.rawurlencode($token));
+    $response = await((new Browser)->withRejectErrorResponse(false)->post("http://127.0.0.1:{$second}/sse/subscriptions", [
+        'Authorization' => 'Bearer '.$control,
+    ], json_encode(['rev' => 1, 'topics' => ['presence-room'], 'tokens' => [$token]], JSON_THROW_ON_ERROR)));
+    expect($response->getStatusCode())->toBe(200);
+    do {
+        $frame = $reader->next();
+    } while ($frame['event'] !== 'murmur.presence.joined');
+    expect(serveWorkerMembers($reader))->toBe(['ada']);
+})->skip(! extension_loaded('pcntl') || ! extension_loaded('posix'));
+
+it('fans out whispers across workers and excludes the sender', function (bool $applicationRelay) {
+    fclose($this->listener);
+    [$this->supervisor, $second] = startMemoryServeWorkers($this->directory, $this->port, [
+        'MURMUR_CLIENT_EVENTS' => 'true', 'MURMUR_TEST_APPLICATION_RELAY' => $applicationRelay ? '1' : '0',
+    ]);
+    $sender = signedServeWorkerStream($this->port, 'private-room', control: $control);
+    $receiver = signedServeWorkerStream($second, 'private-room');
+    $sameWorker = signedServeWorkerStream($this->port, 'private-room');
+
+    expect(await(whisperToServeWorker($this->port, $control))->getStatusCode())->toBe(202)
+        ->and($receiver->next())->toMatchArray(['event' => 'client-typing', 'id' => null])
+        ->and($sameWorker->next())->toMatchArray(['event' => 'client-typing', 'id' => null])
+        ->and(fn () => $sender->next(0.15))->toThrow(RuntimeException::class, 'Timed out');
+
+    expect(await(whisperToServeWorker($second, $control))->getStatusCode())->toBe(202)
+        ->and($receiver->next())->toMatchArray(['event' => 'client-typing', 'id' => null]);
+})->with([false, true])->skip(! extension_loaded('pcntl') || ! extension_loaded('posix'));
+
+it('rejects saturated whisper fan-out while continuing to sequence publishes', function () {
+    fclose($this->listener);
+    [$this->supervisor, $second] = startMemoryServeWorkers($this->directory, $this->port, [
+        'MURMUR_CLIENT_EVENTS' => 'true', 'MURMUR_MAX_WHISPER_BYTES' => '60000',
+        'MURMUR_WHISPERS_PER_MINUTE' => '6000',
+    ]);
+    signedServeWorkerStream($this->port, 'private-room', control: $control);
+    $reader = streamFromServeWorker($second);
+    $reader->start();
+    $pid = (int) file_get_contents($this->directory.'/index-2');
+    posix_kill($pid, SIGSTOP);
     try {
-        $reader->next();
-        expect(json_decode($reader->next()['data'], true)['capabilities'])->not->toContain('presence');
-        $reader->attached();
-        $response = await(publishToServeWorker($this->port, ['topic' => 'presence-room', 'event' => 'message', 'data' => 1]));
-        expect($response->getStatusCode())->toBe(202);
-        expect($reader->next())->toMatchArray(['event' => 'message', 'data' => '{"topic":"presence-room","data":1}']);
+        $statuses = [];
+        for ($attempt = 0; $attempt < 20; $attempt++) {
+            $status = await(whisperToServeWorker($this->port, $control, str_repeat('x', 58_000)))->getStatusCode();
+            $statuses[] = $status;
+            if ($status === 503) {
+                break;
+            }
+        }
+        expect($statuses)->toContain(202, 503)
+            ->and(await(publishToServeWorker($this->port, ['topic' => 'news', 'event' => 'sentinel']))->getStatusCode())->toBe(202);
     } finally {
-        $reader->close();
+        posix_kill($pid, SIGCONT);
     }
+    expect($reader->next())->toMatchArray(['event' => 'sentinel'])
+        ->and((int) file_get_contents($this->directory.'/index-2'))->toBe($pid)
+        ->and(serveWorkerAlive($pid))->toBeTrue();
 })->skip(! extension_loaded('pcntl') || ! extension_loaded('posix'));
 
 /** Start two real HTTP workers with explicitly addressable test ports. */

@@ -8,8 +8,6 @@ use InvalidArgumentException;
 /** @internal */
 class SequencedPresence
 {
-    protected const ENTRY_LIMIT = 65536;
-
     protected array $entries = [];
 
     protected array $members = [];
@@ -30,7 +28,7 @@ class SequencedPresence
             if (! isset($this->members[$topic][$id]) && count($this->members[$topic] ?? []) >= $this->maxMembers) {
                 return ['status' => 'full'];
             }
-            if (count($this->entries[$worker] ?? []) >= self::ENTRY_LIMIT) {
+            if (count($this->entries[$worker] ?? []) >= WorkerProtocol::PRESENCE_ENTRIES) {
                 return ['status' => 'unavailable'];
             }
             if (! isset($this->members[$topic][$id])) {

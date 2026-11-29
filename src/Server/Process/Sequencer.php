@@ -127,6 +127,10 @@ class Sequencer
         } elseif ($type === 'ready') {
             $output->ready();
         } elseif (! WorkerProtocol::token($request)) {
+            if (in_array($type, ['presence_join', 'presence_leave', 'whisper_send'], true)) {
+                ErrorReporter::report(new InvalidArgumentException('Invalid Murmur worker request identifier.'));
+            }
+
             return;
         } elseif ($type === 'whisper_send') {
             $this->receiveWhisper($worker, $request, $output, $message);
