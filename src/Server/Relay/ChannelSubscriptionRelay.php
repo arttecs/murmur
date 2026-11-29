@@ -35,11 +35,15 @@ class ChannelSubscriptionRelay implements SubscriptionRelay
     /** Whether the relay has closed. */
     protected bool $closed = false;
 
+    /** Whether unregistration is waiting for pipe space. */
+    protected bool $unregisterPending = false;
+
     /** Create a relay sharing the worker channel. */
     public function __construct(protected Channel $channel, LoopInterface $loop)
     {
         $this->requests = new PendingRequests($loop, $channel);
         $channel->onClose($this->close(...));
+        $channel->onDrain($this->flushUnregister(...));
     }
 
     /** Register the local listener with the supervisor. */
@@ -124,10 +128,17 @@ class ChannelSubscriptionRelay implements SubscriptionRelay
         }
 
         $this->closed = true;
-        if ($this->node !== null && $this->channel->writable()) {
-            $this->channel->send(['type' => 'unregister']);
-        }
         $this->handler = null;
         $this->requests->close();
+        $this->unregisterPending = $this->node !== null;
+        $this->flushUnregister();
+    }
+
+    /** Retry the queued unregistration when space becomes available. */
+    protected function flushUnregister(): void
+    {
+        if ($this->unregisterPending) {
+            $this->unregisterPending = $this->channel->writable() && ! $this->channel->send(['type' => 'unregister']);
+        }
     }
 }

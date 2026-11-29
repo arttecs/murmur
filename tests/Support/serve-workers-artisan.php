@@ -42,6 +42,7 @@ class ServeWorkersTestServiceProvider extends ServiceProvider
         }
     }
 
+    /** Register test drivers, relay configuration, and worker lifecycle hooks. */
     public function boot(MurmurManager $manager): void
     {
         if (getenv('MURMUR_TEST_APPLICATION_RELAY')) {
@@ -122,16 +123,25 @@ class ServeWorkersTestServiceProvider extends ServiceProvider
             touch($directory.'/pid-'.getmypid());
             file_put_contents($directory.'/index-'.$index, (string) getmypid());
             file_put_contents($directory.'/env-'.getmypid(), app()->environment());
+            if (getenv('MURMUR_TEST_SAMPLE_MEMORY')) {
+                Loop::get()->addPeriodicTimer(0.05, static function () use ($directory): void {
+                    foreach (['before', 'after'] as $phase) {
+                        $file = $directory.'/memory-'.getmypid().'-'.$phase;
+                        clearstatcache(true, $file);
+                        if (is_file($file)) {
+                            unlink($file);
+                            file_put_contents($file.'-temp', (string) memory_get_usage());
+                            rename($file.'-temp', $file.'-result');
+                        }
+                    }
+                });
+            }
             if ($index === '2' && is_file($directory.'/stop-before-bootstrap')) {
                 unlink($directory.'/stop-before-bootstrap');
                 posix_kill(getmypid(), SIGSTOP);
             }
         });
     }
-}
-
-if (getenv('MURMUR_TEST_WORKER_MEMORY') && (new ArgvInput)->hasParameterOption('--internal-worker')) {
-    ini_set('memory_limit', getenv('MURMUR_TEST_WORKER_MEMORY'));
 }
 
 $app = Testbench::create(options: ['extra' => ['providers' => [MurmurServiceProvider::class, ServeWorkersTestServiceProvider::class, MetricsTestServiceProvider::class]]]);

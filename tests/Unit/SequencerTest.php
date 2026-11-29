@@ -113,32 +113,57 @@ it('rejects expired and over-budget publishes without appending and reserves a s
     expect(array_column(array_slice($pipe->frames, 3, 3), 'type'))->toBe(['rejected', 'rejected', 'barrier_done']);
 });
 
-it('prioritizes relay traffic and reports busy for queue overflow and unencodable envelopes', function () {
-    $log = new BatchLog(100);
-    $sequencer = new Sequencer($log, 2, 8192);
-    [$origin, $originPipe, $input] = sequencerTestWorker($sequencer);
+it('routes relay bursts in both directions while also streaming the log', function (int $count) {
+    $sequencer = new Sequencer(new BatchLog(100), 2, 65_537);
+    [$origin, $originPipe] = sequencerTestWorker($sequencer);
     [$target, $targetPipe] = sequencerTestWorker($sequencer);
     $node = str_repeat('b', 16);
     $sequencer->receive($target, ['type' => 'register', 'node' => $node]);
     $sequencer->receive($origin, sequencerTestPublish(1));
     $sequencer->receive($origin, sequencerTestPublish(2));
-    $input->write('{"type":"relay_send","request":"'.str_repeat('a', 32).'","node":"'.$node.'","deadline":'.(hrtime(true) + 4_000_000_000).',"body":{"value":1e400}}'."\n");
-    for ($index = 1; $index <= 65; $index++) {
+
+    foreach (range(1, $count) as $index) {
         $sequencer->receive($origin, [
             'type' => 'relay_send', 'request' => sprintf('%032x', $index),
-            'node' => $node, 'body' => ['rev' => $index], 'deadline' => hrtime(true) + 4_000_000_000,
+            'node' => $node, 'body' => ['rev' => $index], 'deadline' => hrtime(true) + 10_000_000_000,
+        ]);
+    }
+    $targetPipe->flush();
+    $calls = array_filter($targetPipe->frames, fn (array $frame) => $frame['type'] === 'relay_call');
+    expect($calls)->toHaveCount($count)
+        ->and(array_column(array_slice($targetPipe->frames, 2, 4), 'type'))->toBe(['batch', 'relay_call', 'batch', 'relay_call']);
+    foreach ($calls as $call) {
+        $sequencer->receive($target, ['type' => 'relay_reply'] + $call);
+    }
+    $originPipe->flush();
+    $results = array_filter($originPipe->frames, fn (array $frame) => $frame['type'] === 'relay_result');
+    expect(array_column($results, 'body'))->toBe(array_column($calls, 'body'))
+        ->and(array_column($results, 'busy'))->toBe([]);
+})->with([1000, 2000]);
+
+it('reports busy when the relay queue exceeds its byte budget', function () {
+    $sequencer = new Sequencer(new BatchLog(4), 2, 65_537);
+    [$origin, $originPipe, $input] = sequencerTestWorker($sequencer);
+    [$target, $targetPipe] = sequencerTestWorker($sequencer);
+    $node = str_repeat('b', 16);
+    $sequencer->receive($target, ['type' => 'register', 'node' => $node]);
+    $sequencer->receive($origin, sequencerTestPublish(1));
+    $input->write('{"type":"relay_send","request":"'.str_repeat('a', 32).'","node":"'.$node.'","deadline":'.(hrtime(true) + 4_000_000_000).',"body":{"value":1e400}}'."\n");
+    foreach (range(1, 33) as $index) {
+        $sequencer->receive($origin, [
+            'type' => 'relay_send', 'request' => sprintf('%032x', $index),
+            'node' => $node, 'body' => ['data' => str_repeat('x', 65_000)], 'deadline' => hrtime(true) + 4_000_000_000,
         ]);
     }
     $originPipe->flush();
     $targetPipe->flush();
 
     expect(array_column($originPipe->frames, 'busy'))->toBe([true, true])
-        ->and(array_column(array_slice($targetPipe->frames, 3, 64), 'type'))->toBe(array_fill(0, 64, 'relay_call'))
-        ->and($targetPipe->frames[67]['type'])->toBe('batch');
+        ->and(array_count_values(array_column($targetPipe->frames, 'type'))['relay_call'])->toBe(32);
 });
 
 it('spares an idle worker and gives a blocked worker time to drain after a late monitor tick', function () {
-    $sequencer = new Sequencer(new BatchLog(4), 2, 8192, 0.01);
+    $sequencer = new Sequencer(new BatchLog(4), 2, 8192, 1.0);
     $killed = 0;
     $kill = function () use (&$killed): void {
         $killed++;
@@ -148,11 +173,23 @@ it('spares an idle worker and gives a blocked worker time to drain after a late 
     $sequencer->receive($blocked, sequencerTestPublish(1));
     $idlePipe->flush();
 
-    (new ReflectionProperty($sequencer, 'lastCheck'))->setValue($sequencer, hrtime(true) - 1_000_000_000);
+    $lastCheck = new ReflectionProperty($sequencer, 'lastCheck');
+    $output = (new ReflectionProperty($sequencer, 'outputs'))->getValue($sequencer)[$blocked];
+    $started = new ReflectionProperty($output, 'stallStartedAt');
+    $blockedAt = new ReflectionProperty($output, 'blockedAt');
+    $now = hrtime(true);
+    $lastCheck->setValue($sequencer, $now - 1_000_000_000);
+    $started->setValue($output, $now - 1_500_000_000);
+    $blockedAt->setValue($output, $now - 1_500_000_000);
     $sequencer->checkProgress();
     expect($killed)->toBe(0);
     $sequencer->checkProgress();
     expect($killed)->toBe(0);
+
+    $lastCheck->setValue($sequencer, hrtime(true) - 1_000_000_000);
+    $started->setValue($output, hrtime(true) - 2_100_000_000);
+    $sequencer->checkProgress();
+    expect($killed)->toBe(1);
 });
 
 it('queues locally backpressured relay calls and leaves a busy result pending until its deadline', function () {
@@ -207,4 +244,59 @@ it('orders a live publish received while a replacement is still catching up', fu
         ->and(array_column($replacement->frames, 'ids'))->toBe(array_column(array_filter(
             $originPipe->frames, fn (array $frame): bool => $frame['type'] === 'batch',
         ), 'ids'));
+});
+
+it('settles relay calls at and beyond capacity on close and drains unregistration', function () {
+    $pipe = new SequencerTestPipe;
+    $channel = new Channel(new ThroughStream, $pipe);
+    $channel->limitBacklog(64);
+    $loop = new StreamSelectLoop;
+    $relay = new ChannelSubscriptionRelay($channel, $loop);
+    $node = str_repeat('b', 16);
+    $relay->listen($node, fn () => []);
+    $settled = 0;
+    foreach (range(1, 1001) as $rev) {
+        $relay->send($node, ['rev' => $rev], 5)->then(function ($value) use (&$settled): void {
+            expect($value)->toBeNull();
+            $settled++;
+        });
+    }
+    $relay->close();
+    expect($settled)->toBe(1001)
+        ->and(array_column($pipe->frames, 'type'))->toBe(['register']);
+    $pipe->flush();
+    expect(array_column($pipe->frames, 'type'))->toBe(['register', 'unregister']);
+    $loop->addTimer(0.25, fn () => test()->fail('Relay timers survived close.'));
+    $loop->futureTick(function () use ($loop): void {
+        $timers = (new ReflectionProperty($loop, 'timers'))->getValue($loop);
+        expect(count((new ReflectionProperty($timers, 'timers'))->getValue($timers)))->toBe(1);
+        $loop->stop();
+    });
+    $loop->run();
+});
+
+it('bounds relay frames waiting for outbound pipe space and expires overflow at its deadline', function () {
+    $pipe = new SequencerTestPipe;
+    $channel = new Channel(new ThroughStream, $pipe);
+    $channel->limitBacklog(64);
+    $loop = new StreamSelectLoop;
+    $relay = new ChannelSubscriptionRelay($channel, $loop);
+    $node = str_repeat('b', 16);
+    $relay->listen($node, fn () => []);
+    $payload = str_repeat('x', 65_000);
+    foreach (range(1, 32) as $rev) {
+        $relay->send($node, ['rev' => $rev, 'data' => $payload], 5);
+    }
+    $expired = false;
+    $relay->send($node, ['rev' => 33, 'data' => $payload], 0.1)->then(function ($value) use (&$expired): void {
+        expect($value)->toBeNull();
+        $expired = true;
+    });
+    $pipe->flush();
+    expect(array_column(array_column($pipe->frames, 'body'), 'rev'))->toBe(range(1, 32))
+        ->and($expired)->toBeFalse();
+    $loop->addTimer(0.3, $loop->stop(...));
+    $loop->run();
+    expect($expired)->toBeTrue();
+    $relay->close();
 });

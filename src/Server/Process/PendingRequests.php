@@ -17,6 +17,12 @@ use function React\Promise\resolve;
  */
 class PendingRequests
 {
+    /** Maximum bytes retained while waiting for outbound pipe space. */
+    protected const QUEUED_BYTES = 2_097_152;
+
+    /** Bytes currently queued for the outbound pipe. */
+    protected int $queuedBytes = 0;
+
     /** Active requests by their opaque identifier. */
     protected array $pending = [];
 
@@ -34,14 +40,14 @@ class PendingRequests
     {
         foreach ($this->queued as $request => [$frame, $deadline]) {
             if ($deadline <= hrtime(true)) {
-                unset($this->queued[$request]);
+                $this->dequeue($request);
 
                 continue;
             }
             if (! $this->channel->sendFrame($frame)) {
                 return;
             }
-            unset($this->queued[$request]);
+            $this->dequeue($request);
         }
     }
 
@@ -55,15 +61,9 @@ class PendingRequests
             return resolve(null);
         }
 
-        if ($maxPending !== null && count($this->pending) >= $maxPending) {
-            if (! $waitForDrain) {
-                return resolve(null);
-            }
-
-            $deferred = new Deferred;
-            $this->loop->addTimer($timeout, fn () => $deferred->resolve(null));
-
-            return $deferred->promise();
+        $atCapacity = $maxPending !== null && count($this->pending) >= $maxPending;
+        if ($atCapacity && ! $waitForDrain) {
+            return resolve(null);
         }
 
         try {
@@ -72,18 +72,24 @@ class PendingRequests
             return resolve(null);
         }
 
-        $deferred = new Deferred(fn () => $this->settle($request, $lost));
+        $deferred = new Deferred(fn () => $this->settle($request, $this->pending[$request][3] ?? null));
         $timer = $this->deadline($request, hrtime(true) / 1e9 + $timeout, $timeout);
-        $this->pending[$request] = [$deferred, $timer, $accept, $lost];
+        $this->pending[$request] = [$deferred, $timer, $accept, $atCapacity ? null : $lost];
+        if ($atCapacity) {
+            return $deferred->promise();
+        }
 
         try {
-            $message += ['request' => $request];
+            $frame = Channel::encode($message + ['request' => $request]);
+            $deadline = $message['deadline'] ?? PHP_INT_MAX;
             if ($waitForDrain) {
-                $frame = Channel::encode($message);
-                if ($this->channel->fits($frame) && ($this->queued !== [] || ! $this->channel->sendFrame($frame))) {
-                    $this->queued[$request] = [$frame, $message['deadline']];
+                if ($deadline > hrtime(true) && $this->channel->fits($frame)
+                    && ($this->queued !== [] || ! $this->channel->sendFrame($frame))
+                    && $this->queuedBytes + strlen($frame) <= self::QUEUED_BYTES) {
+                    $this->queued[$request] = [$frame, $deadline];
+                    $this->queuedBytes += strlen($frame);
                 }
-            } elseif (! $this->channel->send($message)) {
+            } elseif ($deadline <= hrtime(true) || ! $this->channel->sendFrame($frame)) {
                 $this->settle($request, null);
             }
         } catch (Throwable) {
@@ -131,12 +137,22 @@ class PendingRequests
         }
 
         [$deferred, $timer] = $this->pending[$request];
-        unset($this->pending[$request], $this->queued[$request]);
+        unset($this->pending[$request]);
+        $this->dequeue($request);
         $this->loop->cancelTimer($timer);
         $deferred->resolve($value);
     }
 
-    /** Settle every sent request using its configured fallback. */
+    /** Release the encoded frame after sending, cancellation, or expiry. */
+    protected function dequeue(string $request): void
+    {
+        if (isset($this->queued[$request])) {
+            $this->queuedBytes -= strlen($this->queued[$request][0]);
+            unset($this->queued[$request]);
+        }
+    }
+
+    /** Settle every tracked request using its configured fallback. */
     public function close(): void
     {
         foreach (array_keys($this->pending) as $request) {

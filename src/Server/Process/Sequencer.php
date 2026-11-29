@@ -83,9 +83,8 @@ class Sequencer
         foreach ($this->outputs as $output) {
             if ($late) {
                 $output->rearmProgress($now);
-            } else {
-                $output->checkProgress($now, $this->stallSeconds);
             }
+            $output->checkProgress($now, $this->stallSeconds);
         }
         foreach ($this->routes as $origin => $requests) {
             foreach ($requests as $request => [, , $deadline]) {
