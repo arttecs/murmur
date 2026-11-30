@@ -284,11 +284,10 @@ class SseHandler
                 $expiry->schedule($expiresAt);
             }
 
-            $nonFresh = $fresh === [] ? $topics : array_diff($topics, $fresh);
-            $snapshot = $this->replay($connection, $cursor, $cursor === null ? [] : array_values($nonFresh));
-            $hasNonFreshTopics = $nonFresh !== [];
+            $nonFresh = $fresh === [] ? $topics : array_values(array_diff($topics, $fresh));
+            $snapshot = $this->replay($connection, $cursor, $cursor === null ? [] : $nonFresh, $fresh !== [] && $nonFresh !== []);
 
-            $this->loop->futureTick(function () use ($connection, $snapshot, $endStream, $fresh, $control, $hasNonFreshTopics): void {
+            $this->loop->futureTick(function () use ($connection, $snapshot, $endStream, $fresh, $control): void {
                 if ($connection->isClosed()) {
                     return;
                 }
@@ -305,14 +304,14 @@ class SseHandler
                     return;
                 }
 
-                $snapshot->then(function (?Replay $replay) use ($connection, $endStream, $fresh, $hasNonFreshTopics): void {
+                $snapshot->then(function (?Replay $replay) use ($connection, $endStream, $fresh): void {
                     if ($replay === null) {
                         $endStream('error');
 
                         return;
                     }
 
-                    $connection->release($replay, $fresh, $hasNonFreshTopics);
+                    $connection->release($replay, $fresh);
                 })->catch(function (Throwable $error) use ($endStream): void {
                     $this->reportReplayFailure($error);
                     $endStream('error');
@@ -352,10 +351,10 @@ class SseHandler
      * @param  list<string>  $topics
      * @return PromiseInterface<Replay|null>
      */
-    protected function replay(HeldConnection $connection, ?EventId $cursor, array $topics): PromiseInterface
+    protected function replay(HeldConnection $connection, ?EventId $cursor, array $topics, bool $mixed): PromiseInterface
     {
         $snapshot = $cursor === null && $this->log instanceof RedisEventLog
-            ? $this->log->tailAfterAttach()
+            ? $this->log->tailAfterAttach($mixed)
             : resolve(null)->then(fn () => $this->log->since(
                 $cursor ?? new EventId(0, 0),
                 $topics,

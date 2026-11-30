@@ -4,7 +4,7 @@ import Echo from 'laravel-echo'
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import { MurmurConnector } from '../../src/echo'
 import { Murmur, type MurmurOptions } from '../../src/index'
-import { close, listen, publish, startMurmur, tokenFor } from './server'
+import { close, listen, publish, startMixedRedis, startMurmur, tokenFor } from './server'
 import { FakeLocks } from '../fake-locks'
 
 /** An observed stream request and response. */
@@ -774,6 +774,68 @@ it.each(['eventsource', 'fetch'] as const)('resumes %s from the inherited heartb
   expect(cursor).toBe('10-2')
   expect(client.stats().lastEventId).toBe('10-2')
 })
+
+it('resumes a cursorless mixed POST subscription without replaying the fresh cutoff', async () => {
+  const redis = await startMixedRedis()
+  let server: Awaited<ReturnType<typeof startMurmur>> | undefined
+  let subscription: Murmur | undefined
+  try {
+    server = await startMurmur(20, undefined, redis.url)
+    const url = server.address + '/sse'
+    const requests: Array<{ cursor: string | null; fresh?: string[] }> = []
+    const abort = new AbortController()
+    const streamFetch: typeof fetch = (input, init) => {
+      const body = JSON.parse(String(init?.body))
+      const cursor = new Headers(init?.headers).get('Last-Event-ID')
+      const first = requests.length === 0
+      if (first) body.fresh = ['new']
+      requests.push({ cursor, fresh: body.fresh })
+      const signal = first ? AbortSignal.any([init!.signal!, abort.signal]) : init?.signal
+      return fetch(input, { ...init, signal, body: JSON.stringify(body) })
+    }
+    const old = vi.fn()
+    const fresh = vi.fn()
+    const markers: Array<string | undefined> = []
+    const m = subscription = new Murmur({ url, transport: 'fetch', streamFetch, retryMs: 10, retryJitter: 0 })
+    m.on('attached', () => {
+      markers.push(m.stats().lastEventId)
+      if (markers.length === 1) {
+        redis.publishAfterMarker()
+        abort.abort(new Error('Disconnect at the attachment marker'))
+      }
+    })
+    m.channel('old').listen('.updated', old)
+    m.channel('new').listen('.updated', fresh)
+    await vi.waitFor(() => expect(requests).toEqual([{ cursor: null, fresh: ['new'] }]), waitOptions)
+
+    await vi.waitFor(() => expect(redis.samples).toBe(1), waitOptions)
+    const barrier = await fetch(url + '?topics=new&fresh=new', { signal: AbortSignal.timeout(2500) })
+    const reader = barrier.body!.getReader()
+    try {
+      let wire = ''
+      const decoder = new TextDecoder()
+      while (!wire.includes('id: 10-3\nevent: murmur.attached')) {
+        const { done, value } = await reader.read()
+        if (done) throw new Error('Fresh-only subscription ended before attachment')
+        wire += decoder.decode(value, { stream: true })
+      }
+      expect(markers).toEqual([])
+    } finally {
+      await reader.cancel()
+    }
+
+    redis.dispatch()
+    await vi.waitFor(() => expect(markers).toEqual(['10-3', '10-4']), waitOptions)
+    expect(requests).toEqual([{ cursor: null, fresh: ['new'] }, { cursor: '10-3', fresh: undefined }])
+    expect(redis.requestedRanges).toEqual(['(10-3'])
+    expect(old.mock.calls).toEqual([['ordinary']])
+    expect(fresh.mock.calls).toEqual([['later']])
+  } finally {
+    subscription?.close()
+    await server?.stop()
+    await redis.stop()
+  }
+}, 10_000)
 
 it('flushes an unnumbered heartbeat queued during replay after the attach marker', async () => {
   const held = await startMurmur(0.05, 0.25)

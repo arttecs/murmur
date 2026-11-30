@@ -1,7 +1,7 @@
 import { Buffer } from 'node:buffer'
 import { spawn } from 'node:child_process'
 import { createHmac, randomBytes } from 'node:crypto'
-import { createServer, type Server as TcpServer } from 'node:net'
+import { createServer, type Server as TcpServer, type Socket } from 'node:net'
 import { fileURLToPath } from 'node:url'
 import { expect, vi } from 'vitest'
 
@@ -36,7 +36,7 @@ export function close(server: TcpServer & { closeAllConnections?: () => void }):
 }
 
 /** Starts Murmur and waits for its listening address. */
-export async function startMurmur(heartbeatSeconds = 20, replayDelaySeconds?: number): Promise<{ address: string; stop: () => Promise<void> }> {
+export async function startMurmur(heartbeatSeconds = 20, replayDelaySeconds?: number, redisUrl?: string): Promise<{ address: string; stop: () => Promise<void> }> {
   const socket = createServer()
   let port: number
   try {
@@ -46,7 +46,8 @@ export async function startMurmur(heartbeatSeconds = 20, replayDelaySeconds?: nu
   }
 
   const args = [serverScript, String(port), secret, `http://127.0.0.1:${port}`, String(heartbeatSeconds)]
-  if (replayDelaySeconds !== undefined) args.push(String(replayDelaySeconds))
+  if (replayDelaySeconds !== undefined || redisUrl !== undefined) args.push(String(replayDelaySeconds ?? 0))
+  if (redisUrl !== undefined) args.push(redisUrl)
   const child = spawn('php', args, { stdio: ['ignore', 'pipe', 'pipe'] })
   const closed = new Promise<void>(resolve => child.once('close', () => resolve()))
   let stdout = ''
@@ -116,4 +117,68 @@ export async function publish(address: string, topic: string, event: string, dat
   }
   expect(result.id).toMatch(/^\d+-\d+$/)
   return result.id
+}
+
+/** Controls the sample and live reply order for the mixed-attachment integration case. */
+export async function startMixedRedis() {
+  type Reply = string | number | Reply[]
+  const encode = (value: Reply): string => {
+    if (Array.isArray(value)) return `*${value.length}\r\n${value.map(encode).join('')}`
+    if (typeof value === 'number') return `:${value}\r\n`
+    return `$${value.length}\r\n${value}\r\n`
+  }
+  const entry = (id: string, topic: string, data: string): Reply[] =>
+    [id, ['topic', topic, 'name', 'updated', 'data', JSON.stringify(data)]]
+  const history = entry('10-1', 'old', 'history')
+  const suppressed = entry('10-2', 'new', 'suppressed')
+  const ordinary = entry('10-3', 'old', 'ordinary')
+  const later = entry('10-4', 'new', 'later')
+  let tailQueries = 0
+  let reader: Socket | undefined
+  let available = [history, suppressed, ordinary]
+  const requestedRanges: string[] = []
+  const server = createServer(socket => {
+    let pending = ''
+    socket.setEncoding('utf8').on('data', chunk => {
+      pending += chunk
+      for (;;) {
+        const lines = pending.split('\r\n')
+        const count = Number(lines[0]?.slice(1))
+        if (!count || lines.length < 2 * count + 2) return
+        const args = lines.slice(1, 2 * count + 1).filter((_, index) => index % 2 === 1)
+        pending = lines.slice(2 * count + 1).join('\r\n')
+        switch (args[0]?.toUpperCase()) {
+          case 'XREVRANGE':
+            socket.write(encode([tailQueries++ === 0 ? history : available.at(-1)!]))
+            break
+          case 'XREAD':
+            if (args.at(-1) === '10-1') reader = socket
+            break
+          case 'XRANGE':
+            requestedRanges.push(args[2]!)
+            socket.write(encode(available.filter(row => String(row[0]) > args[2]!.slice(1))))
+            break
+          case 'XINFO':
+            socket.write(encode(['first-entry', history, 'entries-added', available.length, 'length', available.length]))
+            break
+          default:
+            socket.write('-ERR Unexpected test command\r\n')
+        }
+      }
+    })
+  })
+  const port = await listen(server)
+  return {
+    url: `redis://127.0.0.1:${port}`,
+    requestedRanges,
+    get samples() { return tailQueries - 1 },
+    dispatch() {
+      expect(reader).toBeDefined()
+      reader!.write(encode([['test', [suppressed, ordinary]]]))
+    },
+    publishAfterMarker() {
+      available = [...available, later]
+    },
+    stop: () => close(server),
+  }
 }

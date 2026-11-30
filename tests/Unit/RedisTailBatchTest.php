@@ -340,3 +340,53 @@ it('does not invoke a removed deferred again while settling its batch', function
         $log->close();
     }
 });
+
+it('holds only mixed Redis attachments and releases them on reader progress or the admission deadline', function (string $release) {
+    $loop = $this->createMock(LoopInterface::class);
+    $timers = $ticks = [];
+    $log = controllableRedisTailLog($loop, $timers, $ticks);
+    $cursor = new ReflectionProperty(RedisEventLog::class, 'cursor');
+    $cursor->setValue($log, '10-1');
+    $finished = [];
+
+    try {
+        $log->tailAfterAttach(mixed: true)->then(function ($replay) use (&$finished): void {
+            $finished['mixed'] = (string) $replay->tail;
+        });
+        $log->tailAfterAttach()->then(function ($replay) use (&$finished): void {
+            $finished['ordinary'] = (string) $replay->tail;
+        });
+        array_shift($ticks)();
+        $log->replies[0]->resolve([['10-3']]);
+        expect($finished)->toBe(['ordinary' => '10-3'])->and($timers)->toHaveCount(1);
+
+        $log->tailAfterAttach()->then(function ($replay) use (&$finished): void {
+            $finished['next'] = (string) $replay->tail;
+        });
+        array_shift($ticks)();
+        $log->replies[1]->resolve([['10-4']]);
+        expect($finished)->toBe(['ordinary' => '10-3', 'next' => '10-4'])->and($timers)->toHaveCount(1);
+
+        $advance = new ReflectionMethod(RedisEventLog::class, 'finishWaitingTail');
+        $cursor->setValue($log, '10-2');
+        $advance->invoke($log, false);
+        expect($finished)->not->toHaveKey('mixed');
+
+        match ($release) {
+            'reader' => $cursor->setValue($log, '10-4'),
+            'deadline' => $log->now = 1.0,
+            'gap' => null,
+        };
+
+        if ($release === 'deadline') {
+            $timer = array_pop($timers);
+            ($timer->getCallback())();
+        } else {
+            $advance->invoke($log, $release === 'gap');
+        }
+
+        expect($finished['mixed'])->toBe('10-3')->and($timers)->toBe([]);
+    } finally {
+        $log->close();
+    }
+})->with(['reader', 'deadline', 'gap']);
