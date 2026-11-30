@@ -4,6 +4,8 @@ All notable changes to this project are documented in this file. The format is b
 
 ## Unreleased
 
+## 0.2.0 - 2026-11-30
+
 ### Added
 
 - Share one JavaScript client stream across same-origin browser tabs with opt-in `shareAcrossTabs`, including Laravel Echo, leader takeover, and tab-scoped sender exclusion with single and replicated HTTP workers. Returning tabs catch up from a bounded buffer and receive an individual gap notification when their cursor is too old.
@@ -65,6 +67,11 @@ All notable changes to this project are documented in this file. The format is b
 - The server writes plain TCP SSE streams straight to the socket, which lowers the CPU cost of each heartbeat and the delivery latency of large fan-outs, and it keeps less memory per connection. Other listeners keep the previous write path.
 - On plain TCP SSE streams, slow-consumer limits, whisper dropping, and presence pacing follow the socket queue. A burst larger than the buffer limit can be delivered while the kernel accepts it. Eviction begins when queued bytes exceed the limit.
 - Reduce memory during Redis connection bursts by sharing tail queries for subscriptions without a replay cursor.
+- Require Evenement 3.0.2 or later; earlier versions could fail while the server shut down.
+
+### Fixed
+
+- Fix a Redis SSE attachment race that could drop events published immediately after `murmur.connected`.
 
 ## 0.1.3 - 2026-11-27
 
