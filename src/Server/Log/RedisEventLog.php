@@ -588,10 +588,12 @@ class RedisEventLog implements EventLog
         $error = new RuntimeException('The Redis event log is closed.');
         $this->settleTail($error);
         $this->settleTailMembers($this->pendingTail, $error);
-        foreach ($this->waitingTail as $member => [$result]) {
-            if (isset($this->waitingTail[$member])) {
+        foreach (array_keys($this->waitingTail) as $member) {
+            $waiting = $this->waitingTail[$member] ?? null;
+
+            if ($waiting !== null) {
                 $this->removeTailMember($member);
-                $result->reject($error);
+                $waiting[0]->reject($error);
             }
         }
         $this->readiness?->reject(new RuntimeException('The Redis event log closed before it was ready.'));
