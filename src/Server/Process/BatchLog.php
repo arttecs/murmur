@@ -17,6 +17,9 @@ class BatchLog
     /** Number of events across the retained batches. */
     protected int $count = 0;
 
+    /** Number of events ever appended. */
+    protected int $total = 0;
+
     /** Position of the first retained batch. */
     protected int $oldest = 0;
 
@@ -64,8 +67,9 @@ class BatchLog
         }
 
         $this->position = $tail;
-        $this->frames[$this->head++] = [$frame, $count, $tail];
+        $this->frames[$this->head++] = [$frame, $count, $tail, $this->total];
         $this->count += $count;
+        $this->total += $count;
 
         while ($this->count - $this->frames[$this->oldest][1] >= $this->capacity) {
             [, $removed, $this->floor] = $this->frames[$this->oldest];
@@ -94,10 +98,14 @@ class BatchLog
         return $this->head;
     }
 
-    /** Count the events a reader at the cursor can let pass before it falls off retained history. */
+    /**
+     * Count the events a reader at the cursor can let pass before it falls off retained history.
+     *
+     * A reader at the head, or one that already fell off, reports the full capacity.
+     */
     public function room(int $cursor): int
     {
-        return max(0, $this->capacity - $this->count + $cursor - $this->oldest);
+        return max(0, $this->capacity - $this->total + ($this->frames[$cursor][3] ?? $this->total));
     }
 
     /** Read a retained wire frame. */

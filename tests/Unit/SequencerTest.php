@@ -678,6 +678,90 @@ it('releases a departed worker as fast as the slowest ready worker allows', func
         ->and(array_column(array_slice($second->frames, $before), 'type'))->toBe(array_fill(0, 80, 'batch'));
 });
 
+it('counts retained events instead of batches when sizing releases', function () {
+    $log = new BatchLog(100);
+    $sequencer = new Sequencer($log, 2, 8192, maxMembers: 100);
+    [$a, $first] = sequencerTestWorker($sequencer);
+    [, $second] = sequencerTestWorker($sequencer);
+    foreach (range(1, 60) as $index) {
+        $sequencer->receive($a, sequencerPresenceJoin($index));
+        $first->flush();
+        $second->flush();
+    }
+    foreach (range(1, 50) as $index) {
+        $sequencer->receive($a, ['topics' => ['news', 'sports']] + sequencerTestPublish(1000 + $index));
+        $first->flush();
+        $second->flush();
+    }
+
+    $sequencer->detach($a);
+    $sequencer->checkProgress();
+    expect($log->head())->toBe(110 + 50);
+});
+
+it('caps the frames written for releases per tick across workers', function () {
+    $log = new BatchLog(100);
+    $sequencer = new class($log, 2, 8192, maxMembers: 100) extends Sequencer
+    {
+        protected const RELEASE_WRITES = 9;
+    };
+    [$a, $first] = sequencerTestWorker($sequencer);
+    [, $second] = sequencerTestWorker($sequencer);
+    [, $third] = sequencerTestWorker($sequencer);
+    foreach (range(1, 20) as $index) {
+        $sequencer->receive($a, sequencerPresenceJoin($index));
+        $first->flush();
+        $second->flush();
+        $third->flush();
+    }
+
+    $sequencer->detach($a);
+    $sequencer->checkProgress();
+    expect($log->head())->toBe(20 + 4);
+});
+
+it('ignores starting workers and bounds a release by half of the retained history', function () {
+    $log = new BatchLog(20);
+    $sequencer = new Sequencer($log, 2, 8192, maxMembers: 100);
+    [$a, $first] = sequencerTestWorker($sequencer);
+    foreach (range(1, 20) as $index) {
+        $sequencer->receive($a, sequencerPresenceJoin($index));
+        $first->flush();
+    }
+    $starting = new SequencerTestPipe;
+    $sequencer->attach(new Channel(new ThroughStream, $starting, 65_537), fn () => throw new LogicException('Unexpected kill'));
+
+    $sequencer->detach($a);
+    $sequencer->checkProgress();
+    expect($log->head())->toBe(20 + 10);
+});
+
+it('keeps releasing past a ready worker that stopped draining and resets only that worker', function () {
+    $log = new BatchLog(16);
+    $sequencer = new Sequencer($log, 2, 8192, maxMembers: 100);
+    [$a, $first] = sequencerTestWorker($sequencer);
+    [, $healthy] = sequencerTestWorker($sequencer);
+    [, $blocked] = sequencerTestWorker($sequencer);
+    foreach (range(1, 40) as $index) {
+        $sequencer->receive($a, sequencerPresenceJoin($index));
+        $first->flush();
+        $healthy->flush();
+        $blocked->flush();
+    }
+
+    $before = [count($healthy->frames), count($blocked->frames)];
+    $sequencer->detach($a);
+    foreach (range(1, 12) as $tick) {
+        $sequencer->checkProgress();
+        $healthy->flush();
+    }
+    $blocked->flush();
+
+    expect($log->head())->toBe(80)
+        ->and(array_column(array_slice($healthy->frames, $before[0]), 'type'))->toBe(array_fill(0, 40, 'batch'))
+        ->and(array_column(array_slice($blocked->frames, $before[1]), 'type'))->toContain('reset');
+});
+
 it('prioritizes only the bounded whisper results over queued batches and deliveries', function () {
     $sequencer = new Sequencer(new BatchLog(100), 2, 8192, whisperBytes: 4096);
     [$a, $sender] = sequencerTestWorker($sequencer);
