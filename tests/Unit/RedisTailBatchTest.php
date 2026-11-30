@@ -474,3 +474,32 @@ it('bounds canceled mixed tail entries while another waiter stays live', functio
         $log->close();
     }
 });
+
+it('releases a mixed attachment when a later retry confirms the same reader gap again', function () {
+    $loop = $this->createMock(LoopInterface::class);
+    $timers = $ticks = [];
+    $log = controllableRedisTailLog($loop, $timers, $ticks);
+    (new ReflectionProperty($log, 'cursor'))->setValue($log, '1-0');
+    (new ReflectionProperty($log, 'readerDisconnected'))->setValue($log, true);
+    (new ReflectionProperty($log, 'readerGapReported'))->setValue($log, true);
+    $position = null;
+
+    try {
+        $log->tailAfterAttach(mixed: true)->then(function (Replay $sample) use (&$position): void {
+            $position = (string) $sample->tail;
+        });
+        array_shift($ticks)();
+        $log->replies[0]->resolve([['10-0']]);
+        expect($position)->toBeNull();
+
+        $before = array_keys($timers);
+        (new ReflectionMethod($log, 'retryRead'))->invoke($log);
+        $retry = $timers[array_values(array_diff(array_keys($timers), $before))[0]];
+        ($retry->getCallback())($retry);
+        $log->replies[1]->resolve(['first-entry', ['5-0', []], 'entries-added', 20, 'length', 5]);
+
+        expect($position)->toBe('10-0');
+    } finally {
+        $log->close();
+    }
+});

@@ -763,9 +763,12 @@ class RedisEventLog implements EventLog
 
             if ($this->cursor !== null) {
                 $this->hasGap(EventId::tryParse($this->cursor), $this->reader)->then(function (bool $gap): void {
-                    if ($gap && ! $this->readerGapReported) {
-                        $this->readerGapReported = true;
-                        $this->notifyGapListeners();
+                    if ($gap) {
+                        if (! $this->readerGapReported) {
+                            $this->readerGapReported = true;
+                            $this->notifyGapListeners();
+                        }
+
                         if ($this->waitingTailOrder !== null) {
                             $this->finishWaitingTail(gap: true);
                         }
