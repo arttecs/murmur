@@ -132,6 +132,10 @@ it('applies the cursor and fresh topics to events held before the tail is sample
             $entries[] = ["10-{$number}", ['topic', $topic, 'name', "raced-{$number}", 'data', 'null']];
         }
 
+        if ($tailFirst && $fresh) {
+            $entries[] = ['10-5', ['topic', 'new', 'name', 'later-fresh', 'data', 'null']];
+        }
+
         $history = ['10-1', ['topic', 'old', 'name', 'history', 'data', 'null']];
         $starting = true;
         $socket->on('connection', function (ConnectionInterface $client) use ($factory, $serializer, $history, $entries, $sample, $read, $quiet, &$starting): void {
@@ -203,6 +207,9 @@ it('applies the cursor and fresh topics to events held before the tail is sample
 
         if (! $tailFirst || $fresh) {
             expect($r->attached()['id'])->toBe('10-4');
+        }
+        if ($tailFirst && $fresh) {
+            expect($r->next())->toMatchArray(['id' => '10-5', 'event' => 'later-fresh']);
         }
         expect(fn () => $r->next(0.05))->toThrow(RuntimeException::class, 'Timed out');
     } finally {
