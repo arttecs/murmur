@@ -101,11 +101,14 @@ class BatchLog
     /**
      * Count the events a reader at the cursor can let pass before it falls off retained history.
      *
+     * A batch stays until the events after it reach the capacity, so its own events do not count.
      * A reader at the head, or one that already fell off, reports the full capacity.
      */
     public function room(int $cursor): int
     {
-        return max(0, $this->capacity - $this->total + ($this->frames[$cursor][3] ?? $this->total));
+        $frame = $this->frames[$cursor] ?? null;
+
+        return $frame === null ? $this->capacity : max(0, $this->capacity - 1 - $this->total + $frame[3] + $frame[1]);
     }
 
     /** Read a retained wire frame. */
