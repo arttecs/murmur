@@ -1,0 +1,1039 @@
+parameters:
+	ignoreErrors:
+		-
+			message: '#^Unable to resolve the template type TKey in call to function collect$#'
+			identifier: argument.templateType
+			count: 1
+			path: src/Console/Commands/InstallCommand.php
+
+		-
+			message: '#^Unable to resolve the template type TValue in call to function collect$#'
+			identifier: argument.templateType
+			count: 1
+			path: src/Console/Commands/InstallCommand.php
+
+		-
+			message: '#^Call to an undefined method Arttecs\\Murmur\\Contracts\\EventLog\:\:capacity\(\)\.$#'
+			identifier: method.notFound
+			count: 1
+			path: src/Console/Commands/ServeCommand.php
+
+		-
+			message: '#^Call to function method_exists\(\) with Illuminate\\Database\\Connection and ''allowQueryDurationH…'' will always evaluate to true\.$#'
+			identifier: function.alreadyNarrowedType
+			count: 1
+			path: src/Console/Commands/WorkerCommand.php
+
+		-
+			message: '#^Call to function method_exists\(\) with Illuminate\\Database\\Connection and ''resetTotalQueryDura…'' will always evaluate to true\.$#'
+			identifier: function.alreadyNarrowedType
+			count: 1
+			path: src/Console/Commands/WorkerCommand.php
+
+		-
+			message: '#^Call to function method_exists\(\) with Illuminate\\Log\\Context\\Repository and ''flush'' will always evaluate to true\.$#'
+			identifier: function.alreadyNarrowedType
+			count: 1
+			path: src/Console/Commands/WorkerCommand.php
+
+		-
+			message: '#^Call to function method_exists\(\) with Illuminate\\Log\\LogManager and ''flushSharedContext'' will always evaluate to true\.$#'
+			identifier: function.alreadyNarrowedType
+			count: 1
+			path: src/Console/Commands/WorkerCommand.php
+
+		-
+			message: '#^Call to function method_exists\(\) with Illuminate\\Log\\LogManager and ''withoutContext'' will always evaluate to true\.$#'
+			identifier: function.alreadyNarrowedType
+			count: 1
+			path: src/Console/Commands/WorkerCommand.php
+
+		-
+			message: '#^Class Arttecs\\Murmur\\Facades\\Murmur has PHPDoc tag @method for method publishToTopics\(\) parameter \#1 \$topics with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Facades/Murmur.php
+
+		-
+			message: '#^Class Arttecs\\Murmur\\Facades\\Murmur has PHPDoc tag @method for method token\(\) parameter \#3 \$member with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Facades/Murmur.php
+
+		-
+			message: '#^Unsafe usage of new static\(\)\.$#'
+			identifier: new.static
+			count: 1
+			path: src/Metrics/MetricsConfig.php
+
+		-
+			message: '#^Call to function array_is_list\(\) with non\-empty\-list\<string\> will always evaluate to true\.$#'
+			identifier: function.alreadyNarrowedType
+			count: 1
+			path: src/MurmurManager.php
+
+		-
+			message: '#^Call to function is_string\(\) with string will always evaluate to true\.$#'
+			identifier: function.alreadyNarrowedType
+			count: 1
+			path: src/MurmurManager.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\MurmurManager\:\:token\(\) has parameter \$member with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/MurmurManager.php
+
+		-
+			message: '#^Type alias Snapshot already exists as a class in scope of Arttecs\\Murmur\\MurmurManager\.$#'
+			identifier: typeAlias.duplicate
+			count: 1
+			path: src/MurmurManager.php
+
+		-
+			message: '#^Call to an undefined method Illuminate\\Redis\\Connections\\Connection\:\:executeRaw\(\)\.$#'
+			identifier: method.notFound
+			count: 2
+			path: src/Publishers/RedisPublisher.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Auth\\ControlCredential\:\:fromAuthorization\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Server/Auth/ControlCredential.php
+
+		-
+			message: '#^Call to function array_is_list\(\) with list\<string\> will always evaluate to true\.$#'
+			identifier: function.alreadyNarrowedType
+			count: 1
+			path: src/Server/Auth/Grant.php
+
+		-
+			message: '#^Call to function is_string\(\) with string will always evaluate to true\.$#'
+			identifier: function.alreadyNarrowedType
+			count: 1
+			path: src/Server/Auth/Grant.php
+
+		-
+			message: '#^Call to function is_int\(\) with int\<0, max\> will always evaluate to true\.$#'
+			identifier: function.alreadyNarrowedType
+			count: 1
+			path: src/Server/Auth/Signature.php
+
+		-
+			message: '#^Call to function is_string\(\) with string will always evaluate to true\.$#'
+			identifier: function.alreadyNarrowedType
+			count: 1
+			path: src/Server/Auth/TokenIssuer.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Auth\\TokenIssuer\:\:issue\(\) has parameter \$member with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Server/Auth/TokenIssuer.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\ChangeResult\:\:__construct\(\) has parameter \$body with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Server/ChangeResult.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\ChangeResult\:\:fromArray\(\) has parameter \$data with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Server/ChangeResult.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\ChangeResult\:\:response\(\) has parameter \$headers with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Server/ChangeResult.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\ChangeResult\:\:toArray\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Server/ChangeResult.php
+
+		-
+			message: '#^Using nullsafe property access "\?\-\>events" on left side of \?\? is unnecessary\. Use \-\> instead\.$#'
+			identifier: nullsafe.neverNull
+			count: 1
+			path: src/Server/Http/HeldConnection.php
+
+		-
+			message: '#^Using nullsafe property access "\?\-\>gap" on left side of \?\? is unnecessary\. Use \-\> instead\.$#'
+			identifier: nullsafe.neverNull
+			count: 1
+			path: src/Server/Http/HeldConnection.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Http\\PublishHandler\:\:accepted\(\) has parameter \$ids with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Server/Http/PublishHandler.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Http\\PublishHandler\:\:publish\(\) return type with generic interface React\\Promise\\PromiseInterface does not specify its types\: T$#'
+			identifier: missingType.generics
+			count: 1
+			path: src/Server/Http/PublishHandler.php
+
+		-
+			message: '#^Cannot call method cancel\(\) on null\.$#'
+			identifier: method.nonObject
+			count: 1
+			path: src/Server/Http/RequestBody.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Http\\SseHandler\:\:isPlainTcpStream\(\) has parameter \$stream with no type specified\.$#'
+			identifier: missingType.parameter
+			count: 1
+			path: src/Server/Http/SseHandler.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Http\\SseHandler\:\:subscribe\(\) has parameter \$grants with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Server/Http/SseHandler.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Http\\SseHandler\:\:subscribe\(\) has parameter \$members with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Server/Http/SseHandler.php
+
+		-
+			message: '#^Parameter \#1 \$socket of class Arttecs\\Murmur\\Server\\Http\\DirectSseWriter constructor expects React\\Socket\\Connection, React\\Socket\\ConnectionInterface given\.$#'
+			identifier: argument.type
+			count: 1
+			path: src/Server/Http/SseHandler.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Http\\SubscriptionChangeHandler\:\:__invoke\(\) return type with generic interface React\\Promise\\PromiseInterface does not specify its types\: T$#'
+			identifier: missingType.generics
+			count: 1
+			path: src/Server/Http/SubscriptionChangeHandler.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Http\\SubscriptionChangeHandler\:\:applyRelayed\(\) has parameter \$request with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Server/Http/SubscriptionChangeHandler.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Http\\SubscriptionChangeHandler\:\:authorize\(\) has parameter \$headers with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Server/Http/SubscriptionChangeHandler.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Http\\SubscriptionChangeHandler\:\:authorize\(\) return type with generic interface React\\Promise\\PromiseInterface does not specify its types\: T$#'
+			identifier: missingType.generics
+			count: 1
+			path: src/Server/Http/SubscriptionChangeHandler.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Http\\SubscriptionChangeHandler\:\:forward\(\) has parameter \$headers with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Server/Http/SubscriptionChangeHandler.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Http\\SubscriptionChangeHandler\:\:forward\(\) return type with generic interface React\\Promise\\PromiseInterface does not specify its types\: T$#'
+			identifier: missingType.generics
+			count: 1
+			path: src/Server/Http/SubscriptionChangeHandler.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Http\\SubscriptionChangeHandler\:\:handle\(\) return type with generic interface React\\Promise\\PromiseInterface does not specify its types\: T$#'
+			identifier: missingType.generics
+			count: 1
+			path: src/Server/Http/SubscriptionChangeHandler.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Http\\SubscriptionChangeHandler\:\:receive\(\) has parameter \$request with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Server/Http/SubscriptionChangeHandler.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Http\\SubscriptionChangeHandler\:\:receive\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Server/Http/SubscriptionChangeHandler.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Http\\SubscriptionChangeHandler\:\:receiveChannel\(\) has parameter \$request with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Server/Http/SubscriptionChangeHandler.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Http\\SubscriptionChangeHandler\:\:receiveChannel\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Server/Http/SubscriptionChangeHandler.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Http\\SubscriptionChangeHandler\:\:receiveChannel\(\) return type with generic interface React\\Promise\\PromiseInterface does not specify its types\: T$#'
+			identifier: missingType.generics
+			count: 1
+			path: src/Server/Http/SubscriptionChangeHandler.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Http\\SubscriptionChangeHandler\:\:receiveRequest\(\) has parameter \$request with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Server/Http/SubscriptionChangeHandler.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Http\\SubscriptionChangeHandler\:\:receiveRequest\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Server/Http/SubscriptionChangeHandler.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Http\\SubscriptionChangeHandler\:\:receiveRequest\(\) return type with generic interface React\\Promise\\PromiseInterface does not specify its types\: T$#'
+			identifier: missingType.generics
+			count: 1
+			path: src/Server/Http/SubscriptionChangeHandler.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Http\\SubscriptionChangeHandler\:\:send\(\) has parameter \$grants with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Server/Http/SubscriptionChangeHandler.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Http\\SubscriptionChangeHandler\:\:send\(\) has parameter \$headers with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Server/Http/SubscriptionChangeHandler.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Http\\SubscriptionChangeHandler\:\:send\(\) has parameter \$topics with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Server/Http/SubscriptionChangeHandler.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Http\\SubscriptionChangeHandler\:\:send\(\) return type with generic interface React\\Promise\\PromiseInterface does not specify its types\: T$#'
+			identifier: missingType.generics
+			count: 1
+			path: src/Server/Http/SubscriptionChangeHandler.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Http\\WhisperHandler\:\:__invoke\(\) return type with generic interface React\\Promise\\PromiseInterface does not specify its types\: T$#'
+			identifier: missingType.generics
+			count: 1
+			path: src/Server/Http/WhisperHandler.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Http\\WhisperHandler\:\:accept\(\) return type with generic interface React\\Promise\\PromiseInterface does not specify its types\: T$#'
+			identifier: missingType.generics
+			count: 1
+			path: src/Server/Http/WhisperHandler.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Http\\WhisperHandler\:\:forward\(\) return type with generic interface React\\Promise\\PromiseInterface does not specify its types\: T$#'
+			identifier: missingType.generics
+			count: 1
+			path: src/Server/Http/WhisperHandler.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Http\\WhisperHandler\:\:handle\(\) return type with generic interface React\\Promise\\PromiseInterface does not specify its types\: T$#'
+			identifier: missingType.generics
+			count: 1
+			path: src/Server/Http/WhisperHandler.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Http\\WhisperHandler\:\:receive\(\) has parameter \$payload with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Server/Http/WhisperHandler.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Http\\WhisperHandler\:\:receive\(\) return type with generic interface React\\Promise\\PromiseInterface does not specify its types\: T$#'
+			identifier: missingType.generics
+			count: 1
+			path: src/Server/Http/WhisperHandler.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Hub\:\:attach\(\) has parameter \$members with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Server/Hub.php
+
+		-
+			message: '#^Call to an undefined method Clue\\React\\Redis\\Client\:\:xread\(\)\.$#'
+			identifier: method.notFound
+			count: 1
+			path: src/Server/Log/RedisEventLog.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Log\\RedisEventLog\:\:query\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Server/Log/RedisEventLog.php
+
+		-
+			message: '#^Offset int on array\<int, React\\Promise\\Deferred\<Arttecs\\Murmur\\Server\\Replay\>\> in isset\(\) always exists and is not nullable\.$#'
+			identifier: isset.offset
+			count: 1
+			path: src/Server/Log/RedisEventLog.php
+
+		-
+			message: '#^Unable to resolve the template type T in call to function React\\Promise\\Timer\\timeout$#'
+			identifier: argument.templateType
+			count: 1
+			path: src/Server/Log/RedisEventLog.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Log\\ReplicaEventLog\:\:applyBatch\(\) has parameter \$message with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Server/Log/ReplicaEventLog.php
+
+		-
+			message: '#^Property Arttecs\\Murmur\\Server\\Log\\ReplicaEventLog\:\:\$bootstrap with generic class React\\Promise\\Deferred does not specify its types\: T$#'
+			identifier: missingType.generics
+			count: 1
+			path: src/Server/Log/ReplicaEventLog.php
+
+		-
+			message: '#^If condition is always false\.$#'
+			identifier: if.alwaysFalse
+			count: 1
+			path: src/Server/Presence/PresenceTracker.php
+
+		-
+			message: '#^Left side of && is always true\.$#'
+			identifier: booleanAnd.leftAlwaysTrue
+			count: 3
+			path: src/Server/Presence/PresenceTracker.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Presence\\PresenceTracker\:\:check\(\) return type with generic interface React\\Promise\\PromiseInterface does not specify its types\: T$#'
+			identifier: missingType.generics
+			count: 1
+			path: src/Server/Presence/PresenceTracker.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Presence\\PresenceTracker\:\:checkLease\(\) return type with generic interface React\\Promise\\PromiseInterface does not specify its types\: T$#'
+			identifier: missingType.generics
+			count: 1
+			path: src/Server/Presence/PresenceTracker.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Presence\\PresenceTracker\:\:update\(\) has parameter \$members with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Server/Presence/PresenceTracker.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Presence\\PresenceTracker\:\:update\(\) has parameter \$topics with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Server/Presence/PresenceTracker.php
+
+		-
+			message: '#^Negated boolean expression is always false\.$#'
+			identifier: booleanNot.alwaysFalse
+			count: 1
+			path: src/Server/Presence/PresenceTracker.php
+
+		-
+			message: '#^Negated boolean expression is always true\.$#'
+			identifier: booleanNot.alwaysTrue
+			count: 7
+			path: src/Server/Presence/PresenceTracker.php
+
+		-
+			message: '#^Property Arttecs\\Murmur\\Server\\Presence\\PresenceTracker\:\:\$checking with generic interface React\\Promise\\PromiseInterface does not specify its types\: T$#'
+			identifier: missingType.generics
+			count: 1
+			path: src/Server/Presence/PresenceTracker.php
+
+		-
+			message: '#^Property Arttecs\\Murmur\\Server\\Presence\\PresenceTracker\:\:\$entries type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Server/Presence/PresenceTracker.php
+
+		-
+			message: '#^Property Arttecs\\Murmur\\Server\\Presence\\PresenceTracker\:\:\$maxMemberBytes is never read, only written\.$#'
+			identifier: property.onlyWritten
+			count: 1
+			path: src/Server/Presence/PresenceTracker.php
+
+		-
+			message: '#^Result of && is always true\.$#'
+			identifier: booleanAnd.alwaysTrue
+			count: 2
+			path: src/Server/Presence/PresenceTracker.php
+
+		-
+			message: '#^Right side of \|\| is always false\.$#'
+			identifier: booleanOr.rightAlwaysFalse
+			count: 1
+			path: src/Server/Presence/PresenceTracker.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Presence\\RedisPresenceStore\:\:keys\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Server/Presence/RedisPresenceStore.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Presence\\RedisPresenceStore\:\:query\(\) return type with generic interface React\\Promise\\PromiseInterface does not specify its types\: T$#'
+			identifier: missingType.generics
+			count: 1
+			path: src/Server/Presence/RedisPresenceStore.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Presence\\RedisPresenceStore\:\:reapNodes\(\) has parameter \$nodes with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Server/Presence/RedisPresenceStore.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Presence\\RedisPresenceStore\:\:reapNodes\(\) return type with generic interface React\\Promise\\PromiseInterface does not specify its types\: T$#'
+			identifier: missingType.generics
+			count: 1
+			path: src/Server/Presence/RedisPresenceStore.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Presence\\RedisPresenceStore\:\:request\(\) has parameter \$args with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Server/Presence/RedisPresenceStore.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Presence\\RedisPresenceStore\:\:request\(\) return type with generic interface React\\Promise\\PromiseInterface does not specify its types\: T$#'
+			identifier: missingType.generics
+			count: 1
+			path: src/Server/Presence/RedisPresenceStore.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Presence\\RedisPresenceStore\:\:script\(\) has parameter \$args with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Server/Presence/RedisPresenceStore.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Presence\\RedisPresenceStore\:\:script\(\) has parameter \$keys with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Server/Presence/RedisPresenceStore.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Presence\\RedisPresenceStore\:\:script\(\) return type with generic interface React\\Promise\\PromiseInterface does not specify its types\: T$#'
+			identifier: missingType.generics
+			count: 1
+			path: src/Server/Presence/RedisPresenceStore.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Presence\\RedisPresenceStore\:\:write\(\) has parameter \$args with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Server/Presence/RedisPresenceStore.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Presence\\RedisPresenceStore\:\:write\(\) has parameter \$keys with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Server/Presence/RedisPresenceStore.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Presence\\RedisPresenceStore\:\:write\(\) return type with generic interface React\\Promise\\PromiseInterface does not specify its types\: T$#'
+			identifier: missingType.generics
+			count: 1
+			path: src/Server/Presence/RedisPresenceStore.php
+
+		-
+			message: '#^Unable to resolve the template type T in call to function React\\Promise\\Timer\\timeout$#'
+			identifier: argument.templateType
+			count: 1
+			path: src/Server/Presence/RedisPresenceStore.php
+
+		-
+			message: '#^Property Arttecs\\Murmur\\Server\\Presence\\WorkerPresenceStore\:\:\$owned type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Server/Presence/WorkerPresenceStore.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Process\\BatchLog\:\:append\(\) has parameter \$message with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Server/Process/BatchLog.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Process\\BatchLog\:\:append\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Server/Process/BatchLog.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Process\\BatchLog\:\:start\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Server/Process/BatchLog.php
+
+		-
+			message: '#^Property Arttecs\\Murmur\\Server\\Process\\BatchLog\:\:\$frames type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Server/Process/BatchLog.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Process\\Channel\:\:encode\(\) has parameter \$message with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Server/Process/Channel.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Process\\Channel\:\:send\(\) has parameter \$message with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Server/Process/Channel.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Process\\PendingRequests\:\:receive\(\) has parameter \$message with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Server/Process/PendingRequests.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Process\\PendingRequests\:\:send\(\) has parameter \$message with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Server/Process/PendingRequests.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Process\\PendingRequests\:\:send\(\) return type with generic interface React\\Promise\\PromiseInterface does not specify its types\: T$#'
+			identifier: missingType.generics
+			count: 1
+			path: src/Server/Process/PendingRequests.php
+
+		-
+			message: '#^Property Arttecs\\Murmur\\Server\\Process\\PendingRequests\:\:\$held type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Server/Process/PendingRequests.php
+
+		-
+			message: '#^Property Arttecs\\Murmur\\Server\\Process\\PendingRequests\:\:\$pending type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Server/Process/PendingRequests.php
+
+		-
+			message: '#^Property Arttecs\\Murmur\\Server\\Process\\PendingRequests\:\:\$queued type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Server/Process/PendingRequests.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Process\\SequencedPresence\:\:join\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Server/Process/SequencedPresence.php
+
+		-
+			message: '#^Property Arttecs\\Murmur\\Server\\Process\\SequencedPresence\:\:\$entries type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Server/Process/SequencedPresence.php
+
+		-
+			message: '#^Property Arttecs\\Murmur\\Server\\Process\\SequencedPresence\:\:\$members type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Server/Process/SequencedPresence.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Process\\Sequencer\:\:receive\(\) has parameter \$message with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Server/Process/Sequencer.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Process\\Sequencer\:\:receivePresence\(\) has parameter \$message with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Server/Process/Sequencer.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Process\\Sequencer\:\:receiveWhisper\(\) has parameter \$message with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Server/Process/Sequencer.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Process\\Sequencer\:\:result\(\) has parameter \$body with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Server/Process/Sequencer.php
+
+		-
+			message: '#^Property Arttecs\\Murmur\\Server\\Process\\Sequencer\:\:\$nodes type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Server/Process/Sequencer.php
+
+		-
+			message: '#^Property Arttecs\\Murmur\\Server\\Process\\Sequencer\:\:\$outputs type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Server/Process/Sequencer.php
+
+		-
+			message: '#^Property Arttecs\\Murmur\\Server\\Process\\Sequencer\:\:\$routes type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Server/Process/Sequencer.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Process\\WorkerBus\:\:barrier\(\) return type with generic interface React\\Promise\\PromiseInterface does not specify its types\: T$#'
+			identifier: missingType.generics
+			count: 1
+			path: src/Server/Process/WorkerBus.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Process\\WorkerBus\:\:presence\(\) has parameter \$operation with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Server/Process/WorkerBus.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Process\\WorkerBus\:\:presence\(\) return type with generic interface React\\Promise\\PromiseInterface does not specify its types\: T$#'
+			identifier: missingType.generics
+			count: 1
+			path: src/Server/Process/WorkerBus.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Process\\WorkerBus\:\:receive\(\) has parameter \$message with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Server/Process/WorkerBus.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Process\\WorkerBus\:\:whisper\(\) return type with generic interface React\\Promise\\PromiseInterface does not specify its types\: T$#'
+			identifier: missingType.generics
+			count: 1
+			path: src/Server/Process/WorkerBus.php
+
+		-
+			message: '#^Property Arttecs\\Murmur\\Server\\Process\\WorkerBus\:\:\$pendingBarrier with generic class React\\Promise\\Deferred does not specify its types\: T$#'
+			identifier: missingType.generics
+			count: 1
+			path: src/Server/Process/WorkerBus.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Process\\WorkerOutput\:\:mark\(\) has parameter \$message with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Server/Process/WorkerOutput.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Process\\WorkerOutput\:\:markPresence\(\) has parameter \$message with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Server/Process/WorkerOutput.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Process\\WorkerOutput\:\:relay\(\) has parameter \$message with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Server/Process/WorkerOutput.php
+
+		-
+			message: '#^Property Arttecs\\Murmur\\Server\\Process\\WorkerOutput\:\:\$barrier type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Server/Process/WorkerOutput.php
+
+		-
+			message: '#^Property Arttecs\\Murmur\\Server\\Process\\WorkerOutput\:\:\$presenceRefusals with generic class SplQueue does not specify its types\: TValue$#'
+			identifier: missingType.generics
+			count: 1
+			path: src/Server/Process/WorkerOutput.php
+
+		-
+			message: '#^Property Arttecs\\Murmur\\Server\\Process\\WorkerOutput\:\:\$publishes with generic class SplQueue does not specify its types\: TValue$#'
+			identifier: missingType.generics
+			count: 1
+			path: src/Server/Process/WorkerOutput.php
+
+		-
+			message: '#^Property Arttecs\\Murmur\\Server\\Process\\WorkerOutput\:\:\$rejections with generic class SplQueue does not specify its types\: TValue$#'
+			identifier: missingType.generics
+			count: 1
+			path: src/Server/Process/WorkerOutput.php
+
+		-
+			message: '#^Property Arttecs\\Murmur\\Server\\Process\\WorkerOutput\:\:\$relays with generic class SplQueue does not specify its types\: TValue$#'
+			identifier: missingType.generics
+			count: 1
+			path: src/Server/Process/WorkerOutput.php
+
+		-
+			message: '#^Property Arttecs\\Murmur\\Server\\Process\\WorkerOutput\:\:\$whisperResults with generic class SplQueue does not specify its types\: TValue$#'
+			identifier: missingType.generics
+			count: 1
+			path: src/Server/Process/WorkerOutput.php
+
+		-
+			message: '#^Property Arttecs\\Murmur\\Server\\Process\\WorkerOutput\:\:\$whispers with generic class SplQueue does not specify its types\: TValue$#'
+			identifier: missingType.generics
+			count: 1
+			path: src/Server/Process/WorkerOutput.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Process\\WorkerProtocol\:\:events\(\) has parameter \$message with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Server/Process/WorkerProtocol.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Process\\WorkerProtocol\:\:events\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Server/Process/WorkerProtocol.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Process\\WorkerProtocol\:\:validBatch\(\) has parameter \$message with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Server/Process/WorkerProtocol.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Relay\\ChannelSubscriptionRelay\:\:receive\(\) has parameter \$message with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Server/Relay/ChannelSubscriptionRelay.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Relay\\ChannelSubscriptionRelay\:\:reply\(\) has parameter \$response with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Server/Relay/ChannelSubscriptionRelay.php
+
+		-
+			message: '#^Call to an undefined method Clue\\React\\Redis\\Client\:\:ping\(\)\.$#'
+			identifier: method.notFound
+			count: 1
+			path: src/Server/Relay/RedisSubscriptionRelay.php
+
+		-
+			message: '#^Call to an undefined method Clue\\React\\Redis\\Client\:\:publish\(\)\.$#'
+			identifier: method.notFound
+			count: 1
+			path: src/Server/Relay/RedisSubscriptionRelay.php
+
+		-
+			message: '#^Call to an undefined method Clue\\React\\Redis\\Client\:\:subscribe\(\)\.$#'
+			identifier: method.notFound
+			count: 1
+			path: src/Server/Relay/RedisSubscriptionRelay.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Relay\\RedisSubscriptionRelay\:\:encode\(\) has parameter \$payload with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Server/Relay/RedisSubscriptionRelay.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Relay\\RedisSubscriptionRelay\:\:fitsWhisperRequest\(\) has parameter \$request with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Server/Relay/RedisSubscriptionRelay.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Relay\\RedisSubscriptionRelay\:\:memberBytes\(\) has parameter \$payload with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Server/Relay/RedisSubscriptionRelay.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Relay\\RedisSubscriptionRelay\:\:publish\(\) has parameter \$payload with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Server/Relay/RedisSubscriptionRelay.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Relay\\RedisSubscriptionRelay\:\:publish\(\) return type with generic interface React\\Promise\\PromiseInterface does not specify its types\: T$#'
+			identifier: missingType.generics
+			count: 1
+			path: src/Server/Relay/RedisSubscriptionRelay.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Relay\\RedisSubscriptionRelay\:\:publishRaw\(\) return type with generic interface React\\Promise\\PromiseInterface does not specify its types\: T$#'
+			identifier: missingType.generics
+			count: 1
+			path: src/Server/Relay/RedisSubscriptionRelay.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Relay\\RedisSubscriptionRelay\:\:settle\(\) has parameter \$reply with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Server/Relay/RedisSubscriptionRelay.php
+
+		-
+			message: '#^Property Arttecs\\Murmur\\Server\\Relay\\RedisSubscriptionRelay\:\:\$pending with generic class React\\Promise\\Deferred does not specify its types\: T$#'
+			identifier: missingType.generics
+			count: 1
+			path: src/Server/Relay/RedisSubscriptionRelay.php
+
+		-
+			message: '#^Unable to resolve the template type T in call to function React\\Promise\\Timer\\timeout$#'
+			identifier: argument.templateType
+			count: 3
+			path: src/Server/Relay/RedisSubscriptionRelay.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Relay\\RelayEnvelope\:\:canonical\(\) has parameter \$value with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Server/Relay/RelayEnvelope.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Relay\\RelayEnvelope\:\:canonical\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Server/Relay/RelayEnvelope.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Relay\\RelayEnvelope\:\:mac\(\) has parameter \$payload with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Server/Relay/RelayEnvelope.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Relay\\RelayEnvelope\:\:reply\(\) has parameter \$request with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Server/Relay/RelayEnvelope.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Relay\\RelayEnvelope\:\:reply\(\) has parameter \$result with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Server/Relay/RelayEnvelope.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Relay\\RelayEnvelope\:\:reply\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Server/Relay/RelayEnvelope.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Relay\\RelayEnvelope\:\:request\(\) has parameter \$payload with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Server/Relay/RelayEnvelope.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Relay\\RelayEnvelope\:\:request\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Server/Relay/RelayEnvelope.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Relay\\RelayEnvelope\:\:verifyReply\(\) has parameter \$reply with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Server/Relay/RelayEnvelope.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Relay\\RelayEnvelope\:\:verifyReply\(\) has parameter \$request with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Server/Relay/RelayEnvelope.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Relay\\RelayEnvelope\:\:verifyReply\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Server/Relay/RelayEnvelope.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Relay\\RelayEnvelope\:\:verifyRequest\(\) has parameter \$request with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Server/Relay/RelayEnvelope.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\Relay\\RelayEnvelope\:\:verifyRequest\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Server/Relay/RelayEnvelope.php
+
+		-
+			message: '#^Property Arttecs\\Murmur\\Server\\Server\:\:\$listening \(React\\Promise\\PromiseInterface\<null\>\|null\) does not accept React\\Promise\\PromiseInterface\<void\>\.$#'
+			identifier: assign.propertyType
+			count: 1
+			path: src/Server/Server.php
+
+		-
+			message: '#^Call to function is_string\(\) with string will always evaluate to true\.$#'
+			identifier: function.alreadyNarrowedType
+			count: 1
+			path: src/Server/ServerConfig.php
+
+		-
+			message: '#^Call to function array_is_list\(\) with array\{string\} will always evaluate to true\.$#'
+			identifier: function.alreadyNarrowedType
+			count: 1
+			path: src/Server/SubscriptionRegistry.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\SubscriptionRegistry\:\:mergeCoverage\(\) has parameter \$active with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Server/SubscriptionRegistry.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\SubscriptionRegistry\:\:mergeCoverage\(\) has parameter \$mismatched with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Server/SubscriptionRegistry.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Server\\SubscriptionRegistry\:\:whisperCoverage\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Server/SubscriptionRegistry.php
+
+		-
+			message: '#^Parameter \#1 \$listen of class Arttecs\\Murmur\\Server\\ConnectionCloseListener constructor expects Closure\(string, Arttecs\\Murmur\\Server\\Connection\)\: void, Closure\(string, Arttecs\\Murmur\\Server\\Http\\HeldConnection\)\: void given\.$#'
+			identifier: argument.type
+			count: 1
+			path: src/Server/SubscriptionRegistry.php
+
+		-
+			message: '#^Method Arttecs\\Murmur\\Stream\:\:url\(\) has parameter \$member with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: src/Stream.php
+
+		-
+			message: '#^If condition is always false\.$#'
+			identifier: if.alwaysFalse
+			count: 1
+			path: src/Testing/AwaitsPromises.php
+
+		-
+			message: '#^Call to static method PHPUnit\\Framework\\Assert\:\:assertNull\(\) with null will always evaluate to true\.$#'
+			identifier: staticMethod.alreadyNarrowedType
+			count: 1
+			path: src/Testing/EventLogConformanceTestCase.php
+
+		-
+			message: '#^Unsafe usage of new static\(\)\.$#'
+			identifier: new.static
+			count: 1
+			path: src/Worker/LifecycleConfig.php
