@@ -19,12 +19,18 @@ trait PausesPresenceReplay
 
     public function since(EventId $after, array $topics, int $limit, ?callable $filter = null): PromiseInterface
     {
+        return $this->pauseReplay(fn () => parent::since($after, $topics, $limit, $filter));
+    }
+
+    /** Hold a snapshot until the test admits the other presence member. */
+    private function pauseReplay(callable $snapshot): PromiseInterface
+    {
         $gate = $this->replayGate;
         $this->replayGate = null;
 
         return $gate === null
-            ? parent::since($after, $topics, $limit, $filter)
-            : $gate->promise()->then(fn () => parent::since($after, $topics, $limit, $filter));
+            ? $snapshot()
+            : $gate->promise()->then($snapshot);
     }
 }
 
@@ -35,6 +41,11 @@ it('samples presence at or after replay delivery starts', function (string $driv
         $log = new class($url, $stream) extends RedisEventLog
         {
             use PausesPresenceReplay;
+
+            public function tailAfterAttach(): PromiseInterface
+            {
+                return $this->pauseReplay(parent::tailAfterAttach(...));
+            }
         };
         $append = fn (string $topic, string $name): string => await($client->xadd($stream, '*', 'topic', $topic, 'name', $name, 'data', '{}'));
     } else {

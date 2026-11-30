@@ -64,6 +64,7 @@ All notable changes to this project are documented in this file. The format is b
 - `GET /sse` accepts an `Origin` equal to the origin of `MURMUR_PUBLIC_URL` and answers a refused origin with a JSON `origin_not_allowed` body. The status stays 403.
 - The server writes plain TCP SSE streams straight to the socket, which lowers the CPU cost of each heartbeat and the delivery latency of large fan-outs, and it keeps less memory per connection. Other listeners keep the previous write path.
 - On plain TCP SSE streams, slow-consumer limits, whisper dropping, and presence pacing follow the socket queue. A burst larger than the buffer limit can be delivered while the kernel accepts it. Eviction begins when queued bytes exceed the limit.
+- Reduce memory during Redis connection bursts by sharing tail queries for subscriptions without a replay cursor.
 
 ## 0.1.3 - 2026-11-27
 
