@@ -235,10 +235,12 @@ class Sequencer
      *
      * Releases use at most half of the history that the slowest ready worker
      * can still let pass, and a fixed number of frame writes across workers.
+     * One release per tick always proceeds, so a worker that stops draining
+     * falls off the history instead of holding the departed members.
      */
     protected function releaseBudget(): int
     {
-        $budget = intdiv(self::RELEASE_WRITES, max(1, count($this->outputs)));
+        $budget = min(intdiv($this->log->capacity(), self::RELEASE_HEADROOM), intdiv(static::RELEASE_WRITES, max(1, count($this->outputs))));
         foreach ($this->outputs as $output) {
             $room = $output->room();
             if ($room !== null) {
