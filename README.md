@@ -6,6 +6,7 @@
 </p>
 
 [![Tests](https://github.com/arttecs/murmur/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/arttecs/murmur/actions/workflows/tests.yml)
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/arttecs/murmur/badge)](https://scorecard.dev/viewer/?uri=github.com/arttecs/murmur)
 [![Packagist Version](https://img.shields.io/packagist/v/arttecs/murmur)](https://packagist.org/packages/arttecs/murmur)
 [![npm Version](https://img.shields.io/npm/v/%40arttecs%2Fmurmur)](https://www.npmjs.com/package/@arttecs/murmur)
 [![PHP Version](https://img.shields.io/packagist/dependency-v/arttecs/murmur/php)](https://packagist.org/packages/arttecs/murmur)
