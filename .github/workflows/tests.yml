@@ -67,6 +67,34 @@ jobs:
       - run: vendor/bin/pint --test
       - run: vendor/bin/pest
 
+  php-lowest:
+    runs-on: ubuntu-latest
+    env:
+      REDIS_CLIENT: phpredis
+    services:
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.3'
+          extensions: redis
+          coverage: none
+      - run: composer validate --strict
+      - run: composer update --with illuminate/support:^12 --prefer-lowest --prefer-stable --no-interaction --no-progress
+      - run: |
+          rm -f vendor/orchestra/testbench-core/laravel/bootstrap/cache/{packages,services}.php
+          php vendor/bin/testbench list
+      - run: vendor/bin/pest
+
   container:
     runs-on: ubuntu-latest
     steps:
