@@ -135,7 +135,7 @@ it('keeps publish and presence request slots independent', function (bool $fillP
     $input->close();
 })->with([true, false]);
 
-it('treats a leave acknowledgement overtaken by a reset as applied', function () {
+it('keeps ownership after a refused leave and treats an acknowledgement overtaken by a reset as applied', function () {
     $input = new ThroughStream;
     $output = new ThroughStream;
     $log = new ReplicaEventLog(10);
@@ -144,7 +144,7 @@ it('treats a leave acknowledgement overtaken by a reset as applied', function ()
     $input->write(Channel::encode(['type' => 'reset', 'floor' => '1-0']));
     $input->write(Channel::encode(['type' => 'batch', 'topics' => ['presence-room'], 'name' => 'murmur.presence.joined',
         'ids' => ['2-0'], 'data' => '{"id":"ada"}']));
-    $replies = [['status' => 'joined', 'position' => '2-0', 'members' => ['{"id":"ada"}']], ['status' => 'retry']];
+    $replies = [['status' => 'joined', 'position' => '2-0', 'members' => ['{"id":"ada"}']], ['status' => 'unavailable'], ['status' => 'retry']];
     $sent = [];
     $output->on('data', function (string $frame) use ($input, &$replies, &$sent): void {
         $request = json_decode(explode("\n", $frame, 2)[0], true);
@@ -153,9 +153,10 @@ it('treats a leave acknowledgement overtaken by a reset as applied', function ()
     });
 
     await($store->join('presence-room', 'entry', new Member('ada')));
+    expect(fn () => await($store->leave('presence-room', 'entry')))->toThrow(RuntimeException::class);
     await($store->leave('presence-room', 'entry'));
     await($store->leave('presence-room', 'entry'));
-    expect($sent)->toBe(['presence_join', 'presence_leave']);
+    expect($sent)->toBe(['presence_join', 'presence_leave', 'presence_leave']);
 });
 
 it('keeps ownership when a presence refresh is refused or must retry', function (string $status, bool $refresh) {

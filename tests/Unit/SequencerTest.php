@@ -678,6 +678,23 @@ it('releases a departed worker as fast as the slowest ready worker allows', func
         ->and(array_column(array_slice($second->frames, $before), 'type'))->toBe(array_fill(0, 80, 'batch'));
 });
 
+it('measures the room behind a cursor without counting its own batch', function () {
+    $log = new BatchLog(10);
+    $batch = fn (array $topics) => ['topics' => $topics, 'name' => 'update', 'data' => 'null'];
+    $log->append($batch(['a', 'b', 'c', 'd']));
+    $log->append($batch(['a']));
+    expect([$log->room(0), $log->room(1), $log->room(2)])->toBe([8, 9, 10]);
+
+    foreach (range(1, 8) as $index) {
+        $log->append($batch(['a']));
+    }
+    expect($log->start()[0])->toBe(0)
+        ->and($log->room(0))->toBe(0);
+    $log->append($batch(['a']));
+    expect($log->start()[0])->toBe(1)
+        ->and($log->room(0))->toBe(10);
+});
+
 it('counts retained events instead of batches when sizing releases', function () {
     $log = new BatchLog(100);
     $sequencer = new Sequencer($log, 2, 8192, maxMembers: 100);
