@@ -360,6 +360,7 @@ it('uses a newer shared marker for late Redis joins in either live reply order',
     $firstQuery = new Deferred;
     $secondQuery = new Deferred;
     $liveQuery = new Deferred;
+    $sentinelQuery = new Deferred;
     $dispatched = new Deferred;
     $normalId = str_repeat('a', 32);
     $entries = [
@@ -368,14 +369,16 @@ it('uses a newer shared marker for late Redis joins in either live reply order',
         ['10-3', ['topic', 'news', 'name', 'after', 'data', 'null']],
     ];
     $clientCount = $tailCount = 0;
-    $socket->on('connection', function (ConnectionInterface $client) use ($factory, $serializer, $firstQuery, $secondQuery, $liveQuery, &$clientCount, &$tailCount): void {
+    $socket->on('connection', function (ConnectionInterface $client) use ($factory, $serializer, $firstQuery, $secondQuery, $liveQuery, $sentinelQuery, &$clientCount, &$tailCount): void {
         $parser = $factory->createRequestParser();
         $reader = ++$clientCount === 1;
-        $client->on('data', function (string $data) use ($parser, $serializer, $client, $reader, $firstQuery, $secondQuery, $liveQuery, &$tailCount): void {
+        $client->on('data', function (string $data) use ($parser, $serializer, $client, $reader, $firstQuery, $secondQuery, $liveQuery, $sentinelQuery, &$tailCount): void {
             foreach ($parser->pushIncoming($data) as $message) {
                 $arguments = $message->getValueNative();
                 if (strtoupper($arguments[0]) === 'XREAD' && $arguments[7] === '10-0') {
                     $liveQuery->resolve($client);
+                } elseif (strtoupper($arguments[0]) === 'XREAD' && $arguments[7] === '10-3') {
+                    $sentinelQuery->resolve($client);
                 } elseif (strtoupper($arguments[0]) === 'XREVRANGE') {
                     if ($reader) {
                         $client->write($serializer->getReplyMessage([['10-0', []]]));
@@ -432,8 +435,12 @@ it('uses a newer shared marker for late Redis joins in either live reply order',
             ->and($fresh->next()['id'])->toBe('10-2')
             ->and($fresh->next()['id'])->toBe('10-3')
             ->and($tailCount)->toBe(2);
-        expect(fn () => $normal->next(0.05))->toThrow(RuntimeException::class, 'Timed out');
-        expect(fn () => $fresh->next(0.05))->toThrow(RuntimeException::class, 'Timed out');
+        $sentinel = await(timeout($sentinelQuery->promise(), 1));
+        $sentinel->write($serializer->getReplyMessage([['test', [
+            ['10-4', ['topic', 'news', 'name', 'sentinel', 'data', 'null']],
+        ]]]));
+        expect($normal->next()['id'])->toBe('10-4')
+            ->and($fresh->next()['id'])->toBe('10-4');
     } finally {
         $log->close();
         $socket->close();

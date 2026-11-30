@@ -108,17 +108,20 @@ class RedisEventLog implements EventLog
      */
     protected bool $closed = false;
 
-    /** @var array<int, Deferred<Replay>> */
-    private array $pendingTail = [];
+    /** @var array<int, array{Deferred<Replay>, TimerInterface}> */
+    protected array $pendingTail = [];
 
-    /** @var array<int, Deferred<Replay>> */
-    private array $activeTail = [];
+    /** @var array<int, array{Deferred<Replay>, TimerInterface}> */
+    protected array $activeTail = [];
 
-    private int $nextTailMember = 0;
+    /** The next tail sample member identifier. */
+    protected int $nextTailMember = 0;
 
-    private bool $tailScheduled = false;
+    /** Whether a batch start is queued. */
+    protected bool $tailScheduled = false;
 
-    private bool $tailInFlight = false;
+    /** Whether a shared query is outstanding. */
+    protected bool $tailInFlight = false;
 
     /**
      * Create an event log with independent Redis connections for reading and replay.
@@ -181,17 +184,21 @@ class RedisEventLog implements EventLog
 
         $member = $this->nextTailMember++;
         $result = new Deferred(function (callable $resolve, callable $reject) use ($member): void {
-            unset($this->pendingTail[$member], $this->activeTail[$member]);
+            $this->removeTailMember($member, cancelTimer: true);
             $reject(new RuntimeException('The Redis tail sample was cancelled.'));
         });
-        $this->pendingTail[$member] = $result;
+        $timer = $this->loop->addTimer($this->queryTimeoutSeconds, function () use ($member, $result): void {
+            $this->removeTailMember($member, cancelTimer: false);
+            $result->reject(new TimeoutException($this->queryTimeoutSeconds, 'Timed out after '.$this->queryTimeoutSeconds.' seconds'));
+        });
+        $this->pendingTail[$member] = [$result, $timer];
         $this->scheduleTail();
 
         return $result->promise();
     }
 
     /** Collect same-turn admissions without reusing a sample already in flight. */
-    private function scheduleTail(): void
+    protected function scheduleTail(): void
     {
         if ($this->closed || $this->tailScheduled || $this->tailInFlight || $this->pendingTail === []) {
             return;
@@ -202,7 +209,7 @@ class RedisEventLog implements EventLog
     }
 
     /** Freeze membership before sending the query to Redis. */
-    private function queryTail(): void
+    protected function queryTail(): void
     {
         $this->tailScheduled = false;
         if ($this->closed || $this->pendingTail === []) {
@@ -219,11 +226,24 @@ class RedisEventLog implements EventLog
     }
 
     /** Settle each surviving member separately, then schedule later arrivals. */
-    private function settleTail(Replay|Throwable $outcome): void
+    protected function settleTail(Replay|Throwable $outcome): void
     {
-        while (($member = array_key_first($this->activeTail)) !== null) {
-            $result = $this->activeTail[$member];
-            unset($this->activeTail[$member]);
+        $this->settleTailMembers($this->activeTail, $outcome);
+        $this->tailInFlight = false;
+        $this->scheduleTail();
+    }
+
+    /** @param array<int, array{Deferred<Replay>, TimerInterface}> $members */
+    protected function settleTailMembers(array &$members, Replay|Throwable $outcome): void
+    {
+        foreach (array_keys($members) as $member) {
+            if (! isset($members[$member])) {
+                continue;
+            }
+
+            [$result, $timer] = $members[$member];
+            unset($members[$member]);
+            $this->loop->cancelTimer($timer);
 
             if ($outcome instanceof Throwable) {
                 $result->reject($outcome);
@@ -231,9 +251,17 @@ class RedisEventLog implements EventLog
                 $result->resolve($outcome);
             }
         }
+    }
 
-        $this->tailInFlight = false;
-        $this->scheduleTail();
+    /** Remove a member without affecting the Redis query or its peers. */
+    protected function removeTailMember(int $member, bool $cancelTimer): void
+    {
+        $entry = $this->pendingTail[$member] ?? $this->activeTail[$member] ?? null;
+        unset($this->pendingTail[$member], $this->activeTail[$member]);
+
+        if ($entry !== null && $cancelTimer) {
+            $this->loop->cancelTimer($entry[1]);
+        }
     }
 
     /**
@@ -432,11 +460,7 @@ class RedisEventLog implements EventLog
         $this->replay->close();
         $error = new RuntimeException('The Redis event log is closed.');
         $this->settleTail($error);
-        while (($member = array_key_first($this->pendingTail)) !== null) {
-            $result = $this->pendingTail[$member];
-            unset($this->pendingTail[$member]);
-            $result->reject($error);
-        }
+        $this->settleTailMembers($this->pendingTail, $error);
         $this->readiness?->reject(new RuntimeException('The Redis event log closed before it was ready.'));
         $this->readiness = null;
     }
