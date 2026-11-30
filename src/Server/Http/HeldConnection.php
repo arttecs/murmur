@@ -176,12 +176,6 @@ class HeldConnection extends Connection
      */
     protected ?EventId $lastWrittenId = null;
 
-    /** The sample that bounds late live entries for fresh topics. */
-    protected ?EventId $freshTail = null;
-
-    /** @var list<string> */
-    protected array $freshTopics = [];
-
     /**
      * Create a held connection with the subscriber's requested replay cursor.
      */
@@ -241,7 +235,7 @@ class HeldConnection extends Connection
      */
     public function sendEvent(Event $event, ?string $frame = null, ?Closure $marked = null): void
     {
-        if ($this->held === null && ($this->closed || $this->excludesPosition($event))) {
+        if ($this->held === null && ($this->closed || $this->hasWritten($event))) {
             return;
         }
 
@@ -299,7 +293,7 @@ class HeldConnection extends Connection
      *
      * @throws \JsonException
      */
-    public function release(?Replay $replay = null, array $fresh = [], bool $hasNonFreshTopics = true): void
+    public function release(?Replay $replay = null, array $fresh = []): void
     {
         if ($this->held === null) {
             return;
@@ -357,12 +351,7 @@ class HeldConnection extends Connection
         }
 
         $position = $replay?->livePosition;
-        if ($this->cursor === null && $hasNonFreshTopics && $position !== null && $tail !== null && $position->compare($tail) < 0) {
-            if ($fresh !== []) {
-                $this->freshTail = $tail;
-                $this->freshTopics = $fresh;
-            }
-
+        if ($this->cursor === null && $fresh === [] && $position !== null && $tail !== null && $position->compare($tail) < 0) {
             $tail = $position;
         }
 
@@ -402,15 +391,10 @@ class HeldConnection extends Connection
         }
     }
 
-    /**
-     * Check the delivered position and the sampled boundary for fresh topics.
-     */
-    protected function excludesPosition(Event $event): bool
+    /** Check whether the event has already been covered by the write cursor. */
+    protected function hasWritten(Event $event): bool
     {
-        return $event->id !== null && (
-            ($this->lastWrittenId !== null && $event->id->compare($this->lastWrittenId) <= 0)
-            || ($this->freshTail !== null && $event->id->compare($this->freshTail) <= 0 && in_array($event->topic, $this->freshTopics, true))
-        );
+        return $event->id !== null && $this->lastWrittenId !== null && $event->id->compare($this->lastWrittenId) <= 0;
     }
 
     /**
@@ -418,15 +402,11 @@ class HeldConnection extends Connection
      */
     protected function writeEvent(Event $event, string $frame, bool $replayed = false): void
     {
-        if ($this->closed || $this->excludesPosition($event)) {
+        if ($this->closed || $this->hasWritten($event)) {
             return;
         }
 
         $this->lastWrittenId = $event->id ?? $this->lastWrittenId;
-        if ($this->freshTail !== null && $this->lastWrittenId?->compare($this->freshTail) >= 0) {
-            $this->freshTail = null;
-            $this->freshTopics = [];
-        }
         if (isset($this->presenceCounts[$event->topic]) && in_array($event->name, ['murmur.presence.joined', 'murmur.presence.left'], true)) {
             $this->presenceCounts[$event->topic]++;
         }

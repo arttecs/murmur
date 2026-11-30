@@ -51,8 +51,15 @@ declare module 'node:net' {
     removeListener(event: 'error', listener: (error: Error) => void): void
   }
 
+  /** A TCP connection to the controlled Redis fixture. */
+  export interface Socket {
+    setEncoding(encoding: 'utf8'): Socket
+    on(event: 'data', listener: (chunk: string) => void): void
+    write(data: string): void
+  }
+
   /** Creates a TCP server for finding an available loopback port. */
-  export function createServer(): Server
+  export function createServer(listener?: (socket: Socket) => void): Server
 }
 
 /** The interfaces needed for the local token endpoint. */

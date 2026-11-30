@@ -42,9 +42,9 @@ it('samples presence at or after replay delivery starts', function (string $driv
         {
             use PausesPresenceReplay;
 
-            public function tailAfterAttach(): PromiseInterface
+            public function tailAfterAttach(bool $mixed = false): PromiseInterface
             {
-                return $this->pauseReplay(parent::tailAfterAttach(...));
+                return $this->pauseReplay(fn () => parent::tailAfterAttach($mixed));
             }
         };
         $append = fn (string $topic, string $name): string => await($client->xadd($stream, '*', 'topic', $topic, 'name', $name, 'data', '{}'));

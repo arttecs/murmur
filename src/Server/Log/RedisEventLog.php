@@ -24,6 +24,7 @@ use React\Promise\Deferred;
 use React\Promise\PromiseInterface;
 use React\Promise\Timer\TimeoutException;
 use RuntimeException;
+use SplPriorityQueue;
 use Throwable;
 
 use function React\Promise\reject;
@@ -114,6 +115,15 @@ class RedisEventLog implements EventLog
     /** @var array<int, Deferred<Replay>> */
     protected array $activeTail = [];
 
+    /** @var array<int, true> Mixed members whose marker must carry the sampled tail. */
+    protected array $mixedTail = [];
+
+    /** @var array<int, array{Deferred<Replay>, Replay}> */
+    protected array $waitingTail = [];
+
+    /** @var SplPriorityQueue<array{int, int}, int>|null */
+    protected ?SplPriorityQueue $waitingTailOrder = null;
+
     /** The next tail sample member identifier. */
     protected int $nextTailMember = 0;
 
@@ -185,7 +195,7 @@ class RedisEventLog implements EventLog
      *
      * @return PromiseInterface<Replay>
      */
-    public function tailAfterAttach(): PromiseInterface
+    public function tailAfterAttach(bool $mixed = false): PromiseInterface
     {
         if ($this->closed) {
             return reject(new RuntimeException('The Redis event log is closed.'));
@@ -198,6 +208,9 @@ class RedisEventLog implements EventLog
             $reject(new RuntimeException('The Redis tail sample was cancelled.'));
         });
         $this->pendingTail[$member] = $result;
+        if ($mixed) {
+            $this->mixedTail[$member] = true;
+        }
         $this->tailDeadlines[$member] = $deadline;
         $this->armTailDeadline();
         $this->scheduleTail();
@@ -264,6 +277,15 @@ class RedisEventLog implements EventLog
             }
 
             $result = $members[$member];
+            if (isset($this->mixedTail[$member]) && $outcome instanceof Replay && $outcome->tail !== null
+                && ($outcome->livePosition === null || $outcome->livePosition->compare($outcome->tail) < 0)) {
+                unset($members[$member], $this->mixedTail[$member]);
+                $this->waitingTail[$member] = [$result, $outcome];
+                ($this->waitingTailOrder ??= new SplPriorityQueue)->insert($member, [-$outcome->tail->ms, -$outcome->tail->seq]);
+
+                continue;
+            }
+
             $this->removeTailMember($member);
 
             if ($outcome instanceof Throwable) {
@@ -277,7 +299,11 @@ class RedisEventLog implements EventLog
     /** Remove a member without affecting the Redis query or its peers. */
     protected function removeTailMember(int $member): void
     {
-        unset($this->pendingTail[$member], $this->activeTail[$member], $this->tailDeadlines[$member]);
+        unset($this->pendingTail[$member], $this->activeTail[$member], $this->tailDeadlines[$member], $this->mixedTail[$member], $this->waitingTail[$member]);
+
+        if ($this->waitingTail === []) {
+            $this->waitingTailOrder = null;
+        }
 
         if ($this->tailDeadlines === []) {
             $this->tailDeadlineHead = $this->nextTailMember;
@@ -323,6 +349,12 @@ class RedisEventLog implements EventLog
         $this->tailDeadlineTimer = null;
         while (($deadline = $this->nextTailDeadline()) !== null && $deadline <= $this->tailClock()) {
             $member = $this->tailDeadlineHead;
+            if (isset($this->waitingTail[$member])) {
+                $this->releaseWaitingTail($member);
+
+                continue;
+            }
+
             $result = $this->activeTail[$member] ?? $this->pendingTail[$member];
             $this->removeTailMember($member);
             $result->reject(new TimeoutException($this->queryTimeoutSeconds, 'Timed out after '.$this->queryTimeoutSeconds.' seconds'));
@@ -330,6 +362,33 @@ class RedisEventLog implements EventLog
 
         $this->armTailDeadline();
         $this->scheduleTail();
+    }
+
+    /** Release a sampled member at its tail, including on the deadline fallback. */
+    protected function releaseWaitingTail(int $member): void
+    {
+        [$result, $sample] = $this->waitingTail[$member];
+        $this->removeTailMember($member);
+        $result->resolve($sample);
+    }
+
+    /** Wake ready members in sampled position order after live dispatch. */
+    protected function finishWaitingTail(bool $readerReset): void
+    {
+        $order = $this->waitingTailOrder;
+        $position = EventId::tryParse($this->cursor ?? '');
+        while ($order !== null && ! $order->isEmpty() && $order === $this->waitingTailOrder) {
+            $member = $order->top();
+            $waiting = $this->waitingTail[$member] ?? null;
+            if ($waiting !== null && ! $readerReset && ($position === null || $position->compare($waiting[1]->tail) < 0)) {
+                return;
+            }
+
+            $order->extract();
+            if ($waiting !== null) {
+                $this->releaseWaitingTail($member);
+            }
+        }
     }
 
     /**
@@ -529,6 +588,12 @@ class RedisEventLog implements EventLog
         $error = new RuntimeException('The Redis event log is closed.');
         $this->settleTail($error);
         $this->settleTailMembers($this->pendingTail, $error);
+        foreach ($this->waitingTail as $member => [$result]) {
+            if (isset($this->waitingTail[$member])) {
+                $this->removeTailMember($member);
+                $result->reject($error);
+            }
+        }
         $this->readiness?->reject(new RuntimeException('The Redis event log closed before it was ready.'));
         $this->readiness = null;
     }
@@ -579,7 +644,7 @@ class RedisEventLog implements EventLog
                     $this->notifyGapListeners();
                 }
 
-                $this->deliver($entries);
+                $this->deliver($entries, $gap);
             }, $this->retryRead(...));
         }, $this->retryRead(...));
     }
@@ -589,12 +654,13 @@ class RedisEventLog implements EventLog
      *
      * @param  list<array{string, list<string>}>  $entries
      */
-    protected function deliver(array $entries): void
+    protected function deliver(array $entries, bool $gap = false): void
     {
         if ($this->closed) {
             return;
         }
 
+        $readerReset = $gap || $this->readerDisconnected;
         $this->reportReaderRecovery();
 
         try {
@@ -619,6 +685,9 @@ class RedisEventLog implements EventLog
                 }
             }
         } finally {
+            if ($this->waitingTailOrder !== null) {
+                $this->finishWaitingTail($readerReset);
+            }
             $this->read();
         }
     }
@@ -674,6 +743,9 @@ class RedisEventLog implements EventLog
                     if ($gap && ! $this->readerGapReported) {
                         $this->readerGapReported = true;
                         $this->notifyGapListeners();
+                        if ($this->waitingTailOrder !== null) {
+                            $this->finishWaitingTail(readerReset: true);
+                        }
                     }
 
                     $this->read();

@@ -174,7 +174,9 @@ it('applies the cursor and fresh topics to events held before the tail is sample
         if ($tailFirst) {
             $sample->resolve(null);
             await(timeout($sampled->promise(), 1.0));
-            expect($r->attached()['id'])->toBe('10-1');
+            if (! $fresh) {
+                expect($r->attached()['id'])->toBe('10-1');
+            }
 
             if ($quiet) {
                 expect(fn () => $r->next(0.05))->toThrow(RuntimeException::class, 'Timed out');
@@ -199,7 +201,7 @@ it('applies the cursor and fresh topics to events held before the tail is sample
             expect($r->nextRaw())->toBe("id: 10-{$number}\nevent: raced-{$number}\ndata: {\"topic\":\"{$topic}\",\"data\":null}");
         }
 
-        if (! $tailFirst) {
+        if (! $tailFirst || $fresh) {
             expect($r->attached()['id'])->toBe('10-4');
         }
         expect(fn () => $r->next(0.05))->toThrow(RuntimeException::class, 'Timed out');
