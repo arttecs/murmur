@@ -52,7 +52,8 @@
         "pestphp/pest": "^4.0|^5.0",
         "orchestra/testbench": "^10.0|^11.0",
         "react/async": "^4.1",
-        "laravel/pint": "^1.32"
+        "laravel/pint": "^1.32",
+        "larastan/larastan": "^3.0"
     },
     "suggest": {
         "phpunit/phpunit": "Use the Murmur testing assertions and driver conformance test cases.",
@@ -85,7 +86,8 @@
     },
     "scripts": {
         "test": "pest",
-        "lint": "pint"
+        "lint": "pint",
+        "analyse": "phpstan analyse --no-progress"
     },
     "config": {
         "allow-plugins": {
