@@ -8,6 +8,7 @@ use Arttecs\Murmur\Server\Http\SseHandler;
 use Arttecs\Murmur\Server\Hub;
 use Arttecs\Murmur\Server\Log\RedisEventLog;
 use Arttecs\Murmur\Server\Metrics;
+use Arttecs\Murmur\Server\Replay;
 use Arttecs\Murmur\Server\ServerConfig;
 use Clue\React\Redis\Client;
 use React\EventLoop\LoopInterface;
@@ -222,6 +223,9 @@ function controllableRedisTailLog(LoopInterface $loop, array &$timers, array &$t
 
         public int $replyCancellations = 0;
 
+        /** Keep XREAD replies under the test's control. */
+        protected function read(): void {}
+
         protected function tailClock(): float
         {
             return $this->now;
@@ -390,3 +394,83 @@ it('holds only mixed Redis attachments and releases them on reader progress or t
         $log->close();
     }
 })->with(['reader', 'deadline', 'gap']);
+
+it('keeps a mixed attachment held across two clean recovery replies', function () {
+    $loop = $this->createMock(LoopInterface::class);
+    $timers = $ticks = [];
+    $log = controllableRedisTailLog($loop, $timers, $ticks);
+    (new ReflectionProperty($log, 'cursor'))->setValue($log, '1-0');
+    (new ReflectionProperty($log, 'readerDisconnected'))->setValue($log, true);
+    $deliver = new ReflectionMethod($log, 'deliver');
+    $stream = new ThroughStream;
+    $frames = [];
+    $stream->on('data', function (string $frame) use (&$frames): void {
+        $frames[] = $frame;
+    });
+    $connection = new HeldConnection($stream);
+    $hub = new Hub;
+    $hub->attach($connection, ['ordinary', 'fresh']);
+    $log->subscribe($hub->dispatch(...));
+
+    try {
+        $log->tailAfterAttach(mixed: true)->then(fn (Replay $sample) => $connection->release($sample, ['fresh']));
+        array_shift($ticks)();
+        $log->replies[0]->resolve([['2000-0']]);
+
+        $first = array_map(static fn (int $id): array => ["{$id}-0", []], range(2, 1001));
+        $deliver->invoke($log, $first);
+        expect($frames)->toBe([]);
+
+        $deliver->invoke($log, [
+            ['1500-0', ['topic', 'ordinary', 'name', 'updated', 'data', 'null']],
+            ['2000-0', ['topic', 'fresh', 'name', 'retained', 'data', 'null']],
+        ]);
+        expect($frames)->toBe([
+            "id: 1500-0\nevent: updated\ndata: {\"topic\":\"ordinary\",\"data\":null}\n\n",
+            "id: 2000-0\nevent: murmur.attached\ndata: {}\n\n",
+        ]);
+    } finally {
+        $log->close();
+    }
+});
+
+it('bounds canceled mixed tail entries while another waiter stays live', function () {
+    $loop = $this->createMock(LoopInterface::class);
+    $timers = $ticks = [];
+    $log = controllableRedisTailLog($loop, $timers, $ticks);
+    (new ReflectionProperty($log, 'cursor'))->setValue($log, '1-0');
+    $order = new ReflectionProperty($log, 'waitingTailOrder');
+    $position = null;
+
+    try {
+        $log->tailAfterAttach(mixed: true)->then(function (Replay $sample) use (&$position): void {
+            $position = (string) $sample->tail;
+        });
+        array_shift($ticks)();
+        $log->replies[0]->resolve([['2-0']]);
+
+        for ($batch = 1; $batch <= 3; $batch++) {
+            $canceled = [];
+            for ($index = 0; $index < 80; $index++) {
+                $request = $log->tailAfterAttach(mixed: true);
+                $request->catch(static fn () => null);
+                $canceled[] = $request;
+            }
+            array_shift($ticks)();
+            $log->replies[$batch]->resolve([['3-0']]);
+            foreach ($canceled as $request) {
+                $request->cancel();
+            }
+
+            expect($order->getValue($log)->count())->toBeLessThanOrEqual(65)
+                ->and($timers)->toHaveCount(1);
+        }
+
+        (new ReflectionMethod($log, 'deliver'))->invoke($log, [['2-0', []]]);
+        expect($position)->toBe('2-0')
+            ->and($order->getValue($log))->toBeNull()
+            ->and($timers)->toBe([]);
+    } finally {
+        $log->close();
+    }
+});
