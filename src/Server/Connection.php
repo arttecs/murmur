@@ -211,15 +211,31 @@ class Connection
         $this->closeReason ??= $reason;
         $this->metrics?->increment('murmur_connections_closed_total');
 
+        if ($this->stream instanceof DirectSseWriter) {
+            try {
+                $this->notifyCloseListeners();
+            } finally {
+                $this->stream->close();
+            }
+
+            return;
+        }
+
         try {
             $this->stream->close();
         } finally {
-            $listeners = $this->closeListeners;
-            $this->closeListeners = [];
+            $this->notifyCloseListeners();
+        }
+    }
 
-            foreach ($listeners as $listener) {
-                $this->notifyClose($listener);
-            }
+    /** Notify the current close listeners once, in registration order. */
+    private function notifyCloseListeners(): void
+    {
+        $listeners = $this->closeListeners;
+        $this->closeListeners = [];
+
+        foreach ($listeners as $listener) {
+            $this->notifyClose($listener);
         }
     }
 

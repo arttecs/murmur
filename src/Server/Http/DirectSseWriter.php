@@ -25,8 +25,6 @@ final class DirectSseWriter extends EventEmitter implements WritableStreamInterf
 
     private bool $closed = false;
 
-    private string $closeReason = 'client';
-
     /** @var resource */
     private $resource;
 
@@ -130,8 +128,11 @@ final class DirectSseWriter extends EventEmitter implements WritableStreamInterf
             return;
         }
 
-        $this->socketClosed();
-        $this->socket->close();
+        try {
+            $this->socketClosed();
+        } finally {
+            $this->socket->close();
+        }
     }
 
     /** Flush queued bytes and wake presence writers at their existing threshold. */
@@ -142,17 +143,7 @@ final class DirectSseWriter extends EventEmitter implements WritableStreamInterf
         }
 
         $before = $this->bufferedBytes();
-        $failed = false;
-        set_error_handler(static function () use (&$failed): void {
-            $failed = true;
-        });
-        try {
-            $sent = fwrite($this->resource, $this->pending);
-        } finally {
-            restore_error_handler();
-        }
-
-        $sent = $this->checkWrite($sent, $failed);
+        $sent = $this->writeToSocket($this->pending);
         if ($sent === null) {
             return;
         }
@@ -180,23 +171,42 @@ final class DirectSseWriter extends EventEmitter implements WritableStreamInterf
             return;
         }
 
-        $sent = $this->deferWrite ? 0 : $this->checkWrite(@fwrite($this->resource, $bytes));
+        $sent = $this->deferWrite ? 0 : $this->writeToSocket($bytes);
         if ($sent !== null && $sent < strlen($bytes)) {
             $this->pending = substr($bytes, $sent);
             $this->loop->addWriteStream($this->resource, $this->flush(...));
         }
     }
 
-    private function checkWrite(int|false $sent, bool $failed = false): ?int
+    /** Capture write warnings without forwarding them to the application error handler. */
+    private function writeToSocket(string $bytes): ?int
     {
-        if ($sent === false || ($sent === 0 && ($failed || feof($this->resource)))) {
-            $this->closeReason = 'error';
+        static $failed, $handler;
+        $failed = false;
+        $handler ??= static function () use (&$failed): void {
+            $failed = true;
+        };
+
+        set_error_handler($handler);
+        try {
+            $sent = fwrite($this->resource, $bytes);
+        } finally {
+            restore_error_handler();
+        }
+
+        return $sent ? $sent : $this->handleUnwritten($sent, $failed);
+    }
+
+    /** Distinguish a blocked socket from a peer that has disconnected. */
+    private function handleUnwritten(int|false $sent, bool $failed): ?int
+    {
+        if ($sent === false || $failed || feof($this->resource)) {
             $this->close();
 
             return null;
         }
 
-        return $sent;
+        return 0;
     }
 
     private function socketClosed(): void
@@ -211,7 +221,7 @@ final class DirectSseWriter extends EventEmitter implements WritableStreamInterf
             $this->pending = '';
         }
 
-        $this->emit('close', [$this->closeReason]);
+        $this->emit('close');
         $this->removeAllListeners();
     }
 }

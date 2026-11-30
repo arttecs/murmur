@@ -11,6 +11,7 @@ use React\Socket\Connection as TcpConnection;
 use React\Stream\ReadableStreamInterface;
 
 use function React\Async\await;
+use function React\Promise\resolve;
 
 it('keeps excluded connections on the React HTTP response path', function (string $kind) {
     $listener = stream_socket_server('tcp://127.0.0.1:0');
@@ -53,3 +54,47 @@ it('keeps excluded connections on the React HTTP response path', function (strin
         fclose($peer);
     }
 })->with(['unix', 'encrypted', 'decorator', 'version']);
+
+it('closes a direct subscription if finalizing its response fails before the head', function () {
+    allowErrorReport();
+    $listener = stream_socket_server('tcp://127.0.0.1:0');
+    $peer = stream_socket_client('tcp://'.stream_socket_get_name($listener, false));
+    $resource = stream_socket_accept($listener);
+    fclose($listener);
+    stream_set_blocking($peer, false);
+    $secret = str_repeat('x', 32);
+    $loop = new StreamSelectLoop;
+    $hub = new Hub;
+    $socket = new TcpConnection($resource, $loop);
+    $route = null;
+
+    $handler = new SseHandler(
+        new ServerConfig($secret),
+        new MemoryEventLog,
+        $hub,
+        $loop,
+        new JwtSubscriptionAuthorizer($secret),
+        static fn () => true,
+        finishResponse: static function ($response, string $currentRoute) use (&$route) {
+            if ($response->getStatusCode() === 200) {
+                $route = $currentRoute;
+                throw new RuntimeException('Unable to finalize the SSE response.');
+            }
+
+            return $response;
+        },
+    );
+
+    try {
+        $request = new ServerRequest('POST', '/sse', [], '{"topics":["news"]}');
+        expect(await(resolve($handler($request, $socket)))->getStatusCode())->toBe(500)
+            ->and($route)->toBe('POST /sse')
+            ->and($hub->connectionCount())->toBe(0)
+            ->and($socket->isWritable())->toBeFalse();
+        $loop->run();
+        expect(fread($peer, 65536))->toBe('')->and(feof($peer))->toBeTrue();
+    } finally {
+        $socket->close();
+        fclose($peer);
+    }
+});
