@@ -7,6 +7,7 @@ use React\EventLoop\LoopInterface;
 use React\EventLoop\StreamSelectLoop;
 use React\EventLoop\Timer\Timer;
 use React\Promise\Deferred;
+use React\Promise\PromiseInterface;
 use React\Promise\Timer\TimeoutException;
 
 it('shares tail queries only with members that joined before the query was sent', function () {
@@ -122,40 +123,99 @@ it('rejects every member of a failed or timed-out tail query', function (bool $t
     }
 })->with(['Redis error' => false, 'timeout' => true]);
 
-it('expires a queued member at its own deadline while the shared query is pending', function () {
+it('expires queued tail members in admission order with one timer despite an early wake-up', function () {
     $loop = $this->createMock(LoopInterface::class);
     $timers = $ticks = [];
     $loop->method('addTimer')->willReturnCallback(function ($interval, $callback) use (&$timers) {
-        return $timers[] = new Timer($interval, $callback);
+        $timer = new Timer($interval, $callback);
+        $timers[spl_object_id($timer)] = $timer;
+
+        return $timer;
+    });
+    $loop->method('cancelTimer')->willReturnCallback(function (Timer $timer) use (&$timers): void {
+        unset($timers[spl_object_id($timer)]);
     });
     $loop->method('futureTick')->willReturnCallback(function ($callback) use (&$ticks): void {
         $ticks[] = $callback;
     });
-    $client = $this->createMock(Client::class);
-    $reply = new Deferred;
-    $client->expects($this->once())->method('__call')->willReturn($reply->promise());
-    $log = new RedisEventLog('redis://127.0.0.1:6379', 'test', loop: $loop, queryTimeoutSeconds: 0.1);
-    (new ReflectionProperty($log, 'replay'))->setValue($log, $client);
+    $log = new class('redis://127.0.0.1:6379', 'test', loop: $loop, queryTimeoutSeconds: 1.0) extends RedisEventLog
+    {
+        public float $now = 0.0;
+
+        public array $replies = [];
+
+        protected function tailClock(): float
+        {
+            return $this->now;
+        }
+
+        protected function query(Client $client, string $command, string|int ...$arguments): PromiseInterface
+        {
+            $reply = new Deferred;
+            $this->replies[] = $reply;
+
+            return $reply->promise();
+        }
+    };
     $errors = [];
-    $watch = static function (string $member) use ($log, &$errors): void {
-        $log->tailAfterAttach()->catch(static function (Throwable $error) use ($member, &$errors): void {
+    $watch = static function (string $member) use ($log, &$errors): PromiseInterface {
+        return $log->tailAfterAttach()->catch(static function (Throwable $error) use ($member, &$errors): void {
             $errors[$member] = $error;
         });
+    };
+    $fire = static function (float $time, float $interval) use ($log, &$timers): void {
+        expect($timers)->toHaveCount(1);
+        $timer = array_pop($timers);
+        expect($timer->getInterval())->toBe($interval);
+        $log->now = $time;
+        ($timer->getCallback())();
     };
 
     try {
         $watch('active');
         array_shift($ticks)();
+        $log->now = 0.25;
+        $closed = $watch('closed');
+        $log->now = 0.5;
         $watch('queued');
-        expect($timers)->toHaveCount(3)
-            ->and($timers[2]->getInterval())->toBe(0.1);
-        ($timers[0]->getCallback())();
-        expect($errors)->not->toHaveKey('queued');
-        ($timers[2]->getCallback())();
+        $log->now = 0.75;
+        $watch('last');
+        $closed->cancel();
+
+        $fire(0.875, 1.0);
+        expect(array_keys($errors))->toBe(['closed']);
+        $fire(1.0, 0.125);
+        expect($errors['active'])->toBeInstanceOf(TimeoutException::class)
+            ->and($errors)->not->toHaveKey('queued');
+        $fire(1.5, 0.5);
         expect($errors['queued'])->toBeInstanceOf(TimeoutException::class)
+            ->and($errors)->not->toHaveKey('last');
+        $fire(1.75, 0.25);
+        expect($errors['last'])->toBeInstanceOf(TimeoutException::class)
+            ->and($timers)->toBe([])
             ->and($ticks)->toBe([]);
-        $reply->resolve([['10-0']]);
-        expect($ticks)->toBe([]);
+
+        $watch('settled');
+        expect($log->replies)->toHaveCount(1);
+        $log->replies[0]->resolve([['10-0']]);
+        array_shift($ticks)();
+        $log->replies[1]->resolve([['11-0']]);
+        expect($timers)->toBe([])
+            ->and($errors)->not->toHaveKey('settled');
+
+        $watch('early query timeout');
+        array_shift($ticks)();
+        $log->replies[2]->reject(new TimeoutException(1.0, 'Early query timer'));
+        expect($errors)->not->toHaveKey('early query timeout');
+        $fire(2.75, 1.0);
+        expect($errors['early query timeout'])->toBeInstanceOf(TimeoutException::class)
+            ->and($timers)->toBe([]);
+
+        $watch('shutdown');
+        expect($timers)->toHaveCount(1);
+        $log->close();
+        expect($timers)->toBe([])
+            ->and($errors['shutdown'])->toBeInstanceOf(RuntimeException::class);
     } finally {
         $log->close();
     }
