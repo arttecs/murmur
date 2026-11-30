@@ -108,14 +108,23 @@ class RedisEventLog implements EventLog
      */
     protected bool $closed = false;
 
-    /** @var array<int, array{Deferred<Replay>, TimerInterface}> */
+    /** @var array<int, Deferred<Replay>> */
     protected array $pendingTail = [];
 
-    /** @var array<int, array{Deferred<Replay>, TimerInterface}> */
+    /** @var array<int, Deferred<Replay>> */
     protected array $activeTail = [];
 
     /** The next tail sample member identifier. */
     protected int $nextTailMember = 0;
+
+    /** @var array<int, float> Monotonic deadlines in admission order. */
+    protected array $tailDeadlines = [];
+
+    /** The first member identifier to check for an outstanding deadline. */
+    protected int $tailDeadlineHead = 0;
+
+    /** The wake-up for the earliest outstanding tail deadline. */
+    protected ?TimerInterface $tailDeadlineTimer = null;
 
     /** Whether a batch start is queued. */
     protected bool $tailScheduled = false;
@@ -182,16 +191,15 @@ class RedisEventLog implements EventLog
             return reject(new RuntimeException('The Redis event log is closed.'));
         }
 
+        $deadline = $this->tailClock() + $this->queryTimeoutSeconds;
         $member = $this->nextTailMember++;
         $result = new Deferred(function (callable $resolve, callable $reject) use ($member): void {
-            $this->removeTailMember($member, cancelTimer: true);
+            $this->removeTailMember($member);
             $reject(new RuntimeException('The Redis tail sample was cancelled.'));
         });
-        $timer = $this->loop->addTimer($this->queryTimeoutSeconds, function () use ($member, $result): void {
-            $this->removeTailMember($member, cancelTimer: false);
-            $result->reject(new TimeoutException($this->queryTimeoutSeconds, 'Timed out after '.$this->queryTimeoutSeconds.' seconds'));
-        });
-        $this->pendingTail[$member] = [$result, $timer];
+        $this->pendingTail[$member] = $result;
+        $this->tailDeadlines[$member] = $deadline;
+        $this->armTailDeadline();
         $this->scheduleTail();
 
         return $result->promise();
@@ -200,7 +208,7 @@ class RedisEventLog implements EventLog
     /** Collect same-turn admissions without reusing a sample already in flight. */
     protected function scheduleTail(): void
     {
-        if ($this->closed || $this->tailScheduled || $this->tailInFlight || $this->pendingTail === []) {
+        if ($this->closed || $this->tailScheduled || $this->tailInFlight || $this->activeTail !== [] || $this->pendingTail === []) {
             return;
         }
 
@@ -233,7 +241,7 @@ class RedisEventLog implements EventLog
         $this->scheduleTail();
     }
 
-    /** @param array<int, array{Deferred<Replay>, TimerInterface}> $members */
+    /** @param array<int, Deferred<Replay>> $members */
     protected function settleTailMembers(array &$members, Replay|Throwable $outcome): void
     {
         foreach (array_keys($members) as $member) {
@@ -241,9 +249,12 @@ class RedisEventLog implements EventLog
                 continue;
             }
 
-            [$result, $timer] = $members[$member];
-            unset($members[$member]);
-            $this->loop->cancelTimer($timer);
+            if ($outcome instanceof TimeoutException && $this->tailDeadlines[$member] > $this->tailClock()) {
+                continue;
+            }
+
+            $result = $members[$member];
+            $this->removeTailMember($member);
 
             if ($outcome instanceof Throwable) {
                 $result->reject($outcome);
@@ -254,14 +265,61 @@ class RedisEventLog implements EventLog
     }
 
     /** Remove a member without affecting the Redis query or its peers. */
-    protected function removeTailMember(int $member, bool $cancelTimer): void
+    protected function removeTailMember(int $member): void
     {
-        $entry = $this->pendingTail[$member] ?? $this->activeTail[$member] ?? null;
-        unset($this->pendingTail[$member], $this->activeTail[$member]);
+        unset($this->pendingTail[$member], $this->activeTail[$member], $this->tailDeadlines[$member]);
 
-        if ($entry !== null && $cancelTimer) {
-            $this->loop->cancelTimer($entry[1]);
+        if ($this->tailDeadlines === []) {
+            $this->tailDeadlineHead = $this->nextTailMember;
+
+            if ($this->tailDeadlineTimer !== null) {
+                $this->loop->cancelTimer($this->tailDeadlineTimer);
+                $this->tailDeadlineTimer = null;
+            }
         }
+    }
+
+    /** Use a fresh monotonic time for both admission and deadline checks. */
+    protected function tailClock(): float
+    {
+        return hrtime(true) / 1_000_000_000;
+    }
+
+    /** Advance past departed members without revisiting their identifiers. */
+    protected function nextTailDeadline(): ?float
+    {
+        if ($this->tailDeadlines === []) {
+            return null;
+        }
+
+        while (! isset($this->tailDeadlines[$this->tailDeadlineHead])) {
+            $this->tailDeadlineHead++;
+        }
+
+        return $this->tailDeadlines[$this->tailDeadlineHead];
+    }
+
+    /** Wake once for the earliest deadline, even if a loop fires early. */
+    protected function armTailDeadline(): void
+    {
+        if ($this->tailDeadlineTimer === null && ($deadline = $this->nextTailDeadline()) !== null) {
+            $this->tailDeadlineTimer = $this->loop->addTimer(max(0.0, $deadline - $this->tailClock()), $this->expireTailDeadlines(...));
+        }
+    }
+
+    /** Expire only members whose admission budgets have elapsed. */
+    protected function expireTailDeadlines(): void
+    {
+        $this->tailDeadlineTimer = null;
+        while (($deadline = $this->nextTailDeadline()) !== null && $deadline <= $this->tailClock()) {
+            $member = $this->tailDeadlineHead;
+            $result = $this->activeTail[$member] ?? $this->pendingTail[$member];
+            $this->removeTailMember($member);
+            $result->reject(new TimeoutException($this->queryTimeoutSeconds, 'Timed out after '.$this->queryTimeoutSeconds.' seconds'));
+        }
+
+        $this->armTailDeadline();
+        $this->scheduleTail();
     }
 
     /**
