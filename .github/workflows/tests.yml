@@ -58,6 +58,7 @@ jobs:
           php-version: ${{ matrix.php }}
           extensions: redis${{ matrix.loop != 'stream_select' && format(', {0}', matrix.loop) || '' }}
           coverage: none
+      - run: composer validate --strict
       - if: matrix.loop != 'stream_select'
         run: php -r 'extension_loaded("${{ matrix.loop }}") || exit(1);'
       - run: composer update --with illuminate/support:^${{ matrix.laravel }} --no-interaction --no-progress
@@ -87,6 +88,8 @@ jobs:
           php-version: '8.3'
           extensions: pcntl
           coverage: none
+      - run: composer validate --strict
+        working-directory: .
       - run: composer install --no-interaction --no-progress
         working-directory: .
       - run: npm ci
