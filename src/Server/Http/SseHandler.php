@@ -284,10 +284,11 @@ class SseHandler
                 $expiry->schedule($expiresAt);
             }
 
-            $replayTopics = $cursor === null ? [] : array_values(array_diff($topics, $fresh));
-            $snapshot = $this->replay($connection, $cursor, $replayTopics);
+            $nonFresh = $fresh === [] ? $topics : array_diff($topics, $fresh);
+            $snapshot = $this->replay($connection, $cursor, $cursor === null ? [] : array_values($nonFresh));
+            $hasNonFreshTopics = $nonFresh !== [];
 
-            $this->loop->futureTick(function () use ($connection, $snapshot, $endStream, $fresh, $control): void {
+            $this->loop->futureTick(function () use ($connection, $snapshot, $endStream, $fresh, $control, $hasNonFreshTopics): void {
                 if ($connection->isClosed()) {
                     return;
                 }
@@ -304,14 +305,14 @@ class SseHandler
                     return;
                 }
 
-                $snapshot->then(function (?Replay $replay) use ($connection, $endStream, $fresh): void {
+                $snapshot->then(function (?Replay $replay) use ($connection, $endStream, $fresh, $hasNonFreshTopics): void {
                     if ($replay === null) {
                         $endStream('error');
 
                         return;
                     }
 
-                    $connection->release($replay, $fresh);
+                    $connection->release($replay, $fresh, $hasNonFreshTopics);
                 })->catch(function (Throwable $error) use ($endStream): void {
                     $this->reportReplayFailure($error);
                     $endStream('error');
