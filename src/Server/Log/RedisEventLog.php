@@ -229,7 +229,12 @@ class RedisEventLog implements EventLog
         $this->pendingTail = [];
 
         resolve(null)->then(fn () => $this->query($this->replay, 'xrevrange', $this->streamKey, '+', '-', 'COUNT', 1))
-            ->then(static fn (array $newest): Replay => new Replay(false, [], EventId::tryParse($newest[0][0] ?? '')))
+            ->then(fn (array $newest): Replay => new Replay(
+                false,
+                [],
+                EventId::tryParse($newest[0][0] ?? ''),
+                EventId::tryParse($this->cursor ?? ''),
+            ))
             ->then($this->settleTail(...), $this->settleTail(...));
     }
 

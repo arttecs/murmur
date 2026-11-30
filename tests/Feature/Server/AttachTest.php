@@ -5,6 +5,7 @@ use Arttecs\Murmur\Server\EventId;
 use Arttecs\Murmur\Server\EventIdGenerator;
 use Arttecs\Murmur\Server\Log\MemoryEventLog;
 use Arttecs\Murmur\Server\Log\RedisEventLog;
+use Arttecs\Murmur\Server\Replay;
 use Arttecs\Murmur\Tests\Support\ServerHarness;
 use Arttecs\Murmur\Tests\Support\SseReader;
 use Clue\Redis\Protocol\Factory as ProtocolFactory;
@@ -87,8 +88,9 @@ it('writes the literal handshake and replay before live delivery', function (str
     }
 })->with(['memory', 'redis'], [false, true], [false, true], ['empty', 'within limit', 'over limit']);
 
-it('applies the cursor and fresh topics to events held before the tail is sampled', function (string $driver, bool $cursor, bool $fresh) {
+it('applies the cursor and fresh topics to events held before the tail is sampled', function (string $driver, bool $cursor, bool $fresh, bool $tailFirst = false, bool $quiet = false) {
     $sample = new Deferred;
+    $sampled = new Deferred;
     $read = new Deferred;
     $socket = $driver === 'redis' ? new SocketServer('127.0.0.1:0') : null;
     $topics = ['old', 'new', 'old'];
@@ -108,7 +110,19 @@ it('applies the cursor and fresh topics to events held before the tail is sample
             }
         };
     } else {
-        $log = new RedisEventLog(str_replace('tcp://', 'redis://', $socket->getAddress()), 'test');
+        $log = new class(str_replace('tcp://', 'redis://', $socket->getAddress()), $sampled) extends RedisEventLog
+        {
+            public function __construct(string $url, protected Deferred $sampled)
+            {
+                parent::__construct($url, 'test');
+            }
+
+            protected function settleTail(Replay|Throwable $outcome): void
+            {
+                parent::settleTail($outcome);
+                $this->sampled->resolve(null);
+            }
+        };
         $factory = new ProtocolFactory;
         $serializer = $factory->createSerializer();
         $entries = [];
@@ -120,19 +134,19 @@ it('applies the cursor and fresh topics to events held before the tail is sample
 
         $history = ['10-1', ['topic', 'old', 'name', 'history', 'data', 'null']];
         $starting = true;
-        $socket->on('connection', function (ConnectionInterface $client) use ($factory, $serializer, $history, $entries, $sample, $read, &$starting): void {
+        $socket->on('connection', function (ConnectionInterface $client) use ($factory, $serializer, $history, $entries, $sample, $read, $quiet, &$starting): void {
             $parser = $factory->createRequestParser();
             $reader = $starting;
             $starting = false;
 
-            $client->on('data', function (string $data) use ($parser, $client, $serializer, $history, $entries, $sample, $read, $reader): void {
+            $client->on('data', function (string $data) use ($parser, $client, $serializer, $history, $entries, $sample, $read, $quiet, $reader): void {
                 foreach ($parser->pushIncoming($data) as $message) {
                     $arguments = $message->getValueNative();
 
                     match (strtoupper($arguments[0])) {
                         'XREVRANGE' => $reader
                             ? $client->write($serializer->getReplyMessage([$history]))
-                            : $sample->promise()->then(fn () => $client->write($serializer->getReplyMessage([$entries[2]]))),
+                            : $sample->promise()->then(fn () => $client->write($serializer->getReplyMessage([$quiet ? $history : $entries[2]]))),
                         'XREAD' => $arguments[7] === '10-1'
                             ? $read->promise()->then(fn () => $client->write($serializer->getReplyMessage([['test', $entries]])))
                             : null,
@@ -157,6 +171,18 @@ it('applies the cursor and fresh topics to events held before the tail is sample
         $r = SseReader::open($h->url($path), $cursor ? ['Last-Event-ID' => '10-1'] : []);
         expect($r->start(replaying: true)['retry'])->toBe('3000');
 
+        if ($tailFirst) {
+            $sample->resolve(null);
+            await(timeout($sampled->promise(), 1.0));
+            expect($r->attached()['id'])->toBe('10-1');
+
+            if ($quiet) {
+                expect(fn () => $r->next(0.05))->toThrow(RuntimeException::class, 'Timed out');
+
+                return;
+            }
+        }
+
         if ($socket === null) {
             foreach ($topics as $index => $topic) {
                 $log->append(new Event($topic, 'raced-'.($index + 2)));
@@ -173,13 +199,27 @@ it('applies the cursor and fresh topics to events held before the tail is sample
             expect($r->nextRaw())->toBe("id: 10-{$number}\nevent: raced-{$number}\ndata: {\"topic\":\"{$topic}\",\"data\":null}");
         }
 
-        expect($r->attached()['id'])->toBe('10-4');
+        if (! $tailFirst) {
+            expect($r->attached()['id'])->toBe('10-4');
+        }
         expect(fn () => $r->next(0.05))->toThrow(RuntimeException::class, 'Timed out');
     } finally {
         $log->close();
         $socket?->close();
     }
-})->with(['memory', 'redis'], [false, true], [false, true]);
+})->with([
+    'memory without cursor' => ['memory', false, false],
+    'memory without cursor and with fresh topic' => ['memory', false, true],
+    'memory with cursor' => ['memory', true, false],
+    'memory with cursor and fresh topic' => ['memory', true, true],
+    'redis without cursor' => ['redis', false, false],
+    'redis without cursor and with fresh topic' => ['redis', false, true],
+    'redis with cursor' => ['redis', true, false],
+    'redis with cursor and fresh topic' => ['redis', true, true],
+    'redis tail reply before live dispatch' => ['redis', false, false, true],
+    'redis tail reply before live dispatch with fresh topic' => ['redis', false, true, true],
+    'redis quiet log' => ['redis', false, false, true, true],
+]);
 
 it('resumes a newly joined topic from the acknowledged join after disconnecting', function (string $driver) {
     [$log, $publish] = attachTestLog($driver);
@@ -352,7 +392,7 @@ it('marks a live tab exclusion held during an HTTP replay', function () {
         ->and($reader->nextRaw())->toBe("id: {$live}\nevent: live\ndata: {\"topic\":\"news\",\"data\":null,\"except_tab\":\"{$tab}\"}");
 });
 
-it('uses a newer shared marker for late Redis joins in either live reply order', function (bool $liveFirst) {
+it('delivers late Redis joins from a shared tail sample in either live reply order', function (bool $liveFirst) {
     $socket = new SocketServer('127.0.0.1:0');
     $log = new RedisEventLog(str_replace('tcp://', 'redis://', $socket->getAddress()), 'test');
     $factory = new ProtocolFactory;
@@ -424,11 +464,12 @@ it('uses a newer shared marker for late Redis joins in either live reply order',
             expect($normal->next()['event'])->toBe('before');
         }
 
-        expect($normal->attached()['id'])->toBe('10-1')
+        expect($normal->attached()['id'])->toBe($liveFirst ? '10-1' : '10-0')
             ->and($fresh->attached()['id'])->toBe('10-1');
 
         if (! $liveFirst) {
             $read->write($serializer->getReplyMessage([['test', $entries]]));
+            expect($normal->next())->toMatchArray(['id' => '10-1', 'event' => 'before']);
         }
 
         expect($normal->next()['id'])->toBe('10-3')

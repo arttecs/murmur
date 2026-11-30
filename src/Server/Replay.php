@@ -12,5 +12,10 @@ class Replay
      *
      * @param  list<Event>  $events
      */
-    public function __construct(public readonly bool $gap, public readonly array $events, public readonly ?EventId $tail) {}
+    public function __construct(
+        public readonly bool $gap,
+        public readonly array $events,
+        public readonly ?EventId $tail,
+        public readonly ?EventId $livePosition = null,
+    ) {}
 }
