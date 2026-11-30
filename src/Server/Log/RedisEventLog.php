@@ -241,7 +241,12 @@ class RedisEventLog implements EventLog
         $this->scheduleTail();
     }
 
-    /** @param array<int, Deferred<Replay>> $members */
+    /**
+     * Honour a successful reply processed before the deadline callback, even
+     * when the clock has passed a member's deadline.
+     *
+     * @param  array<int, Deferred<Replay>>  $members
+     */
     protected function settleTailMembers(array &$members, Replay|Throwable $outcome): void
     {
         foreach (array_keys($members) as $member) {

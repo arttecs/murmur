@@ -1,7 +1,14 @@
 <?php
 
+use Arttecs\Murmur\Server\Auth\JwtSubscriptionAuthorizer;
+use Arttecs\Murmur\Server\ErrorReporter;
 use Arttecs\Murmur\Server\EventId;
+use Arttecs\Murmur\Server\Http\HeldConnection;
+use Arttecs\Murmur\Server\Http\SseHandler;
+use Arttecs\Murmur\Server\Hub;
 use Arttecs\Murmur\Server\Log\RedisEventLog;
+use Arttecs\Murmur\Server\Metrics;
+use Arttecs\Murmur\Server\ServerConfig;
 use Clue\React\Redis\Client;
 use React\EventLoop\LoopInterface;
 use React\EventLoop\StreamSelectLoop;
@@ -9,6 +16,7 @@ use React\EventLoop\Timer\Timer;
 use React\Promise\Deferred;
 use React\Promise\PromiseInterface;
 use React\Promise\Timer\TimeoutException;
+use React\Stream\ThroughStream;
 
 it('shares tail queries only with members that joined before the query was sent', function () {
     $loop = new StreamSelectLoop;
@@ -126,37 +134,7 @@ it('rejects every member of a failed or timed-out tail query', function (bool $t
 it('expires queued tail members in admission order with one timer despite an early wake-up', function () {
     $loop = $this->createMock(LoopInterface::class);
     $timers = $ticks = [];
-    $loop->method('addTimer')->willReturnCallback(function ($interval, $callback) use (&$timers) {
-        $timer = new Timer($interval, $callback);
-        $timers[spl_object_id($timer)] = $timer;
-
-        return $timer;
-    });
-    $loop->method('cancelTimer')->willReturnCallback(function (Timer $timer) use (&$timers): void {
-        unset($timers[spl_object_id($timer)]);
-    });
-    $loop->method('futureTick')->willReturnCallback(function ($callback) use (&$ticks): void {
-        $ticks[] = $callback;
-    });
-    $log = new class('redis://127.0.0.1:6379', 'test', loop: $loop, queryTimeoutSeconds: 1.0) extends RedisEventLog
-    {
-        public float $now = 0.0;
-
-        public array $replies = [];
-
-        protected function tailClock(): float
-        {
-            return $this->now;
-        }
-
-        protected function query(Client $client, string $command, string|int ...$arguments): PromiseInterface
-        {
-            $reply = new Deferred;
-            $this->replies[] = $reply;
-
-            return $reply->promise();
-        }
-    };
+    $log = controllableRedisTailLog($loop, $timers, $ticks);
     $errors = [];
     $watch = static function (string $member) use ($log, &$errors): PromiseInterface {
         return $log->tailAfterAttach()->catch(static function (Throwable $error) use ($member, &$errors): void {
@@ -216,6 +194,148 @@ it('expires queued tail members in admission order with one timer despite an ear
         $log->close();
         expect($timers)->toBe([])
             ->and($errors['shutdown'])->toBeInstanceOf(RuntimeException::class);
+    } finally {
+        $log->close();
+    }
+});
+
+function controllableRedisTailLog(LoopInterface $loop, array &$timers, array &$ticks): RedisEventLog
+{
+    $loop->method('addTimer')->willReturnCallback(function ($interval, $callback) use (&$timers) {
+        $timer = new Timer($interval, $callback);
+        $timers[spl_object_id($timer)] = $timer;
+
+        return $timer;
+    });
+    $loop->method('cancelTimer')->willReturnCallback(function (Timer $timer) use (&$timers): void {
+        unset($timers[spl_object_id($timer)]);
+    });
+    $loop->method('futureTick')->willReturnCallback(function ($callback) use (&$ticks): void {
+        $ticks[] = $callback;
+    });
+
+    return new class('redis://127.0.0.1:6379', 'test', loop: $loop, queryTimeoutSeconds: 1.0) extends RedisEventLog
+    {
+        public float $now = 0.0;
+
+        public array $replies = [];
+
+        public int $replyCancellations = 0;
+
+        protected function tailClock(): float
+        {
+            return $this->now;
+        }
+
+        protected function query(Client $client, string $command, string|int ...$arguments): PromiseInterface
+        {
+            $reply = new Deferred(function (): void {
+                $this->replyCancellations++;
+            });
+            $this->replies[] = $reply;
+
+            return $reply->promise();
+        }
+    };
+}
+
+it('uses the first callback to decide whether an overdue Redis tail member attaches', function (bool $timerFirst) {
+    $loop = $this->createMock(LoopInterface::class);
+    $timers = $ticks = [];
+    $log = controllableRedisTailLog($loop, $timers, $ticks);
+    $metrics = new Metrics;
+    $reports = 0;
+    $countReport = static function () use (&$reports): void {
+        $reports++;
+    };
+    $secret = str_repeat('x', 32);
+    $handler = new SseHandler(
+        new ServerConfig($secret),
+        $log,
+        new Hub,
+        $loop,
+        new JwtSubscriptionAuthorizer($secret),
+        static fn () => true,
+        $metrics,
+    );
+    $replay = new ReflectionMethod($handler, 'replay');
+    $frames = [];
+    $join = static function (string $name) use ($handler, $replay, $loop, &$frames): void {
+        $stream = new ThroughStream;
+        $stream->on('data', static function (string $frame) use (&$frames, $name): void {
+            $frames[$name][] = $frame;
+        });
+        $connection = new HeldConnection($stream, loop: $loop);
+        $replay->invoke($handler, $connection, null, ['news'])->then(static function ($snapshot) use ($connection): void {
+            if ($snapshot !== null) {
+                $connection->release($snapshot);
+            }
+        });
+    };
+
+    ErrorReporter::countUsing($countReport);
+    try {
+        $join('first');
+        $log->now = 0.5;
+        $join('sibling');
+        array_shift($ticks)();
+        $log->now = 1.25;
+
+        if ($timerFirst) {
+            $timer = array_pop($timers);
+            ($timer->getCallback())();
+        }
+
+        expect($log->replyCancellations)->toBe(0);
+        $log->replies[0]->resolve([['10-1']]);
+        expect(implode('', $frames['sibling']))->toContain('id: 10-1
+event: murmur.attached
+')
+            ->and($metrics->value('murmur_replay_failures_total'))->toBe($timerFirst ? 1 : 0)
+            ->and($reports)->toBe($timerFirst ? 1 : 0)
+            ->and($timers)->toBe([]);
+
+        if ($timerFirst) {
+            expect($frames)->not->toHaveKey('first');
+        } else {
+            expect(implode('', $frames['first']))->toContain('id: 10-1
+event: murmur.attached
+');
+        }
+    } finally {
+        ErrorReporter::forget($countReport, null);
+        $log->close();
+    }
+})->with(['reply callback first' => false, 'timer callback first' => true]);
+
+it('does not invoke a removed deferred again while settling its batch', function () {
+    $loop = $this->createMock(LoopInterface::class);
+    $timers = $ticks = [];
+    $log = controllableRedisTailLog($loop, $timers, $ticks);
+    $sibling = null;
+    $calls = [];
+    try {
+        $log->tailAfterAttach()->then(static function () use (&$sibling): void {
+            $sibling->cancel();
+        });
+        $sibling = $log->tailAfterAttach();
+        $sibling->catch(static function (Throwable $error) use (&$calls): void {
+            $calls[] = $error->getMessage();
+        });
+
+        $deferred = (new ReflectionProperty($log, 'pendingTail'))->getValue($log)[1];
+        foreach (['resolveCallback', 'rejectCallback'] as $name) {
+            $property = new ReflectionProperty($deferred, $name);
+            $callback = $property->getValue($deferred);
+            $property->setValue($deferred, static function ($outcome) use ($callback, $name, &$calls): void {
+                $calls[] = $name;
+                $callback($outcome);
+            });
+        }
+
+        array_shift($ticks)();
+        $log->replies[0]->resolve([['10-1']]);
+        expect($calls)->toBe(['The Redis tail sample was cancelled.']);
     } finally {
         $log->close();
     }
