@@ -67,7 +67,11 @@ class WorkerPresenceStore implements PresenceStore
             });
     }
 
-    /** Release an owned entry through the supervisor. */
+    /**
+     * Release an owned entry through the supervisor.
+     *
+     * A retry reply replaces an acknowledgement that a replica reset overtook, so the leave was applied.
+     */
     public function leave(string $topic, string $entry): PromiseInterface
     {
         $key = $topic."\0".$entry;
@@ -77,7 +81,7 @@ class WorkerPresenceStore implements PresenceStore
 
         return $this->bus->presence(['type' => 'presence_leave', 'topic' => $topic, 'entry' => $entry])
             ->then(function (array|false|null $reply) use ($key): void {
-                if (($reply['status'] ?? null) !== 'left') {
+                if (! in_array($reply['status'] ?? null, ['left', 'retry'], true)) {
                     throw new RuntimeException('The Murmur supervisor did not acknowledge the presence leave.');
                 }
                 unset($this->owned[$key]);
