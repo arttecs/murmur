@@ -88,7 +88,7 @@ class SseHandler
             $response = new Deferred($releaseResponse);
         }
 
-        $work = $this->process($request, $client, $headers, $direct);
+        $work = $this->process($request, $client, $headers, $direct, $route);
         if ($work instanceof ResponseInterface) {
             return $finish($work);
         }
@@ -127,26 +127,26 @@ class SseHandler
      * @param  array<string, string>  $headers
      * @return ResponseInterface|PromiseInterface<ResponseInterface|null>
      */
-    private function process(ServerRequestInterface $request, ConnectionInterface $client, array $headers, ?string $direct): ResponseInterface|PromiseInterface
+    private function process(ServerRequestInterface $request, ConnectionInterface $client, array $headers, ?string $direct, string $route): ResponseInterface|PromiseInterface
     {
         if ($request->getMethod() === 'GET') {
             $subscription = SubscriptionRequest::fromQuery($request, $this->config);
 
-            return $subscription === null ? new Response(400, $headers) : $this->open($subscription, $client, $headers, $direct);
+            return $subscription === null ? new Response(400, $headers) : $this->open($subscription, $client, $headers, $direct, $route);
         }
 
         if (! ($this->accepting)()) {
             return new Response(503, $headers);
         }
 
-        return RequestBody::then($request, $this->config->maxSubscriptionBytes, function (string|false|null $body) use ($request, $client, $headers, $direct): ResponseInterface|PromiseInterface {
+        return RequestBody::then($request, $this->config->maxSubscriptionBytes, function (string|false|null $body) use ($request, $client, $headers, $direct, $route): ResponseInterface|PromiseInterface {
             if ($body === false) {
                 return new Response(413, $headers + ['Connection' => 'close']);
             }
 
             $subscription = $body === null ? null : SubscriptionRequest::fromBody($body, $request, $this->config);
 
-            return $subscription === null ? new Response(400, $headers) : $this->open($subscription, $client, $headers, $direct);
+            return $subscription === null ? new Response(400, $headers) : $this->open($subscription, $client, $headers, $direct, $route);
         });
     }
 
@@ -181,7 +181,7 @@ class SseHandler
      * @param  array<string, string>  $headers
      * @return PromiseInterface<ResponseInterface>
      */
-    protected function open(SubscriptionRequest $subscription, ConnectionInterface $client, array $headers, ?string $direct): PromiseInterface
+    protected function open(SubscriptionRequest $subscription, ConnectionInterface $client, array $headers, ?string $direct, string $route): PromiseInterface
     {
         $topics = $subscription->topics;
         $tokens = $subscription->tokens;
@@ -199,7 +199,7 @@ class SseHandler
         });
         $authorization->then($decision->resolve(...), $decision->reject(...));
 
-        return $decision->promise()->then(function (?array $grants) use ($client, $headers, $topics, $subscription, $direct): ?ResponseInterface {
+        return $decision->promise()->then(function (?array $grants) use ($client, $headers, $topics, $subscription, $direct, $route): ?ResponseInterface {
             if ($grants === null || ! $client->isWritable() || ! ($this->accepting)()) {
                 return new Response(503, $headers);
             }
@@ -220,7 +220,7 @@ class SseHandler
                 return new Response(503, $headers);
             }
 
-            return $this->subscribe($client, $headers, $topics, $subscription->fresh, $subscription->connectionId, $subscription->cursor, $expiresAt, $grants, $members, $direct);
+            return $this->subscribe($client, $headers, $topics, $subscription->fresh, $subscription->connectionId, $subscription->cursor, $expiresAt, $grants, $members, $direct, $route);
         })->catch(function (Throwable $error) use ($headers): ResponseInterface {
             if ($error instanceof InvalidToken) {
                 return new Response(401, $headers);
@@ -250,6 +250,7 @@ class SseHandler
         array $grants,
         array $members,
         ?string $direct,
+        string $route,
     ): ?ResponseInterface {
         if ($cursor !== null) {
             $this->metrics?->increment('murmur_replays_total');
@@ -259,76 +260,88 @@ class SseHandler
             ? new ThroughStream
             : new DirectSseWriter($client, $this->loop, $direct === '1.1', $this->config->maxBufferBytes);
 
-        $connection = new HeldConnection($stream, $this->config->maxBufferBytes, $cursor, $this->metrics, $id, $this->loop);
+        try {
+            $connection = new HeldConnection($stream, $this->config->maxBufferBytes, $cursor, $this->metrics, $id, $this->loop);
 
-        $this->hub->attach($connection, $topics, $members);
-        if ($direct === null) {
-            $connection->onClose(static function () use ($client): void {
-                if ($client->isWritable()) {
-                    $client->close();
-                }
-            });
-        }
-
-        $endStream = fn (string $reason) => $this->endStream($connection, $client, $reason);
-
-        $expire = fn () => $this->endStream($connection, $client, 'expired');
-        $control = $this->registry?->register($connection, $topics, $grants, $expire);
-
-        if ($this->registry === null && $expiresAt !== null) {
-            $expiry = new SubscriptionExpiry($this->loop, $expire);
-            $connection->onClose(fn () => $expiry->schedule(null));
-            $expiry->schedule($expiresAt);
-        }
-
-        $replayTopics = $cursor === null ? [] : array_values(array_diff($topics, $fresh));
-        $snapshot = $this->replay($connection, $cursor, $replayTopics);
-
-        $this->loop->futureTick(function () use ($connection, $snapshot, $endStream, $fresh, $control): void {
-            if ($connection->isClosed()) {
-                return;
+            $this->hub->attach($connection, $topics, $members);
+            if ($direct === null) {
+                $connection->onClose(static function () use ($client): void {
+                    if ($client->isWritable()) {
+                        $client->close();
+                    }
+                });
             }
 
-            $connection->sendImmediately(Frame::retry($this->config->retryMs));
+            $endStream = fn (string $reason) => $this->endStream($connection, $client, $reason);
 
-            if ($connection->isClosed()) {
-                return;
+            $expire = fn () => $this->endStream($connection, $client, 'expired');
+            $control = $this->registry?->register($connection, $topics, $grants, $expire);
+
+            if ($this->registry === null && $expiresAt !== null) {
+                $expiry = new SubscriptionExpiry($this->loop, $expire);
+                $connection->onClose(fn () => $expiry->schedule(null));
+                $expiry->schedule($expiresAt);
             }
 
-            $connection->sendImmediately(Frame::connected($connection->id, $this->config->heartbeatSeconds, $control, $this->hub->supportsPresence(), $this->config->clientEvents));
+            $replayTopics = $cursor === null ? [] : array_values(array_diff($topics, $fresh));
+            $snapshot = $this->replay($connection, $cursor, $replayTopics);
 
-            if ($connection->isClosed()) {
-                return;
-            }
-
-            $snapshot->then(function (?Replay $replay) use ($connection, $endStream, $fresh): void {
-                if ($replay === null) {
-                    $endStream('error');
-
+            $this->loop->futureTick(function () use ($connection, $snapshot, $endStream, $fresh, $control): void {
+                if ($connection->isClosed()) {
                     return;
                 }
 
-                $connection->release($replay, $fresh);
-            })->catch(function (Throwable $error) use ($endStream): void {
-                $this->reportReplayFailure($error);
-                $endStream('error');
+                $connection->sendImmediately(Frame::retry($this->config->retryMs));
+
+                if ($connection->isClosed()) {
+                    return;
+                }
+
+                $connection->sendImmediately(Frame::connected($connection->id, $this->config->heartbeatSeconds, $control, $this->hub->supportsPresence(), $this->config->clientEvents));
+
+                if ($connection->isClosed()) {
+                    return;
+                }
+
+                $snapshot->then(function (?Replay $replay) use ($connection, $endStream, $fresh): void {
+                    if ($replay === null) {
+                        $endStream('error');
+
+                        return;
+                    }
+
+                    $connection->release($replay, $fresh);
+                })->catch(function (Throwable $error) use ($endStream): void {
+                    $this->reportReplayFailure($error);
+                    $endStream('error');
+                });
             });
-        });
 
-        $response = new Response(200, $headers + [
-            'Content-Type' => 'text/event-stream',
-            'Cache-Control' => 'no-cache',
-            'X-Accel-Buffering' => 'no',
-            'Connection' => 'close',
-        ], $direct === null ? $stream : '');
+            $response = new Response(200, $headers + [
+                'Content-Type' => 'text/event-stream',
+                'Cache-Control' => 'no-cache',
+                'X-Accel-Buffering' => 'no',
+                'Connection' => 'close',
+            ], $direct === null ? $stream : '');
 
-        if ($stream instanceof DirectSseWriter) {
-            $stream->start($this->finish($response, 'GET /sse', $client));
+            if ($stream instanceof DirectSseWriter) {
+                $stream->start($this->finish($response, $route, $client));
 
-            return null;
+                return null;
+            }
+
+            return $response;
+        } catch (Throwable $error) {
+            if ($stream instanceof DirectSseWriter) {
+                if (isset($connection)) {
+                    $connection->close('error');
+                } else {
+                    $stream->close();
+                }
+            }
+
+            throw $error;
         }
-
-        return $response;
     }
 
     /**
