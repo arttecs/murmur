@@ -351,7 +351,7 @@ class SseHandler
      * @param  list<string>  $topics
      * @return PromiseInterface<Replay|null>
      */
-    protected function replay(HeldConnection $connection, ?EventId $cursor, array $topics, bool $mixed): PromiseInterface
+    protected function replay(HeldConnection $connection, ?EventId $cursor, array $topics, bool $mixed = false): PromiseInterface
     {
         $snapshot = $cursor === null && $this->log instanceof RedisEventLog
             ? $this->log->tailAfterAttach($mixed)
