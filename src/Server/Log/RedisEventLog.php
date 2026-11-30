@@ -108,6 +108,18 @@ class RedisEventLog implements EventLog
      */
     protected bool $closed = false;
 
+    /** @var array<int, Deferred<Replay>> */
+    private array $pendingTail = [];
+
+    /** @var array<int, Deferred<Replay>> */
+    private array $activeTail = [];
+
+    private int $nextTailMember = 0;
+
+    private bool $tailScheduled = false;
+
+    private bool $tailInFlight = false;
+
     /**
      * Create an event log with independent Redis connections for reading and replay.
      *
@@ -154,6 +166,74 @@ class RedisEventLog implements EventLog
         PresenceFrames::validateRedisPayload($this->maxPayloadBytes, $maxMemberBytes);
 
         return new RedisPresenceStore($this->redisUrl, $this->streamKey, $node, $this->maxLength, $maxMembers, $maxMemberBytes, $this->loop, $this->queryTimeoutSeconds);
+    }
+
+    /**
+     * Sample the tail for a stream without a cursor after it has joined the hub.
+     *
+     * @return PromiseInterface<Replay>
+     */
+    public function tailAfterAttach(): PromiseInterface
+    {
+        if ($this->closed) {
+            return reject(new RuntimeException('The Redis event log is closed.'));
+        }
+
+        $member = $this->nextTailMember++;
+        $result = new Deferred(function (callable $resolve, callable $reject) use ($member): void {
+            unset($this->pendingTail[$member], $this->activeTail[$member]);
+            $reject(new RuntimeException('The Redis tail sample was cancelled.'));
+        });
+        $this->pendingTail[$member] = $result;
+        $this->scheduleTail();
+
+        return $result->promise();
+    }
+
+    /** Collect same-turn admissions without reusing a sample already in flight. */
+    private function scheduleTail(): void
+    {
+        if ($this->closed || $this->tailScheduled || $this->tailInFlight || $this->pendingTail === []) {
+            return;
+        }
+
+        $this->tailScheduled = true;
+        $this->loop->futureTick($this->queryTail(...));
+    }
+
+    /** Freeze membership before sending the query to Redis. */
+    private function queryTail(): void
+    {
+        $this->tailScheduled = false;
+        if ($this->closed || $this->pendingTail === []) {
+            return;
+        }
+
+        $this->tailInFlight = true;
+        $this->activeTail = $this->pendingTail;
+        $this->pendingTail = [];
+
+        resolve(null)->then(fn () => $this->query($this->replay, 'xrevrange', $this->streamKey, '+', '-', 'COUNT', 1))
+            ->then(static fn (array $newest): Replay => new Replay(false, [], EventId::tryParse($newest[0][0] ?? '')))
+            ->then($this->settleTail(...), $this->settleTail(...));
+    }
+
+    /** Settle each surviving member separately, then schedule later arrivals. */
+    private function settleTail(Replay|Throwable $outcome): void
+    {
+        while (($member = array_key_first($this->activeTail)) !== null) {
+            $result = $this->activeTail[$member];
+            unset($this->activeTail[$member]);
+
+            if ($outcome instanceof Throwable) {
+                $result->reject($outcome);
+            } else {
+                $result->resolve($outcome);
+            }
+        }
+
+        $this->tailInFlight = false;
+        $this->scheduleTail();
     }
 
     /**
@@ -350,6 +430,13 @@ class RedisEventLog implements EventLog
         $this->cancelReadDeadline();
         $this->reader->close();
         $this->replay->close();
+        $error = new RuntimeException('The Redis event log is closed.');
+        $this->settleTail($error);
+        while (($member = array_key_first($this->pendingTail)) !== null) {
+            $result = $this->pendingTail[$member];
+            unset($this->pendingTail[$member]);
+            $result->reject($error);
+        }
         $this->readiness?->reject(new RuntimeException('The Redis event log closed before it was ready.'));
         $this->readiness = null;
     }

@@ -351,3 +351,91 @@ it('marks a live tab exclusion held during an HTTP replay', function () {
         ->and($reader->attached()['id'])->toBe((string) $history)
         ->and($reader->nextRaw())->toBe("id: {$live}\nevent: live\ndata: {\"topic\":\"news\",\"data\":null,\"except_tab\":\"{$tab}\"}");
 });
+
+it('uses a newer shared marker for late Redis joins in either live reply order', function (bool $liveFirst) {
+    $socket = new SocketServer('127.0.0.1:0');
+    $log = new RedisEventLog(str_replace('tcp://', 'redis://', $socket->getAddress()), 'test');
+    $factory = new ProtocolFactory;
+    $serializer = $factory->createSerializer();
+    $firstQuery = new Deferred;
+    $secondQuery = new Deferred;
+    $liveQuery = new Deferred;
+    $dispatched = new Deferred;
+    $normalId = str_repeat('a', 32);
+    $entries = [
+        ['10-1', ['topic', 'news', 'name', 'before', 'data', 'null']],
+        ['10-2', ['topic', 'news', 'name', 'excluded', 'data', 'null', 'except', $normalId]],
+        ['10-3', ['topic', 'news', 'name', 'after', 'data', 'null']],
+    ];
+    $clientCount = $tailCount = 0;
+    $socket->on('connection', function (ConnectionInterface $client) use ($factory, $serializer, $firstQuery, $secondQuery, $liveQuery, &$clientCount, &$tailCount): void {
+        $parser = $factory->createRequestParser();
+        $reader = ++$clientCount === 1;
+        $client->on('data', function (string $data) use ($parser, $serializer, $client, $reader, $firstQuery, $secondQuery, $liveQuery, &$tailCount): void {
+            foreach ($parser->pushIncoming($data) as $message) {
+                $arguments = $message->getValueNative();
+                if (strtoupper($arguments[0]) === 'XREAD' && $arguments[7] === '10-0') {
+                    $liveQuery->resolve($client);
+                } elseif (strtoupper($arguments[0]) === 'XREVRANGE') {
+                    if ($reader) {
+                        $client->write($serializer->getReplyMessage([['10-0', []]]));
+                    } elseif (++$tailCount === 1) {
+                        $firstQuery->resolve($client);
+                    } elseif ($tailCount === 2) {
+                        $secondQuery->resolve($client);
+                    }
+                }
+            }
+        });
+    });
+
+    try {
+        $h = ServerHarness::start(log: $log);
+        $log->subscribe(static function (Event $event) use ($dispatched): void {
+            if ($event->name === 'after') {
+                $dispatched->resolve(null);
+            }
+        });
+        $path = $h->url('/sse?topics=news');
+        $first = SseReader::open($path);
+        $first->start(replaying: true);
+        $replay = await(timeout($firstQuery->promise(), 1));
+        $normal = SseReader::open($path.'&connection='.$normalId);
+        $normal->start(replaying: true);
+        $fresh = SseReader::open($path.'&fresh=news');
+        $fresh->start(replaying: true);
+        expect($tailCount)->toBe(1);
+
+        $replay->write($serializer->getReplyMessage([['10-0', []]]));
+        expect($first->attached()['id'])->toBe('10-0');
+        $next = await(timeout($secondQuery->promise(), 1));
+        $read = await(timeout($liveQuery->promise(), 1));
+
+        if ($liveFirst) {
+            $read->write($serializer->getReplyMessage([['test', $entries]]));
+            await(timeout($dispatched->promise(), 1));
+        }
+
+        $next->write($serializer->getReplyMessage([$entries[0]]));
+        if ($liveFirst) {
+            expect($normal->next()['event'])->toBe('before');
+        }
+
+        expect($normal->attached()['id'])->toBe('10-1')
+            ->and($fresh->attached()['id'])->toBe('10-1');
+
+        if (! $liveFirst) {
+            $read->write($serializer->getReplyMessage([['test', $entries]]));
+        }
+
+        expect($normal->next()['id'])->toBe('10-3')
+            ->and($fresh->next()['id'])->toBe('10-2')
+            ->and($fresh->next()['id'])->toBe('10-3')
+            ->and($tailCount)->toBe(2);
+        expect(fn () => $normal->next(0.05))->toThrow(RuntimeException::class, 'Timed out');
+        expect(fn () => $fresh->next(0.05))->toThrow(RuntimeException::class, 'Timed out');
+    } finally {
+        $log->close();
+        $socket->close();
+    }
+})->with(['live reply first' => true, 'tail reply first' => false]);

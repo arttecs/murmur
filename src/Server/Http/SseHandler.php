@@ -11,6 +11,7 @@ use Arttecs\Murmur\Server\ErrorReporter;
 use Arttecs\Murmur\Server\Event;
 use Arttecs\Murmur\Server\EventId;
 use Arttecs\Murmur\Server\Hub;
+use Arttecs\Murmur\Server\Log\RedisEventLog;
 use Arttecs\Murmur\Server\Metrics;
 use Arttecs\Murmur\Server\Replay;
 use Arttecs\Murmur\Server\ServerConfig;
@@ -352,12 +353,15 @@ class SseHandler
      */
     protected function replay(HeldConnection $connection, ?EventId $cursor, array $topics): PromiseInterface
     {
-        $replay = resolve(null)->then(fn () => $this->log->since(
-            $cursor ?? new EventId(0, 0),
-            $topics,
-            $this->config->maxReplayEvents,
-            fn (Event $event): bool => ! $event->excludes($connection->id) && $this->hub->allowsEvent($event),
-        ))->catch(function (Throwable $error) use ($connection): ?Replay {
+        $snapshot = $cursor === null && $this->log instanceof RedisEventLog
+            ? $this->log->tailAfterAttach()
+            : resolve(null)->then(fn () => $this->log->since(
+                $cursor ?? new EventId(0, 0),
+                $topics,
+                $this->config->maxReplayEvents,
+                fn (Event $event): bool => ! $event->excludes($connection->id) && $this->hub->allowsEvent($event),
+            ));
+        $replay = $snapshot->catch(function (Throwable $error) use ($connection): ?Replay {
             if (! $connection->isClosed()) {
                 $this->reportReplayFailure($error);
             }
